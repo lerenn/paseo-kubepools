@@ -267,7 +267,7 @@ func TestAnyshiftStackGoCacheVolume(t *testing.T) {
 	if !slices.ContainsFunc(objects(pod.Spec["volumes"]), func(v Object) bool {
 		claim := object(object(object(v["ephemeral"])["volumeClaimTemplate"])["spec"])
 		return v["name"] == goCacheName && claim["storageClassName"] == "cache-class" &&
-			object(object(claim["resources"])["requests"])["storage"] == "16Gi"
+			object(object(claim["resources"])["requests"])["storage"] == "8Gi"
 	}) {
 		t.Fatal("missing bounded pod-owned cache claim")
 	}

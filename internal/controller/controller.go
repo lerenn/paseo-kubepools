@@ -442,18 +442,18 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if name == c.dockerState.sandbox {
-		claim, err := c.dockerState.claim(ctx)
+	if storage, enabled := c.dockerState.forWorkspace(name, call.Principal); enabled {
+		claim, err := storage.claim(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if claim != nil {
 			if claim.Metadata.DeletionTimestamp == nil && claim.Metadata.Annotations[dockerStateTeardown] != "true" {
-				if err := c.dockerState.client.MarkDockerStateClaim(ctx, claim, dockerStateTeardown); err != nil {
+				if err := storage.client.MarkDockerStateClaim(ctx, claim, dockerStateTeardown); err != nil {
 					return nil, err
 				}
 			}
-			if err := c.finishDockerStateTeardown(ctx); err != nil {
+			if err := c.finishDockerStateTeardown(ctx, storage); err != nil {
 				return nil, err
 			}
 			c.crashes.clear(name)
@@ -560,12 +560,15 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	canary := name == c.dockerState.sandbox
-	if canary {
+	storage, persistent := c.dockerState.forWorkspace(name, call.Principal)
+	if persistent && storage.limit != nil && (call.Profile != "anyshift-stack" || !profile.docker) {
+		persistent = false
+	}
+	if persistent {
 		if call.Profile != "anyshift-stack" || !profile.docker {
 			return nil, &Refusal{Status: 409, Message: "Docker storage canary requires the Anyshift Stack Docker profile."}
 		}
-		claim, err := c.dockerState.claim(ctx)
+		claim, err := storage.claim(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -624,7 +627,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 		identity := call.Identity
 		identity.Sandbox = name
-		if profile.warmCount > 0 && !canary {
+		if profile.warmCount > 0 && !persistent {
 			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
 			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
@@ -653,8 +656,8 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 				return nil, err
 			}
 		}
-		if canary {
-			if err := c.dockerState.prepare(ctx, &desired); err != nil {
+		if persistent {
+			if err := c.prepareDockerState(ctx, storage, &desired); err != nil {
 				return nil, err
 			}
 		}

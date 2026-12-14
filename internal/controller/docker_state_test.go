@@ -16,8 +16,18 @@ type memoryDockerClaims struct {
 	creates int
 }
 
-func (m *memoryDockerClaims) GetDockerStateClaim(context.Context, string) (*leadership.DockerStateClaim, error) {
-	return m.claim, nil
+func (m *memoryDockerClaims) ListDockerStateClaims(context.Context) ([]leadership.DockerStateClaim, error) {
+	if m.claim == nil {
+		return nil, nil
+	}
+	return []leadership.DockerStateClaim{*m.claim}, nil
+}
+
+func (m *memoryDockerClaims) GetDockerStateClaim(_ context.Context, name string) (*leadership.DockerStateClaim, error) {
+	if m.claim != nil && m.claim.Metadata.Name == name {
+		return m.claim, nil
+	}
+	return nil, nil
 }
 
 func (m *memoryDockerClaims) CreateDockerStateClaim(_ context.Context, claim *leadership.DockerStateClaim) error {
@@ -100,5 +110,47 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 	}
 	if claims.claim != nil {
 		t.Fatal("teardown did not delete the claim")
+	}
+}
+
+func TestFleetDockerStateLimitQueuesAndAllowsReattachment(t *testing.T) {
+	ctx := context.Background()
+	limit := 1
+	claims := &memoryDockerClaims{}
+	c := &Controller{dockerState: dockerStateCanary{owner: "owner", client: claims}}
+	name := c.workspaceName(Request{Principal: dockerStatePrincipal, Workspace: "fleet-test"})
+	if _, enabled := c.dockerState.forWorkspace(name, dockerStatePrincipal); enabled {
+		t.Fatal("omitted limit must leave the fleet disabled")
+	}
+	c.dockerState.limit = &limit
+	d, enabled := c.dockerState.forWorkspace(name, dockerStatePrincipal)
+	if !enabled {
+		t.Fatal("configured Stack principal must use persistent storage")
+	}
+	if _, enabled := c.dockerState.forWorkspace(name, "different-principal"); enabled {
+		t.Fatal("fleet leaked to another principal")
+	}
+	newManifest := func() podManifest {
+		volume := podspec.Object{"name": "docker-state", "emptyDir": podspec.Object{"sizeLimit": "28Gi"}}
+		return podManifest{object: podspec.Pod{Spec: podspec.Object{"volumes": []podspec.Object{volume}}}}
+	}
+	first := newManifest()
+	if err := c.prepareDockerState(ctx, d, &first); err != nil {
+		t.Fatal(err)
+	}
+	limit = 0
+	replacement := newManifest()
+	if err := c.prepareDockerState(ctx, d, &replacement); err != nil || claims.creates != 1 {
+		t.Fatalf("draining must allow reattachment: %v", err)
+	}
+	other := d
+	other.sandbox = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fresh := newManifest()
+	var refusal *Refusal
+	if err := c.prepareDockerState(ctx, other, &fresh); !errors.As(err, &refusal) || !refusal.Retry || refusal.Status != 503 {
+		t.Fatalf("new workspace must enter retry path at cap: %v", err)
+	}
+	if claims.creates != 1 {
+		t.Fatal("capacity refusal allocated a claim")
 	}
 }
