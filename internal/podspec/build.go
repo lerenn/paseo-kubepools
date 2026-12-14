@@ -440,6 +440,12 @@ func UseDockerStateClaim(pod Pod, claim string) bool {
 		if volume["name"] == "docker-state" && volume["emptyDir"] != nil {
 			delete(volume, "emptyDir")
 			volume["persistentVolumeClaim"] = Object{"claimName": claim}
+			// A fresh claim needs initial group setup. A reattached Docker
+			// filesystem must retain the modes and groups inside image layers.
+			// Direct exec can add fsGroup later in the launch path.
+			security := cloneObject(object(pod.Spec["securityContext"]))
+			security["fsGroupChangePolicy"] = "OnRootMismatch"
+			pod.Spec["securityContext"] = security
 			for _, container := range objects(pod.Spec["containers"]) {
 				if container["name"] != "docker" {
 					continue

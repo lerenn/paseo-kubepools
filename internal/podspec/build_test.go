@@ -290,10 +290,18 @@ func TestDockerStateClaimReducesOnlyStackSidecarEphemeralRequest(t *testing.T) {
 	main := Object{"name": "main", "resources": Object{"requests": Object{"ephemeral-storage": "2Gi"}}}
 	docker := Object{"name": "docker", "resources": resources}
 	volume := Object{"name": "docker-state", "emptyDir": Object{"sizeLimit": "28Gi"}}
-	pod := Pod{Spec: Object{"volumes": []Object{volume}, "containers": []Object{main, docker}}}
+	security := Object{"runAsNonRoot": true}
+	pod := Pod{Spec: Object{"volumes": []Object{volume}, "containers": []Object{main, docker}, "securityContext": security}}
 
 	if !UseDockerStateClaim(pod, "sbx-test-docker-state") {
 		t.Fatal("PVC conversion failed")
+	}
+	gotSecurity := object(pod.Spec["securityContext"])
+	if gotSecurity["fsGroupChangePolicy"] != "OnRootMismatch" || gotSecurity["runAsNonRoot"] != true || gotSecurity["fsGroup"] != nil {
+		t.Fatalf("unexpected PVC security context: %v", gotSecurity)
+	}
+	if security["fsGroupChangePolicy"] != nil {
+		t.Fatalf("shared legacy security context changed: %v", security)
 	}
 	pvcResources := object(docker["resources"])
 	if got := object(pvcResources["requests"])["ephemeral-storage"]; got != "1Gi" {
