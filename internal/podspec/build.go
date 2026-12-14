@@ -430,3 +430,16 @@ func (v *buildVolumeSet) relay(settings *Relay) Object {
 		"resources":       relayResources,
 	})
 }
+
+// UseDockerStateClaim changes the Docker data source while keeping the two
+// DinD mounts and the pod-local socket unchanged.
+func UseDockerStateClaim(pod Pod, claim string) bool {
+	for _, volume := range objects(pod.Spec["volumes"]) {
+		if volume["name"] == "docker-state" && volume["emptyDir"] != nil {
+			delete(volume, "emptyDir")
+			volume["persistentVolumeClaim"] = Object{"claimName": claim}
+			return true
+		}
+	}
+	return false
+}

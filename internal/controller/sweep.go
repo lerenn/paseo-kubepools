@@ -175,6 +175,10 @@ func (c *Controller) runMaintenance(ctx context.Context, label string, interval 
 }
 
 func (c *Controller) startMaintenance(ctx context.Context) {
+	if c.dockerState.sandbox != "" {
+		go c.runMaintenance(ctx, "Docker state teardown", time.Second, c.reconcileDockerState)
+	}
+
 	go c.runMaintenance(ctx, "sandbox sweep", time.Minute, c.sweep)
 	poolInterval := time.Minute
 	for _, profile := range c.profiles {

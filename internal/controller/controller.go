@@ -74,6 +74,7 @@ type sandboxControllerClient interface {
 }
 
 type Controller struct {
+	dockerState          dockerStateCanary
 	client               sandboxControllerClient
 	store                *sessionstorage.Store
 	leader               streamLeader
@@ -441,6 +442,24 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if name == c.dockerState.sandbox {
+		claim, err := c.dockerState.claim(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if claim != nil {
+			if claim.Metadata.DeletionTimestamp == nil && claim.Metadata.Annotations[dockerStateTeardown] != "true" {
+				if err := c.dockerState.client.MarkDockerStateClaim(ctx, claim, dockerStateTeardown); err != nil {
+					return nil, err
+				}
+			}
+			if err := c.finishDockerStateTeardown(ctx); err != nil {
+				return nil, err
+			}
+			c.crashes.clear(name)
+			return map[string]any{"sandbox": nil}, nil
+		}
+	}
 	if pod != nil {
 		if err := c.client.DeleteSandbox(ctx, pod, false); err != nil {
 			c.transition(pod, "deletion", "failed", "deleted-by-request")
@@ -541,6 +560,19 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
+	canary := name == c.dockerState.sandbox
+	if canary {
+		if call.Profile != "anyshift-stack" || !profile.docker {
+			return nil, &Refusal{Status: 409, Message: "Docker storage canary requires the Anyshift Stack Docker profile."}
+		}
+		claim, err := c.dockerState.claim(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if claim != nil && (claim.Metadata.DeletionTimestamp != nil || claim.Metadata.Annotations[dockerStateTeardown] == "true") {
+			return nil, &Refusal{Status: 409, Message: "Docker state teardown is still pending."}
+		}
+	}
 	pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
@@ -592,7 +624,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 		identity := call.Identity
 		identity.Sandbox = name
-		if profile.warmCount > 0 {
+		if profile.warmCount > 0 && !canary {
 			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
 			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
@@ -618,6 +650,11 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		if len(selected) > 0 {
 			desired, err = profile.build(name, call.Principal, call.Body, selected)
 			if err != nil {
+				return nil, err
+			}
+		}
+		if canary {
+			if err := c.dockerState.prepare(ctx, &desired); err != nil {
 				return nil, err
 			}
 		}

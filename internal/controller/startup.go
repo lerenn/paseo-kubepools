@@ -15,6 +15,7 @@ import (
 )
 
 type controllerConfig struct {
+	DockerStateCanary string `json:"dockerStateCanary"`
 	WarmCompatibility *struct {
 		From string `json:"from"`
 		To   string `json:"to"`
@@ -73,6 +74,9 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if releaseRevision != "" && !hasLeadership {
 		return errors.New("sandbox release replacement requires controller leadership")
 	}
+	if config.DockerStateCanary != "" && (!hasLeadership || !dockerStateSandboxName.MatchString(config.DockerStateCanary)) {
+		return errors.New("dockerStateCanary requires controller leadership and exactly one stable sandbox name")
+	}
 	profiles, gid, err := load(config.Profiles, owner, releaseRevision)
 	if err != nil {
 		return err
@@ -105,7 +109,8 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		logError = func(error) {}
 	}
 	c := &Controller{
-		client: client, store: store, opener: opener, directExecImage: config.DirectExecImage, principals: config.Principals, profiles: profiles,
+		dockerState: dockerStateCanary{sandbox: config.DockerStateCanary, owner: owner.UID, client: client},
+		client:      client, store: store, opener: opener, directExecImage: config.DirectExecImage, principals: config.Principals, profiles: profiles,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
 		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
