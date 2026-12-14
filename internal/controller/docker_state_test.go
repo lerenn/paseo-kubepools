@@ -113,7 +113,7 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 	}
 }
 
-func TestFleetDockerStateLimitQueuesAndAllowsReattachment(t *testing.T) {
+func TestFleetDockerStateLimitRetriesAndAllowsReattachment(t *testing.T) {
 	ctx := context.Background()
 	limit := 1
 	claims := &memoryDockerClaims{}
