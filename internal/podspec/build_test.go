@@ -281,3 +281,31 @@ func TestAnyshiftStackGoCacheVolume(t *testing.T) {
 		t.Fatal("cache should reuse the direct-exec group without creating a root initializer")
 	}
 }
+
+func TestDockerStateClaimReducesOnlyStackSidecarEphemeralRequest(t *testing.T) {
+	resources := Object{
+		"requests": Object{"cpu": "100m", "memory": "1Gi", "ephemeral-storage": "6Gi"},
+		"limits":   Object{"memory": "8Gi", "ephemeral-storage": "30Gi"},
+	}
+	main := Object{"name": "main", "resources": Object{"requests": Object{"ephemeral-storage": "2Gi"}}}
+	docker := Object{"name": "docker", "resources": resources}
+	volume := Object{"name": "docker-state", "emptyDir": Object{"sizeLimit": "28Gi"}}
+	pod := Pod{Spec: Object{"volumes": []Object{volume}, "containers": []Object{main, docker}}}
+
+	if !UseDockerStateClaim(pod, "sbx-test-docker-state") {
+		t.Fatal("PVC conversion failed")
+	}
+	pvcResources := object(docker["resources"])
+	if got := object(pvcResources["requests"])["ephemeral-storage"]; got != "1Gi" {
+		t.Fatalf("PVC-backed DinD request = %v, want 1Gi", got)
+	}
+	if got := object(resources["requests"])["ephemeral-storage"]; got != "6Gi" {
+		t.Fatalf("shared profile request changed: %v", got)
+	}
+	if got := object(pvcResources["limits"])["ephemeral-storage"]; got != "30Gi" {
+		t.Fatalf("scratch limit changed: %v", got)
+	}
+	if got := object(object(main["resources"])["requests"])["ephemeral-storage"]; got != "2Gi" {
+		t.Fatalf("main request changed: %v", got)
+	}
+}
