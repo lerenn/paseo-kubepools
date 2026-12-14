@@ -100,9 +100,14 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 		t.Fatalf("stop did not persist teardown before attempting Pod deletion: %v", err)
 	}
 
-	// A new controller can finish teardown from the claim alone.
+	// A new fleet controller can discover and finish a teardown recorded by
+	// the single-sandbox controller without the old sandbox configured.
 	kube.pod = nil
-	restarted := &Controller{client: kube, store: store, dockerState: c.dockerState}
+	limit := 0
+	restarted := &Controller{
+		client: kube, store: store,
+		dockerState: dockerStateCanary{owner: "owner", client: claims, limit: &limit},
+	}
 	for range 2 {
 		if err := restarted.reconcileDockerState(ctx); err != nil {
 			t.Fatal(err)
