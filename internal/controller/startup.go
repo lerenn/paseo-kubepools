@@ -149,8 +149,10 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if err != nil {
 		return err
 	}
-	if os.Getenv("CONTROLLER_FIRECRACKER_JOBS_ENABLED") == "true" {
-		server.enableFirecracker(firecrackerAPI{controller: c, client: client})
+	firecracker := firecrackerAPI{controller: c, client: client}
+	firecrackerEnabled := os.Getenv("CONTROLLER_FIRECRACKER_JOBS_ENABLED") == "true"
+	if firecrackerEnabled {
+		server.enableFirecracker(firecracker)
 	}
 	grace, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_GRACE_MS"))
 	if err != nil {
@@ -169,6 +171,9 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		go runtime.Run(running)
 	}
 	c.startMaintenance(maintenance)
+	if firecrackerEnabled && hasLeadership {
+		go c.runMaintenance(maintenance, "Firecracker lease expiry", time.Minute, firecracker.reapExpired)
+	}
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.Serve(running, logError) }()
 	select {

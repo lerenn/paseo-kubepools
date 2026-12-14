@@ -20,8 +20,8 @@ var firecrackerGuestPath = regexp.MustCompile(`^/v1/guests/([a-zA-Z0-9][a-zA-Z0-
 
 type firecrackerAPIClient interface {
 	firecrackerJobs
+	firecrackerLeaseClient
 	ReviewFirecrackerToken(context.Context, string) (leadership.PodIdentity, error)
-	GetFirecrackerJob(context.Context, string) (*leadership.FirecrackerJob, error)
 }
 
 type firecrackerAPI struct {
@@ -36,12 +36,12 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ssh := guest[2] != ""
-	allowed := "PUT, GET, DELETE"
+	allowed := "PUT, GET, PATCH, DELETE"
 	if ssh {
 		allowed = "POST"
 	}
 	if (ssh && r.Method != http.MethodPost) ||
-		(!ssh && r.Method != http.MethodPut && r.Method != http.MethodGet && r.Method != http.MethodDelete) {
+		(!ssh && r.Method != http.MethodPut && r.Method != http.MethodGet && r.Method != http.MethodPatch && r.Method != http.MethodDelete) {
 		w.Header().Set("Allow", allowed)
 		reject(w, http.StatusMethodNotAllowed, "Unsupported Firecracker operation.")
 		return
@@ -88,6 +88,19 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusForbidden, "Firecracker is unavailable in this workspace.")
 		return
 	}
+	leased := c.leader != nil && r.Method == http.MethodPut && r.Header.Get(firecrackerLeaseHeader) == "1"
+	if r.Method == http.MethodPatch {
+		if c.leader == nil {
+			reject(w, http.StatusServiceUnavailable, "Firecracker leases require controller leadership.")
+			return
+		}
+		release, ok := c.leader.EnterMutation(ctx)
+		if !ok {
+			retry(w, "Controller is not the active leader.")
+			return
+		}
+		defer release()
+	}
 	config := podspec.Profile{FirecrackerImage: profile.firecrackerImage}
 	if r.Method == http.MethodPut {
 		size, err := strconv.ParseInt(r.Header.Get("X-Paseo-Disk-Size"), 10, 64)
@@ -95,7 +108,7 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w, http.StatusBadRequest, "Invalid guest disk size.")
 			return
 		}
-		job, err := launchFirecrackerJob(ctx, api.client, c.opener, config, workspace, guest[1], size, http.MaxBytesReader(w, r.Body, (8<<30)+(64<<20)))
+		job, err := launchFirecrackerJob(ctx, api.client, c.opener, config, workspace, guest[1], size, http.MaxBytesReader(w, r.Body, (8<<30)+(64<<20)), leased, c.leader)
 		if errors.Is(err, leadership.ErrConflict) {
 			reject(w, http.StatusConflict, "Guest already has a Firecracker Job.")
 			return
@@ -104,7 +117,7 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			report(w, err)
 			return
 		}
-		sendJSON(w, http.StatusCreated, map[string]string{"job": job.Metadata.Name})
+		sendJSON(w, http.StatusCreated, firecrackerJobResponse(job, c.leader != nil))
 		return
 	}
 	job, err := api.client.GetFirecrackerJob(ctx, podspec.FirecrackerJobName(identity.UID, guest[1]))
@@ -126,12 +139,39 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusNotFound, "Guest Job has ended.")
 		return
 	}
+	if r.Method == http.MethodPatch {
+		expiry, err := firecrackerExpiry(job)
+		if err != nil {
+			report(w, err)
+			return
+		}
+		now := time.Now()
+		if !expiry.IsZero() && !now.Before(expiry) {
+			reject(w, http.StatusGone, "Firecracker lease expired. Start a new guest.")
+			return
+		}
+		renewed, err := api.client.RenewFirecrackerJob(ctx, job, firecrackerLeaseLabel, firecrackerExpiryAnnotation, now.Add(firecrackerLeaseDuration).UTC().Format(time.RFC3339Nano))
+		if errors.Is(err, leadership.ErrConflict) {
+			reject(w, http.StatusConflict, "Guest Job changed during renewal. Retry.")
+			return
+		}
+		if err != nil {
+			report(w, err)
+			return
+		}
+		if renewed == nil {
+			reject(w, http.StatusNotFound, "Guest Job was not found.")
+			return
+		}
+		sendJSON(w, http.StatusOK, firecrackerJobResponse(renewed, true))
+		return
+	}
 	if ssh {
 		api.connectSSH(ctx, w, r, job)
 		return
 	}
 	if r.Method == http.MethodGet {
-		sendJSON(w, http.StatusOK, map[string]string{"job": job.Metadata.Name})
+		sendJSON(w, http.StatusOK, firecrackerJobResponse(job, c.leader != nil))
 		return
 	}
 	if err := api.client.DeleteFirecrackerJob(ctx, job); err != nil {

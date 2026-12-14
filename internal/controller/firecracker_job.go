@@ -20,7 +20,7 @@ type firecrackerJobs interface {
 
 // launchFirecrackerJob takes a workspace already authenticated by the
 // controller. The worker name comes from Kubernetes, never from the caller.
-func launchFirecrackerJob(ctx context.Context, jobs firecrackerJobs, open execstream.Opener, profile podspec.Profile, workspace *leadership.SandboxPod, guest string, size int64, disk io.ReadCloser) (_ *leadership.FirecrackerJob, err error) {
+func launchFirecrackerJob(ctx context.Context, jobs firecrackerJobs, open execstream.Opener, profile podspec.Profile, workspace *leadership.SandboxPod, guest string, size int64, disk io.ReadCloser, leased bool, leader streamLeader) (_ *leadership.FirecrackerJob, err error) {
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -31,7 +31,12 @@ func launchFirecrackerJob(ctx context.Context, jobs firecrackerJobs, open execst
 	if err != nil {
 		return nil, err
 	}
-	job, err := jobs.CreateFirecrackerJob(ctx, manifest)
+	if leased {
+		metadata := manifest["metadata"].(podspec.Object)
+		metadata["annotations"] = podspec.Object{firecrackerExpiryAnnotation: time.Now().Add(firecrackerLeaseDuration).UTC().Format(time.RFC3339Nano)}
+		metadata["labels"].(map[string]string)[firecrackerLeaseLabel] = "true"
+	}
+	job, err := createFirecrackerJob(ctx, jobs, manifest, leased, leader)
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +56,19 @@ func launchFirecrackerJob(ctx context.Context, jobs firecrackerJobs, open execst
 		return nil, err
 	}
 	return job, nil
+}
+
+// Keep the mutation permit for the Job write, not the worker scheduling or
+// disk transfer, which can run for the duration of a launch request.
+func createFirecrackerJob(ctx context.Context, jobs firecrackerJobs, manifest podspec.Object, leased bool, leader streamLeader) (*leadership.FirecrackerJob, error) {
+	if leased {
+		release, ok := leader.EnterMutation(ctx)
+		if !ok {
+			return nil, &Refusal{Status: 503, Message: "Controller is not the active leader."}
+		}
+		defer release()
+	}
+	return jobs.CreateFirecrackerJob(ctx, manifest)
 }
 
 func waitFirecrackerWorker(ctx context.Context, jobs firecrackerJobs, job *leadership.FirecrackerJob) (string, error) {

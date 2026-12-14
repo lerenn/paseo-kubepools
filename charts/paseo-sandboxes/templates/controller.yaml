@@ -116,7 +116,7 @@ rules:
   {{- if $firecrackerJobs }}
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["get", "create", "delete"]
+    verbs: ["get", "create", "delete", "list", "patch"]
   {{- end }}
   # Warning Events on sandbox pods whose session writer can't be confirmed stopped.
   - apiGroups: [""]
