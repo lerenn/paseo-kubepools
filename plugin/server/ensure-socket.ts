@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readdir, readlink, rename, rm, symlink } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readlink, rename, rm, rmdir, statfs, symlink } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
@@ -13,6 +13,9 @@ const expectedRouteSchema = z.object({
 export type ExpectedRoute = z.infer<typeof expectedRouteSchema>;
 
 export class EnsureRetry extends Error {}
+
+const nfsMagic = 0x6969;
+const tmpfsMagic = 0x01021994;
 
 
 // A launcher started by Paseo without the launch hook (a harness respawned with its saved wrap) finds
@@ -31,14 +34,29 @@ export async function serveEnsureSocket(
   const path = join(directory, "ensure.sock");
   const capacityPath = join(directory, "ensure-capacity.sock");
   const name = `ensure-${randomBytes(6).toString("hex")}.sock`;
-  const own = join(directory, name);
-  // Unix socket paths are limited to about 104 bytes.
-  if (Buffer.byteLength(own) > 100) {
-    log(`Kubernetes Sandbox: ${own} is too long for a socket; respawned agents won't restart a missing sandbox.`);
-    return undefined;
-  }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
+  // Binding on NFS can succeed while subsequent connects fail with EINVAL.
+  // Keep the published paths stable and bind the actual socket on local tmpfs.
+  const onNFS = process.platform === "linux" && (await statfs(directory)).type === nfsMagic;
+  let localDirectory: string | undefined;
+  if (onNFS) {
+    const runtimeRoot = "/dev/shm";
+    if ((await statfs(runtimeRoot).catch(() => undefined))?.type !== tmpfsMagic) {
+      log("Kubernetes Sandbox: a local /dev/shm tmpfs is required for launch sockets when Paseo home is on NFS.");
+      return undefined;
+    }
+    localDirectory = await mkdtemp(join(runtimeRoot, "paseo-ensure-"));
+  }
+  const own = join(localDirectory ?? directory, name);
+  const target = localDirectory ? own : name;
+  // Unix socket paths are limited to about 104 bytes, including both aliases.
+  const tooLong = [own, path, capacityPath].find((candidate) => Buffer.byteLength(candidate) > 100);
+  if (tooLong) {
+    if (localDirectory) await rmdir(localDirectory);
+    log(`Kubernetes Sandbox: ${tooLong} is too long for a socket; respawned agents won't restart a missing sandbox.`);
+    return undefined;
+  }
   const server: Server = createServer((socket) => {
     let input = "";
     const disconnect = new AbortController();
@@ -71,35 +89,42 @@ export async function serveEnsureSocket(
     };
     socket.on("data", read);
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(own, () => resolve());
-  });
-  await chmod(own, 0o600);
-  // Point the fixed name here, atomically, then drop sockets left by earlier instances: connections
-  // they still serve are unaffected, and nothing new can reach them.
-  // Older plugin instances do not publish the capacity socket. A new launcher
-  // cannot accidentally send a route-sensitive request to an older instance.
-  for (const alias of [path, capacityPath]) {
-    const link = join(directory, `.${name}.link`);
-    await symlink(name, link);
-    await rename(link, alias);
-  }
-  for (const entry of await readdir(directory)) {
-    if (/^ensure-[0-9a-f]{12}\.sock$/.test(entry) && entry !== name) await rm(join(directory, entry), { force: true });
-  }
-  return {
-    path,
-    capacityPath,
-    owner: name,
-    close: async () => {
-      // Checked again right before removing, so a newer instance's link is very unlikely to be hit.
-      for (const alias of [path, capacityPath]) {
-        const ours = async () => await readlink(alias).catch(() => undefined) === name;
-        if (await ours() && await ours()) await rm(alias, { force: true });
-      }
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(own, { force: true });
-    },
+  const aliases = [path, capacityPath];
+  const unlinkOwnedAliases = async () => {
+    for (const alias of aliases) {
+      const ours = async () => await readlink(alias).catch(() => undefined) === target;
+      // A newer instance may already have published its own target.
+      if (await ours() && await ours()) await rm(alias, { force: true });
+    }
   };
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    await unlinkOwnedAliases();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(own, { force: true });
+    if (localDirectory) await rmdir(localDirectory);
+  })();
+  const link = join(directory, `.${name}.link`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(own, () => resolve());
+    });
+    await chmod(own, 0o600);
+    // Previous wrappers continue to use the stable aliases through a plugin reload.
+    for (const alias of aliases) {
+      await symlink(target, link);
+      await rename(link, alias);
+    }
+    if (!localDirectory) {
+      for (const entry of await readdir(directory)) {
+        if (/^ensure-[0-9a-f]{12}\.sock$/.test(entry) && entry !== name) await rm(join(directory, entry), { force: true });
+      }
+    }
+  } catch (error) {
+    await rm(link, { force: true });
+    await close();
+    throw error;
+  }
+  return { path, capacityPath, owner: name, close };
 }
