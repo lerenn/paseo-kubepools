@@ -1,12 +1,13 @@
 import { lifecycle, warmMissReason, type Identity } from "./lifecycle-log.js";
+import type { ExpectedRoute } from "./ensure-socket.js";
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureSandbox, GatewayUnavailable, getSandbox, keptFailure, SandboxProvisioningPending, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
+import { ensureSandbox, GatewayUnavailable, SandboxCapacityUnavailable, getSandbox, keptFailure, SandboxProvisioningPending, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
 import type { WarmOutcome } from "./warm-sizing.js";
-import { buildWrap, forwardableEnv, hasEnsureSocket, type Wrap } from "./launch.js";
+import { buildWrap, forwardableEnv, hasCapacitySocket, hasEnsureSocket, type Wrap } from "./launch.js";
 
 export type HookDeps = {
   configuration(): Promise<Configuration>;
@@ -41,6 +42,7 @@ export type HookDeps = {
 };
 
 export type LaunchInput = {
+  expectedRoute?: ExpectedRoute;
   workspaceId: string | null;
   cwd: string;
   env: Record<string, string>;
@@ -82,6 +84,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   const config = await deps.configuration();
   const route = workspaceRoute(config, input.workspaceId);
   if (!route) {
+    if (input.expectedRoute) throw new Error("The queued workspace execution route changed.");
     if (config.requireSandboxProfile && !input.allowUnassigned && !input.reuseOnly) {
       throw new Error(profileRequiredMessage);
     }
@@ -94,6 +97,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   if (!isConfigured(connection)) throw new Error("Verify and save the Gateway connection in Kubernetes Sandbox before launching this assigned workspace.");
   if (!workspace.profile) throw new Error("Choose a profile for this workspace in Kubernetes Sandbox.");
   const privileged = workspace.privileged ?? (config.requireSandboxProfile ? false : undefined);
+  if (input.expectedRoute && (input.expectedRoute.connectionId !== workspace.connectionId ||
+      input.expectedRoute.url !== connection.controllerUrl ||
+      input.expectedRoute.profile !== workspace.profile || input.expectedRoute.privileged !== privileged)) {
+    throw new Error("The queued workspace execution route changed.");
+  }
   const deadline = Date.now() + (deps.startTimeoutMs ?? 25_000);
   // Setup creates submodule worktrees, whose Git metadata the pod mounts: wait for it first, keeping
   // time to start the pod. Still running, the pod is started when it finishes (see the setup gate), and
@@ -108,6 +116,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     throw new Error("Kubernetes Sandbox could not read the workspace repository.", { cause: error });
   }
   let waitForHandoff = false;
+  let waitForCapacity = false;
   let finishProvisioning: (() => void) | undefined;
   try {
     let allowed;
@@ -212,7 +221,10 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     const kept = keptFailure(e);
     if (kept && input.workspaceId) deps.crashKept?.(input.workspaceId, kept);
     if (e instanceof SandboxProvisioningPending) throw e;
-    if (e instanceof GatewayUnavailable && e.previousController) {
+    if (e instanceof SandboxCapacityUnavailable) {
+      if (input.expectedRoute || input.reuseOnly || input.allowUnassigned || !hasCapacitySocket()) throw e;
+      waitForCapacity = true;
+    } else if (e instanceof GatewayUnavailable && e.previousController) {
       if (!input.deferHandoff || input.reuseOnly || !hasEnsureSocket()) throw e;
       waitForHandoff = true;
     } else throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
@@ -222,7 +234,9 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   return buildWrap(connection, input.workspaceId, {
     ...(setup && { setup }),
     profile: workspace.profile,
+    connectionId: workspace.connectionId,
     waitForHandoff,
+    waitForCapacity,
     privileged,
     cwd: input.cwd,
     envNames: forwardableEnv(input.env),
