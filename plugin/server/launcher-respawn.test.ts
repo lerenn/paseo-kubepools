@@ -6,7 +6,7 @@ import { constants, createSecureServer } from "node:http2";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serveEnsureSocket } from "./ensure-socket.js";
+import { EnsureRetry, serveEnsureSocket } from "./ensure-socket.js";
 
 const launcher = new URL("../launcher/sandbox-exec.mjs", import.meta.url).pathname;
 
@@ -57,12 +57,15 @@ async function fakeGateway(dir: string, state: { ready: boolean; execs: number; 
   return { server, sessions, url: `https://127.0.0.1:${(server.address() as AddressInfo).port}/`, ca: join(dir, "cert.pem") };
 }
 
-function run(dir: string, url: string, ca: string, socket?: string, handoff = false) {
+function run(dir: string, url: string, ca: string, socket?: string, handoff = false, capacity = false, capacitySocket?: string) {
   writeFileSync(join(dir, "token"), "a".repeat(43));
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(process.execPath, [launcher, "--url", url, "--token-file", join(dir, "token"), "--ca-file", ca,
-      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket] : []),
-      ...(handoff ? ["--wait-for-handoff", "true"] : []), "--", "claude"],
+      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket, "--connection-id", "stack", "--profile", "anyshift-stack", "--privileged", "true"] : []),
+      ...(handoff ? ["--wait-for-handoff", "true"] : []),
+      ...(capacity ? ["--wait-for-capacity", "true"] : []),
+      ...(capacitySocket ? ["--capacity-socket", capacitySocket] : []),
+      "--", "claude"],
     { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
@@ -96,7 +99,7 @@ test("a harness respawned without the launch hook starts its missing sandbox thr
 
     // The plugin can't start it (the crash-loop guard, say): one clear failure, no loop.
     state.ready = false;
-    socket!.close();
+    await socket!.close();
     const refusing = await serveEnsureSocket(join(dir, "plugin"), async () => {
       throw new Error("The sandbox crashed again (OOMKilled in main (limit 6Gi)) 2 min after it was restarted.");
     }, () => {});
@@ -128,6 +131,60 @@ test("a deferred handoff finishes provisioning before dispatching exec", async (
     assert.equal(result.stdout, "hello\n");
     assert.equal(dispatchesDuringHandoff, 0);
     assert.equal(state.execs, 1);
+  } finally {
+    await socket?.close();
+    gateway.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a capacity-blocked launch resumes through the same route without dispatching exec early", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "launcher-capacity-")));
+  const state = { ready: false, execs: 0 };
+  const gateway = await fakeGateway(dir, state);
+  let attempts = 0;
+  const socket = await serveEnsureSocket(join(dir, "plugin"), async ({ workspaceId, cwd, expectedRoute }) => {
+    assert.equal(workspaceId, "w1");
+    assert.equal(cwd, "/wt");
+    assert.deepEqual(expectedRoute, { connectionId: "stack", url: gateway.url, profile: "anyshift-stack", privileged: true });
+    assert.equal(state.execs, 0);
+    if (++attempts <= 3) throw new EnsureRetry("Stack Docker state storage is still at capacity.");
+    state.ready = true;
+  });
+  try {
+    const result = await run(dir, gateway.url, gateway.ca, socket!.path, false, true, socket!.capacityPath);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "hello\n");
+    assert.match(result.stderr, /waiting for Stack Docker state capacity/);
+    assert.equal(attempts, 4);
+    assert.equal(state.execs, 1);
+  } finally {
+    await socket?.close();
+    gateway.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a saved harness enters the capacity wait when a restart cannot allocate storage", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "respawn-capacity-")));
+  const state = { ready: false, execs: 0 };
+  const gateway = await fakeGateway(dir, state);
+  let attempts = 0;
+  const socket = await serveEnsureSocket(join(dir, "plugin"), async ({ expectedRoute }) => {
+    assert.equal(state.execs, 1, "the only previous exec was rejected before dispatch");
+    if (++attempts === 1) {
+      assert.equal(expectedRoute?.connectionId, "stack");
+      throw new EnsureRetry("At capacity");
+    }
+    assert.equal(expectedRoute?.connectionId, "stack");
+    state.ready = true;
+  });
+  try {
+    const result = await run(dir, gateway.url, gateway.ca, socket!.path, false, false, socket!.capacityPath);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "hello\n");
+    assert.equal(attempts, 2);
+    assert.equal(state.execs, 2);
   } finally {
     await socket?.close();
     gateway.server.close();

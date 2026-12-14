@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { migrateSettings, settingsSchema } from "../shared/settings.js";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
-import { ControllerError, GatewayUnavailable } from "./controller.js";
+import { ControllerError, GatewayUnavailable, SandboxCapacityUnavailable } from "./controller.js";
 import { clearEnsureSocket, setEnsureSocket } from "./launch.js";
 import { wrapFor, type HookDeps } from "./hooks.js";
 import type { RepoInfo } from "./repo.js";
@@ -59,7 +59,7 @@ test("the wrap uses shared paths and forwards only environment names", async () 
   assert.deepEqual(wrap?.slice(0, 3), [process.execPath, "--input-type=module", "-e"]);
   assert.match(wrap?.[3] ?? "", /node:http2/);
   assert.deepEqual(wrap?.slice(4), [
-    "--", "sandbox-exec", "--url", legacy.controllerUrl, "--token-file", legacy.tokenFile, "--ca-file", legacy.caFile,
+    "--", "sandbox-exec", "--url", legacy.controllerUrl, "--connection-id", "standard", "--token-file", legacy.tokenFile, "--ca-file", legacy.caFile,
     "--workspace", "w1", "--profile", "standard", "--cwd", "/wt/a/sub", "--env", "FOO", "--",
   ]);
 });
@@ -110,6 +110,22 @@ test("agent launches defer a controller handoff only when the launcher can finis
     await assert.rejects(wrapFor(target, launch), (error) => error === refusal);
   } finally {
     clearEnsureSocket("handoff-test");
+  }
+});
+
+test("a capacity-blocked launch defers only with a socket and rejects a changed route", async () => {
+  const capacity = new SandboxCapacityUnavailable(503, "Stack Docker state storage is at capacity. Retry after a sandbox retires.");
+  const target = { ...deps, ensure: async () => { throw capacity; } };
+  await assert.rejects(wrapFor(target, launch), (error) => error === capacity);
+  setEnsureSocket("/tmp/test-ensure.sock", "capacity-test", "/tmp/test-capacity.sock");
+  try {
+    assert.ok((await wrapFor(target, launch))?.includes("--wait-for-capacity"));
+    await assert.rejects(wrapFor(target, {
+      ...launch,
+      expectedRoute: { connectionId: "different", url: "https://different.example/", profile: "anyshift-stack", privileged: true },
+    }), /queued workspace execution route changed/);
+  } finally {
+    clearEnsureSocket("capacity-test");
   }
 });
 

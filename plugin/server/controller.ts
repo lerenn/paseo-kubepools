@@ -86,6 +86,10 @@ export class GatewayUnavailable extends ControllerError {
 
 class RolloutRefusal extends GatewayUnavailable {}
 
+// The Stack release emits a retry-marked 503 with this capacity message.
+// Surface it immediately so the launcher can wait outside the hook deadline.
+export class SandboxCapacityUnavailable extends GatewayUnavailable {}
+
 const transientNetworkCodes = new Set(["EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT"]);
 
 function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
@@ -153,6 +157,9 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
           }
           if (status === 503 && res.headers[rolloutRetryHeader] === "1") {
             const message = String(parsed?.error ?? "Sandbox leadership is changing.");
+            if (message === "Stack Docker state storage is at capacity. Retry after a sandbox retires.") {
+              return reject(new SandboxCapacityUnavailable(status, message));
+            }
             const previousController = message === "This workspace is still running a command on the previous controller. Retry shortly.";
             return reject(new RolloutRefusal(status, message, previousController));
           }

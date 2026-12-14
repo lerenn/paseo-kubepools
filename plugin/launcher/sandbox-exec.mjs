@@ -14,6 +14,7 @@
 //   --setup-timeout S  give up waiting for it after S seconds
 //   --ensure-socket P  the plugin's socket: when the sandbox is gone (a respawn without a launch hook),
 //                      ask the plugin to start it again, with all its checks, and retry once
+//   --wait-for-capacity BOOL  wait in the launcher before dispatching exec when Stack storage is full
 //
 //   --wait-for-handoff true  finish sandbox provisioning through the plugin before issuing exec
 
@@ -40,6 +41,7 @@ while (args.length) {
   const value = args.shift();
   if (value === undefined) fail(`${flag} needs a value`);
   if (flag === "--url") options.url = value;
+  else if (flag === "--connection-id") options.connectionId = value;
   else if (flag === "--token-file") options.tokenFile = value;
   else if (flag === "--ca-file") options.caFile = value;
   else if (flag === "--workspace") options.workspace = value;
@@ -49,6 +51,8 @@ while (args.length) {
   else if (flag === "--env") options.env.push(value);
   else if (flag === "--setup-state") options.setupState = value;
   else if (flag === "--setup-timeout") options.setupTimeout = Number(value);
+  else if (flag === "--capacity-socket") options.capacitySocket = value;
+  else if (flag === "--wait-for-capacity") options.waitForCapacity = value === "true";
   else if (flag === "--wait-for-handoff") options.waitForHandoff = value === "true";
   else if (flag === "--ensure-socket") options.ensureSocket = value;
   else fail(`unknown option ${flag}`);
@@ -185,23 +189,55 @@ async function openGateway(deadline) {
 // Answers that mean no usable pod serves the workspace: a respawned harness (Paseo reuses the wrap
 // without running the launch hook) asks the plugin to start the sandbox again, then retries once.
 const restartable = (message) => /^Sandbox is not ready\.|Launch again to restart/.test(message);
-function ensureSandbox() {
+function ensureSandbox(expectedRoute) {
   return new Promise((resolve, reject) => {
-    const socket = connectSocket(options.ensureSocket);
+    const socket = connectSocket(expectedRoute ? options.capacitySocket : options.ensureSocket);
     let answer = "";
     const timer = setTimeout(() => socket.destroy(new Error("timed out")), 120_000).unref();
     socket.setEncoding("utf8");
-    socket.on("connect", () => socket.write(JSON.stringify({ workspaceId: options.workspace, cwd: options.cwd }) + "\n"));
+    socket.on("connect", () => socket.write(JSON.stringify({ workspaceId: options.workspace, cwd: options.cwd, expectedRoute }) + "\n"));
     socket.on("data", (chunk) => { answer += chunk; });
     socket.on("error", (error) => { clearTimeout(timer); reject(error); });
     socket.on("end", () => {
       clearTimeout(timer);
       let result;
       try { result = JSON.parse(answer); } catch { return reject(new Error("the plugin gave no answer")); }
+      if (expectedRoute && result?.capacityProtocol !== 1) {
+        return reject(new Error("the plugin cannot verify a waiting launch route"));
+      }
       if (result?.ok === true) resolve();
-      else reject(new Error(result?.error || "the plugin could not start the sandbox"));
+      else reject(Object.assign(new Error(result?.error || "the plugin could not start the sandbox"), { retry: result?.retry === true }));
     });
   });
+}
+
+const capacityRoute = options.capacitySocket && options.connectionId && options.profile
+  ? { connectionId: options.connectionId, url: options.url, profile: options.profile,
+    ...(options.privileged === undefined ? {} : { privileged: options.privileged === "true" }) }
+  : undefined;
+
+async function waitForStackCapacity(stillWanted = () => true) {
+  if (!capacityRoute) throw new Error("sandbox launch route is unavailable");
+  process.stderr.write("Kubernetes Sandbox: waiting for Stack Docker state capacity…\n");
+  while (stillWanted()) {
+    try {
+      await ensureSandbox(capacityRoute);
+      return;
+    } catch (error) {
+      if (!error.retry) throw error;
+      // Closing the launcher stops polling. The controller does not persist
+      // queue entries, but an in-flight allocation may still complete.
+      await wait(5_000);
+    }
+  }
+}
+
+if (options.waitForCapacity) {
+  try {
+    await waitForStackCapacity();
+  } catch (error) {
+    fail(`could not start the waiting sandbox: ${error.message}`, 125);
+  }
 }
 
 if (options.waitForHandoff) {
@@ -343,7 +379,10 @@ function startExec() {
         retried = true;
         process.stderr.write(`Kubernetes Sandbox: ${message} Starting the sandbox again…\n`);
         closeRefusedStream();
-        void ensureSandbox().then(() => !exited && reconnect(performance.now() + rolloutRetryMs)).catch((error) => {
+        void ensureSandbox(capacityRoute).catch((error) => {
+          if (!error.retry || !capacityRoute) throw error;
+          return waitForStackCapacity(() => !exited);
+        }).then(() => !exited && reconnect(performance.now() + rolloutRetryMs)).catch((error) => {
           process.stderr.write(`sandbox-exec: could not start the sandbox again: ${error.message}\n`);
           leave(125);
         });

@@ -5,8 +5,9 @@ export type Wrap = [string, ...string[]];
 
 // The plugin's socket a launcher asks to start the sandbox again when Paseo respawns a harness
 // without running the launch hook (server/ensure-socket.ts). Unset where it couldn't be opened.
-let ensureSocket: { path: string; owner: string } | undefined;
-export function setEnsureSocket(path: string, owner: string) { ensureSocket = { path, owner }; }
+let ensureSocket: { path: string; owner: string; capacityPath?: string } | undefined;
+export function setEnsureSocket(path: string, owner: string, capacityPath?: string) { ensureSocket = { path, owner, capacityPath }; }
+export function hasCapacitySocket() { return Boolean(ensureSocket?.capacityPath); }
 export function hasEnsureSocket() { return ensureSocket !== undefined; }
 // A disposed plugin instance clears the socket only if no newer instance set its own since.
 export function clearEnsureSocket(owner: string) { if (ensureSocket?.owner === owner) ensureSocket = undefined; }
@@ -16,9 +17,9 @@ export function clearEnsureSocket(owner: string) { if (ensureSocket?.owner === o
 export function buildWrap(
   c: Connection,
   workspaceId: string,
-  opts: { cwd: string; envNames: string[]; profile: string; privileged?: boolean;
+  opts: { connectionId?: string; cwd: string; envNames: string[]; profile: string; privileged?: boolean;
     // The workspace's daemon-side setup state, which the launcher waits for and then marks touched.
-    setup?: { stateFile: string; timeoutSeconds: number }; waitForHandoff?: boolean },
+    setup?: { stateFile: string; timeoutSeconds: number }; waitForHandoff?: boolean; waitForCapacity?: boolean },
 ): Wrap {
   return [
     // Paseo evaluates the server bundle without a source directory. Keep the launcher in the wrap
@@ -31,6 +32,7 @@ export function buildWrap(
     "sandbox-exec",
     "--url",
     c.controllerUrl,
+    ...(opts.connectionId ? ["--connection-id", opts.connectionId] : []),
     "--token-file",
     c.tokenFile,
     ...(c.caFile ? ["--ca-file", c.caFile] : []),
@@ -43,7 +45,9 @@ export function buildWrap(
     opts.cwd,
     ...(opts.setup ? ["--setup-state", opts.setup.stateFile, "--setup-timeout", String(opts.setup.timeoutSeconds)] : []),
     ...(ensureSocket ? ["--ensure-socket", ensureSocket.path] : []),
+    ...(ensureSocket?.capacityPath ? ["--capacity-socket", ensureSocket.capacityPath] : []),
     ...(opts.waitForHandoff ? ["--wait-for-handoff", "true"] : []),
+    ...(opts.waitForCapacity ? ["--wait-for-capacity", "true"] : []),
     ...opts.envNames.flatMap((n) => ["--env", n]),
     "--",
   ];

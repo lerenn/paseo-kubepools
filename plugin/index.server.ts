@@ -7,11 +7,11 @@ import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, ControllerError, GatewayUnavailable, SandboxCapacityUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
 import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
-import { serveEnsureSocket } from "./server/ensure-socket.js";
+import { EnsureRetry, serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
 import { checkController } from "./server/check.js";
 import { SandboxRepositoryPending, wrapFor, type LaunchInput } from "./server/hooks.js";
@@ -235,7 +235,9 @@ export default function contribute(server: PluginServerContext) {
   }
 
   async function launch(input: LaunchInput, paseo: PaseoApi,
-    { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false } = {}) {
+    { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false, signal }: {
+      gate?: boolean; withSetup?: boolean; timeoutMs?: number; replaceStale?: boolean; signal?: AbortSignal;
+    } = {}) {
     recoveryApi = paseo;
     // A workspace adopted from a reserved checkout may still be moving to its base commit.
     // Nothing starts in it, sandboxed or local, until that is done. Teardown and history only
@@ -291,7 +293,10 @@ export default function contribute(server: PluginServerContext) {
         } : undefined;
         const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale,
           identity, provisioning: () => trackProvisioning(workspaceId),
-          beforeProvision: () => assertNotArchived(workspaceId) };
+          beforeProvision: () => {
+            signal?.throwIfAborted();
+            assertNotArchived(workspaceId);
+          } };
         const wrap = await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
         if (tracked && wrap) lifecycle("launch", "wrapped", identity, { since });
         return wrap;
@@ -718,12 +723,25 @@ export default function contribute(server: PluginServerContext) {
   ];
   // A harness Paseo respawns with its saved wrap (no launch hook) finds its sandbox gone: the launcher
   // asks over this socket, and the same launch runs as in the hook, with all its checks.
-  const ensureSocket = serveEnsureSocket(join(paseoHome, ".kubernetes-sandbox"), async ({ workspaceId, cwd }) => {
+  const ensureSocket = serveEnsureSocket(join(paseoHome, ".kubernetes-sandbox"), async ({ workspaceId, cwd, expectedRoute }, signal) => {
     if (!recoveryApi) throw new Error("Kubernetes Sandbox has not launched anything since the daemon started; reopen the agent.");
     lifecycle("launch", "retry", { workspaceId }, { reason: "restart" });
-    await launch({ workspaceId, cwd, env: {} }, recoveryApi, { timeoutMs: 90_000 });
+    try {
+      const wrap = await launch({ workspaceId, cwd, env: {}, expectedRoute }, recoveryApi, { timeoutMs: 90_000, ...(expectedRoute && { signal }) });
+      if (wrap?.includes("--wait-for-capacity")) {
+        throw new EnsureRetry("Stack Docker state storage is still at capacity.");
+      }
+      if (expectedRoute && wrap?.includes("--setup-state")) {
+        throw new EnsureRetry("The queued workspace setup is still running.");
+      }
+    } catch (error) {
+      if (expectedRoute && (error instanceof SandboxCapacityUnavailable || error instanceof SandboxProvisioningPending)) {
+        throw new EnsureRetry(error.message);
+      }
+      throw error;
+    }
   }).then((socket) => {
-    if (socket) setEnsureSocket(socket.path, socket.owner);
+    if (socket) setEnsureSocket(socket.path, socket.owner, socket.capacityPath);
     return socket;
   }, (error: unknown) => {
     console.error(`Kubernetes Sandbox could not open its launch socket: ${error instanceof Error ? error.message : String(error)}`);
