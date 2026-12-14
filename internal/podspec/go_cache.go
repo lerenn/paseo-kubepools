@@ -5,7 +5,7 @@ import "slices"
 const (
 	goCacheName = "go-cache"
 	goCachePath = "/tmp/go-cache"
-	goCacheSize = "16Gi"
+	goCacheSize = "8Gi"
 )
 
 func configureGoCache(spec, main Object, profile Profile) {

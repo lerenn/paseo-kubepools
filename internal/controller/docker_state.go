@@ -5,21 +5,25 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 )
 
 const (
-	dockerStateClass    = "lg-anyshift-nvme-x1-immediate-delete"
-	dockerStateSize     = "64Gi"
-	dockerStateOwner    = "paseo.dev/docker-state-owner"
-	dockerStateTeardown = "paseo.dev/docker-state-teardown"
+	dockerStateMaxClaims = 13
+	dockerStatePrincipal = "paseo-daemon-anyshift-stack"
+	dockerStateClass     = "lg-anyshift-nvme-x1-immediate-delete"
+	dockerStateSize      = "64Gi"
+	dockerStateOwner     = "paseo.dev/docker-state-owner"
+	dockerStateTeardown  = "paseo.dev/docker-state-teardown"
 )
 
 var dockerStateSandboxName = regexp.MustCompile(`^sbx-[0-9a-f]{32}$`)
 
 type dockerStateClient interface {
+	ListDockerStateClaims(context.Context) ([]leadership.DockerStateClaim, error)
 	GetDockerStateClaim(context.Context, string) (*leadership.DockerStateClaim, error)
 	CreateDockerStateClaim(context.Context, *leadership.DockerStateClaim) error
 	MarkDockerStateClaim(context.Context, *leadership.DockerStateClaim, string) error
@@ -29,6 +33,51 @@ type dockerStateClient interface {
 type dockerStateCanary struct {
 	sandbox, owner string
 	client         dockerStateClient
+	limit          *int
+}
+
+func (d dockerStateCanary) forWorkspace(name, principal string) (dockerStateCanary, bool) {
+	if name == d.sandbox && d.sandbox != "" {
+		return d, true
+	}
+	if d.limit != nil && principal == dockerStatePrincipal && dockerStateSandboxName.MatchString(name) {
+		d.sandbox = name
+		return d, true
+	}
+	return d, false
+}
+
+func (c *Controller) prepareDockerState(ctx context.Context, d dockerStateCanary, manifest *podManifest) error {
+	if d.limit == nil {
+		return d.prepare(ctx, manifest)
+	}
+	// The leader serializes the quota check and create across workspace locks.
+	release, err := c.locks.acquire(ctx, "docker-state-allocation")
+	if err != nil {
+		return err
+	}
+	defer release()
+	claim, err := d.claim(ctx)
+	if err != nil {
+		return err
+	}
+	if claim == nil {
+		claims, err := d.client.ListDockerStateClaims(ctx)
+		if err != nil {
+			return err
+		}
+		count := 0
+		for _, claim := range claims {
+			name, named := strings.CutSuffix(claim.Metadata.Name, "-docker-state")
+			if named && dockerStateSandboxName.MatchString(name) {
+				count++
+			}
+		}
+		if count >= *d.limit {
+			return &Refusal{Status: 503, Retry: true, Message: "Stack Docker state storage is at capacity. Retry after a sandbox retires."}
+		}
+	}
+	return d.prepare(ctx, manifest)
 }
 
 func (d dockerStateCanary) name() string { return d.sandbox + "-docker-state" }
@@ -84,16 +133,37 @@ func (d dockerStateCanary) prepare(ctx context.Context, manifest *podManifest) e
 // evidence of teardown because eviction and replacement also remove the Pod.
 func (c *Controller) reconcileDockerState(ctx context.Context) error {
 	d := c.dockerState
+	if d.limit == nil {
+		return c.reconcileDockerStateClaim(ctx, d)
+	}
+	claims, err := d.client.ListDockerStateClaims(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, claim := range claims {
+		name, ok := strings.CutSuffix(claim.Metadata.Name, "-docker-state")
+		if !ok || !dockerStateSandboxName.MatchString(name) ||
+			claim.Metadata.Annotations[dockerStateOwner] != d.owner ||
+			claim.Metadata.Annotations[dockerStateTeardown] != "true" {
+			continue
+		}
+		d.sandbox = name
+		failures = append(failures, c.reconcileDockerStateClaim(ctx, d))
+	}
+	return errors.Join(failures...)
+}
+
+func (c *Controller) reconcileDockerStateClaim(ctx context.Context, d dockerStateCanary) error {
 	release, err := c.locks.acquire(ctx, d.sandbox)
 	if err != nil {
 		return err
 	}
 	defer release()
-	return c.finishDockerStateTeardown(ctx)
+	return c.finishDockerStateTeardown(ctx, d)
 }
 
-func (c *Controller) finishDockerStateTeardown(ctx context.Context) error {
-	d := c.dockerState
+func (c *Controller) finishDockerStateTeardown(ctx context.Context, d dockerStateCanary) error {
 	claim, err := d.claim(ctx)
 	if err != nil || claim == nil || claim.Metadata.Annotations[dockerStateTeardown] != "true" || claim.Metadata.DeletionTimestamp != nil {
 		return err
