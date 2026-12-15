@@ -562,6 +562,7 @@ const sharedHome = {
   mounts: [
     { subPath: ".codex/auth.json", mountPath: "/home/paseo/.codex/auth.json", access: "ro" },
     { subPath: "provider-fixtures/cache", mountPath: "/home/paseo/.claude/cache", access: "rw" },
+    { subPath: ".gitconfig", mountPath: "/home/paseo/.gitconfig", access: "ro" },
   ],
 };
 if (generated) sharedHome.mounts.push(

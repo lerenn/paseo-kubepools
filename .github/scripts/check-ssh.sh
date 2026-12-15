@@ -16,6 +16,12 @@ fails_with() {
   grep -qF -- "$message" <<< "$output" || { echo "Expected '$message', got: $output" >&2; exit 1; }
 }
 
+# The daemon's global Git config is independent of SSH. Explicit mounts win.
+profile --set controller.sandbox.ssh.enabled=false | jq -e '.sharedHome.mounts | contains([{"mountPath":"/home/paseo/.gitconfig","subPath":".gitconfig","access":"ro"}])' >/dev/null
+profile --set controller.sandbox.sharedHome.gitConfig=false | jq -e 'all(.sharedHome.mounts[]?; .mountPath != "/home/paseo/.gitconfig")' >/dev/null
+profile --set-json 'controller.sandbox.sharedHome.mounts=[{"mountPath":"/home/paseo/.gitconfig","subPath":"custom","access":"ro"}]' | jq -e '[.sharedHome.mounts[] | select(.mountPath=="/home/paseo/.gitconfig").subPath] == ["custom"]' >/dev/null
+fails_with "sharedHome.gitConfig must be true or false" --set controller.sandbox.sharedHome.gitConfig=no
+
 # On by default with a shared home.
 profile | jq -e '.ssh == {"path": ".ssh", "hosts": ["github.com"], "gitConfigMap": "standard-sandbox-controller-sandbox-git"}' > /dev/null
 gitconfig | grep -qF 'insteadOf = https://github.com/'

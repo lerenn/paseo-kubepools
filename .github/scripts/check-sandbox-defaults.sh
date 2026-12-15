@@ -21,7 +21,7 @@ config "$work/shared-docker.yaml" docker | jq -e '
   .podSpec == {"imagePullSecrets": [{"name": "registry-pull"}], "securityContext": {"supplementalGroups": [1000]}} and
   .container.securityContext.runAsUser == 1000 and .container.resources.limits.memory == "4Gi" and
   .worktree.claimName == "paseo-worktrees" and .mcpRelay.caSecretName == "paseo-mcp-ca" and
-  (.sharedHome.mounts | length) == 5' > /dev/null
+  (.sharedHome.mounts | length) == 6' > /dev/null
 
 for role in standard docker; do
   scripts/helm-installation "$fixtures/shared.yaml" "$role" > "$work/$role-values.yaml"

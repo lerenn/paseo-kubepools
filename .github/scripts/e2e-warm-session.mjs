@@ -418,7 +418,7 @@ function sshFixture() {
   const hostKey = readFileSync(join(dir, "host.pub"), "utf8").split(" ").slice(0, 2).join(" ");
   writeFileSync(join(dir, "known_hosts"), `${sshServer.host} ${hostKey}\n`);
   // The daemon's home on the shared-home claim, with its ~/.ssh as ssh requires it.
-  onNode(`mkdir -p ${fixtureStorage}/home/.ssh && touch ${fixtureStorage}/home/.e2e-marker`);
+  onNode(`mkdir -p ${fixtureStorage}/home/.ssh && touch ${fixtureStorage}/home/.gitconfig && touch ${fixtureStorage}/home/.e2e-marker`);
   for (const [from, to] of [["client", "id_ed25519"], ["client.pub", "id_ed25519.pub"], ["known_hosts", "known_hosts"]]) {
     run(runtime, ["cp", join(dir, from), `${node}:${fixtureStorage}/home/.ssh/${to}`]);
   }
