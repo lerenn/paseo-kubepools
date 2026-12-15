@@ -226,7 +226,7 @@ reject 'accepts claimName' "$helper" "$values" standard template standard "$char
   --set-json 'controller.sandbox.sharedHome={"claimName":"paseo-home","providers":{"claude":true,"codex":true}}' \
   > "$dir/providers.yaml"
 yq -r 'select(.kind == "ConfigMap" and .data."config.json") | .data."config.json"' "$dir/providers.yaml" | jq -e '
-  [.profiles[].sharedHome.mounts[]] as $mounts |
+  [.profiles[].sharedHome.mounts[] | select(.mountPath != "/home/paseo/.gitconfig")] as $mounts |
   ($mounts | length) == 5 and
   ($mounts | all(.subPath | startswith(".paseo-sandbox/credentials/"))) and
   ($mounts | all(.access == "ro")) and

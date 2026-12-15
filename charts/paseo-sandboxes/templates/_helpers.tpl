@@ -350,6 +350,21 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
       {{- fail "warmPoolSizing requires integer bounds 1 <= min <= max <= 64." -}}
     {{- end -}}
   {{- end -}}
+  {{- with $profile.sharedHome -}}
+    {{- $enabled := true -}}
+    {{- if hasKey . "gitConfig" -}}
+      {{- if not (kindIs "bool" .gitConfig) -}}{{- fail "sharedHome.gitConfig must be true or false." -}}{{- end -}}
+      {{- $enabled = .gitConfig -}}
+      {{- $_ := unset . "gitConfig" -}}
+    {{- end -}}
+    {{- $mounts := default list .mounts -}}
+    {{- range $mounts -}}
+      {{- if eq .mountPath "/home/paseo/.gitconfig" -}}{{- $enabled = false -}}{{- end -}}
+    {{- end -}}
+    {{- if $enabled -}}
+      {{- $_ := set . "mounts" (append $mounts (dict "subPath" ".gitconfig" "mountPath" "/home/paseo/.gitconfig" "access" "ro")) -}}
+    {{- end -}}
+  {{- end -}}
   {{- if and $profile.sharedHome (hasKey $profile.sharedHome "providers") -}}
     {{- $providers := $profile.sharedHome.providers -}}
     {{- if not (kindIs "map" $providers) -}}
