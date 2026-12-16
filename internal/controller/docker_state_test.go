@@ -103,10 +103,9 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 	// A new fleet controller can discover and finish a teardown recorded by
 	// the single-sandbox controller without the old sandbox configured.
 	kube.pod = nil
-	limit := 0
 	restarted := &Controller{
 		client: kube, store: store,
-		dockerState: dockerStateCanary{owner: "owner", client: claims, limit: &limit},
+		dockerState: dockerStateCanary{owner: "owner", client: claims, fleet: true},
 	}
 	for range 2 {
 		if err := restarted.reconcileDockerState(ctx); err != nil {
@@ -118,16 +117,15 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 	}
 }
 
-func TestFleetDockerStateLimitRetriesAndAllowsReattachment(t *testing.T) {
+func TestFleetDockerStateAllowsConcurrentClaimsAndReattachment(t *testing.T) {
 	ctx := context.Background()
-	limit := 1
 	claims := &memoryDockerClaims{}
 	c := &Controller{dockerState: dockerStateCanary{owner: "owner", client: claims}}
 	name := c.workspaceName(Request{Principal: dockerStatePrincipal, Workspace: "fleet-test"})
 	if _, enabled := c.dockerState.forWorkspace(name, dockerStatePrincipal); enabled {
-		t.Fatal("omitted limit must leave the fleet disabled")
+		t.Fatal("omitted fleet flag must leave the fleet disabled")
 	}
-	c.dockerState.limit = &limit
+	c.dockerState.fleet = true
 	d, enabled := c.dockerState.forWorkspace(name, dockerStatePrincipal)
 	if !enabled {
 		t.Fatal("configured Stack principal must use persistent storage")
@@ -140,22 +138,17 @@ func TestFleetDockerStateLimitRetriesAndAllowsReattachment(t *testing.T) {
 		return podManifest{object: podspec.Pod{Spec: podspec.Object{"volumes": []podspec.Object{volume}}}}
 	}
 	first := newManifest()
-	if err := c.prepareDockerState(ctx, d, &first); err != nil {
+	if err := d.prepare(ctx, &first); err != nil {
 		t.Fatal(err)
 	}
-	limit = 0
 	replacement := newManifest()
-	if err := c.prepareDockerState(ctx, d, &replacement); err != nil || claims.creates != 1 {
-		t.Fatalf("draining must allow reattachment: %v", err)
+	if err := d.prepare(ctx, &replacement); err != nil || claims.creates != 1 {
+		t.Fatalf("expected reattachment: %v", err)
 	}
 	other := d
 	other.sandbox = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	fresh := newManifest()
-	var refusal *Refusal
-	if err := c.prepareDockerState(ctx, other, &fresh); !errors.As(err, &refusal) || !refusal.Retry || refusal.Status != 503 {
-		t.Fatalf("new workspace must enter retry path at cap: %v", err)
-	}
-	if claims.creates != 1 {
-		t.Fatal("capacity refusal allocated a claim")
+	if err := other.prepare(ctx, &fresh); err != nil || claims.creates != 2 {
+		t.Fatalf("expected independent allocation: %v", err)
 	}
 }

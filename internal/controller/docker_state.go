@@ -12,7 +12,6 @@ import (
 )
 
 const (
-	dockerStateMaxClaims = 13
 	dockerStatePrincipal = "paseo-daemon-anyshift-stack"
 	dockerStateClass     = "lg-anyshift-nvme-x1-immediate-delete"
 	dockerStateSize      = "64Gi"
@@ -33,51 +32,18 @@ type dockerStateClient interface {
 type dockerStateCanary struct {
 	sandbox, owner string
 	client         dockerStateClient
-	limit          *int
+	fleet          bool
 }
 
 func (d dockerStateCanary) forWorkspace(name, principal string) (dockerStateCanary, bool) {
 	if name == d.sandbox && d.sandbox != "" {
 		return d, true
 	}
-	if d.limit != nil && principal == dockerStatePrincipal && dockerStateSandboxName.MatchString(name) {
+	if d.fleet && principal == dockerStatePrincipal && dockerStateSandboxName.MatchString(name) {
 		d.sandbox = name
 		return d, true
 	}
 	return d, false
-}
-
-func (c *Controller) prepareDockerState(ctx context.Context, d dockerStateCanary, manifest *podManifest) error {
-	if d.limit == nil {
-		return d.prepare(ctx, manifest)
-	}
-	// The leader serializes the quota check and create across workspace locks.
-	release, err := c.locks.acquire(ctx, "docker-state-allocation")
-	if err != nil {
-		return err
-	}
-	defer release()
-	claim, err := d.claim(ctx)
-	if err != nil {
-		return err
-	}
-	if claim == nil {
-		claims, err := d.client.ListDockerStateClaims(ctx)
-		if err != nil {
-			return err
-		}
-		count := 0
-		for _, claim := range claims {
-			name, named := strings.CutSuffix(claim.Metadata.Name, "-docker-state")
-			if named && dockerStateSandboxName.MatchString(name) {
-				count++
-			}
-		}
-		if count >= *d.limit {
-			return &Refusal{Status: 503, Retry: true, Message: "Stack Docker state storage is at capacity. Retry after a sandbox retires."}
-		}
-	}
-	return d.prepare(ctx, manifest)
 }
 
 func (d dockerStateCanary) name() string { return d.sandbox + "-docker-state" }
@@ -133,7 +99,7 @@ func (d dockerStateCanary) prepare(ctx context.Context, manifest *podManifest) e
 // evidence of teardown because eviction and replacement also remove the Pod.
 func (c *Controller) reconcileDockerState(ctx context.Context) error {
 	d := c.dockerState
-	if d.limit == nil {
+	if !d.fleet {
 		return c.reconcileDockerStateClaim(ctx, d)
 	}
 	claims, err := d.client.ListDockerStateClaims(ctx)

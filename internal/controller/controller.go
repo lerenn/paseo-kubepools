@@ -561,7 +561,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 	}
 	defer release()
 	storage, persistent := c.dockerState.forWorkspace(name, call.Principal)
-	if persistent && storage.limit != nil && (call.Profile != "anyshift-stack" || !profile.docker) {
+	if persistent && storage.fleet && (call.Profile != "anyshift-stack" || !profile.docker) {
 		persistent = false
 	}
 	if persistent {
@@ -657,7 +657,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			}
 		}
 		if persistent {
-			if err := c.prepareDockerState(ctx, storage, &desired); err != nil {
+			if err := storage.prepare(ctx, &desired); err != nil {
 				return nil, err
 			}
 		}
