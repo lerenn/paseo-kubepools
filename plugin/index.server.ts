@@ -450,7 +450,8 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(workspacesList, async (_, { paseo }) => {
     const c = await configuration();
-    const list = await paseo.workspaces.list();
+    // Bots and other background workspaces can inherit a sandbox at creation.
+    const list = await paseo.workspaces.list({ includeBackground: true });
     const effective = withWorkspaceExecution(c, list.entries);
     const rows = await Promise.all(
       list.entries.map(async (w) => {
