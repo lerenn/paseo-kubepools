@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.31
+
+- Show sandbox assignments for background workspaces, including Bots, so users can disable or change them.
+
 ## v0.9.28
 
 - Share concurrent repository checks and bound sandbox launch waits during controller recovery.
