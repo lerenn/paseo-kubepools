@@ -227,6 +227,7 @@ func (q *Queue) Finish(id string, accounting Accounting) error {
 		e := s.Entries[c.RequestID]
 		p := s.Pools[e.Pool]
 		p.Unspent -= e.Cost.NewDisk
+		p.SpentSinceInventory += e.Cost.NewDisk
 		c.Closed = true
 		if c.Restore != nil {
 			s.InvalidCycles[c.Restore.CycleID] = true

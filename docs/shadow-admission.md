@@ -99,7 +99,9 @@ The first positive credit consumes that operation. Partial credit is conservativ
 A refresh cannot mint a second credit or reuse a claim under a new ID.
 
 Pruned bytes in an existing claim provide no credit. Ending compute consumes
-the disk debit. Only an independent settled return can replenish it. A missing, expired or unconfirmed budget
+both the disk credit and the latest verified inventory allowance. Repeating
+the same report cannot reset either. A newer inventory can verify remaining
+headroom. Only a separate settled return supplies new credit. A missing, expired or unconfirmed budget
 blocks positive disk demand. Skip requests waiting for disk before selecting a
 winner so fitting work can proceed. Keep their original age.
 

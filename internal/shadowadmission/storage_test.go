@@ -191,3 +191,38 @@ func TestCreditSurvivesOnlyOnce(t *testing.T) {
 	check(t, err)
 	require(t, c == nil)
 }
+
+func TestFinishedDiskStillConsumesLatestInventory(t *testing.T) {
+	_, s, _ := fixture(t)
+	q := newQueue(t, Resources{Units: 2, NewDisk: 10})
+	a, d := capacity("a", 1, 5)
+	check(t, record(q, 1, a, d))
+	b, d := capacity("b", 2, 5)
+	d.Allocatable, d.Backing, d.Quota = 10, 10, 10
+	check(t, record(q, 2, b, d))
+	d.Revision++
+	d.Backing = 5
+	check(t, record(q, 3, b, d))
+	for i := range 2 {
+		r := job(i, false, 1)
+		r.Cost.NewDisk = 5
+		submit(t, q, s, 3, r)
+	}
+	first, err := q.Reserve(4, "shared", "one", s)
+	check(t, err)
+	require(t, first != nil)
+	commit(t, q, s, 4, first)
+	check(t, q.Finish(first.ID, ended(first.ID)))
+	q = restart(t, q)
+	check(t, record(q, 5, b, d))
+	second, err := q.Reserve(5, "shared", "two", s)
+	check(t, err)
+	require(t, second == nil)
+	// A new authoritative report can confirm fresh backing for the
+	// remaining unspent credit. The previous report cannot do so.
+	d.Revision++
+	check(t, record(q, 6, b, d))
+	second, err = q.Reserve(6, "shared", "two", s)
+	check(t, err)
+	require(t, second != nil && second.RequestID != first.RequestID)
+}

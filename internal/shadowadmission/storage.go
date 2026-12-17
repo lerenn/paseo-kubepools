@@ -120,6 +120,7 @@ func (q *Queue) RecordDisk(now int64, expected DiskScope, wire []byte, d DiskRep
 		}
 		s.Credits[c.OperationID] = old
 		p.Disk = d
+		p.SpentSinceInventory = 0
 		return nil
 	})
 }
@@ -129,7 +130,8 @@ func (p *pool) budget(now int64) int64 {
 	if !d.Confirmed || d.ValidUntil <= now {
 		return 0
 	}
-	return min(p.Unspent, d.Allocatable, d.Quota, d.Backing)
+	limits := min(d.Allocatable, d.Quota, d.Backing)
+	return min(p.Unspent, max(0, limits-p.SpentSinceInventory))
 }
 
 func (s *state) covered(e *entry) bool {

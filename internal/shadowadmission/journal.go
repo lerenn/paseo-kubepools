@@ -19,10 +19,11 @@ var (
 )
 
 type pool struct {
-	Disk    DiskReport
-	Unspent int64
-	Size    Resources
-	Returns int
+	Disk                DiskReport
+	Unspent             int64
+	SpentSinceInventory int64
+	Size                Resources
+	Returns             int
 }
 
 type state struct {
