@@ -265,7 +265,7 @@ func TestSecondCycle(t *testing.T) {
 	next, err := f.store.Bind(q)
 	must(t, err)
 	unknown(t, f.store.Lookup(old.Request))
-	if next.WriterID != "writer-c" || next.ReceiptID == old.ReceiptID || f.read(t).History[0] != old {
+	if next.WriterID != "writer-c" || next.ReceiptID == old.ReceiptID || f.read(t).History[0].Binding != old {
 		t.Fatal("cycle reuse")
 	}
 }

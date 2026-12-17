@@ -36,6 +36,12 @@ type Native struct {
 	Transcript                                                           Digest
 }
 
+func (n Native) sameSession(old Native) bool {
+	// Authorized turns may append to the transcript between settled cycles.
+	n.Transcript = old.Transcript
+	return n == old
+}
+
 type Volume struct {
 	Kind, ClaimUID, PVUID, Owner, Class, Access      string
 	GiB                                              int
@@ -82,6 +88,8 @@ type Reservation struct {
 // Quiet maps contain affirmative proofs only. Omitted, active or unknown
 // categories, including another client writing shared refs, cannot pass.
 type Snapshot struct {
+	Rebuild     Manifest
+	Rehydration Rehydration
 	Subject
 	Fence
 	Layout

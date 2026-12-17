@@ -3,7 +3,6 @@
 package shadowstorage
 
 import (
-	"maps"
 	"testing"
 )
 
@@ -257,7 +256,7 @@ func TestFingerprintAndMappingChanges(t *testing.T) {
 	f.o.refresh()
 	m := f.o.Mounts["git-worktrees"]
 	m.Source = "different-admin"
-	f.o.Mounts = maps.Clone(f.o.Mounts)
+
 	f.o.Mounts["git-worktrees"] = m
 	held(t, f.store.Observe(f.cycle.ID, f.o))
 }

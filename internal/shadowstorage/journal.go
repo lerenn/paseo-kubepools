@@ -20,14 +20,24 @@ type Store struct {
 	Now  func() uint64
 }
 
+type settlement struct {
+	Binding  Receipt
+	Capacity *CapacityReturn
+	Plan     plan
+}
+
 type record struct {
+	OperationID                     string
+	Capacity                        *CapacityReturn
+	Plan                            plan
+	Cold                            string
 	CycleID, Stage                  string
 	Current                         Snapshot
 	Source, CheckpointID, Candidate string
 	LastBoundary                    uint64
 	Pending                         *Request
 	Receipt                         *Receipt
-	History                         []Receipt
+	History                         []settlement
 	Invalid                         bool
 }
 
@@ -118,4 +128,35 @@ func (s Store) save(r *record) error {
 		return err
 	}
 	return syncDir(root)
+}
+
+// Progress is for cold reconciliation only. It never grants a writer.
+// Reclaimed is present only after an authoritative cold image commit.
+type Progress struct {
+	OperationID string
+	Capacity    *CapacityReturn
+	Cycle       Cycle
+	Stage       string
+	At          Fence
+	Invalid     bool
+	Reclaimed   *Accounting
+}
+
+func (s Store) Progress() (Progress, error) {
+	var p Progress
+	err := s.locked(func(r *record) error {
+		p = Progress{OperationID: r.OperationID, Capacity: r.Capacity, Cycle: Cycle{r.CycleID, r.CheckpointID}, Stage: r.Stage, At: r.Current.Fence, Invalid: r.Invalid}
+		if r.Cold != "" {
+			if err := s.checkCold(r); err != nil {
+				return err
+			}
+			a := r.Plan.accounting()
+			p.Reclaimed = &a
+		}
+		return nil
+	})
+	if err != nil {
+		return Progress{}, err
+	}
+	return p, nil
 }

@@ -189,11 +189,9 @@ func TestNativeMismatchEvenWithNewDigests(t *testing.T) {
 	for _, name := range []string{"native.json", "transcript"} {
 		f := fresh(t, "standard", "idle")
 		path := filepath.Join(f.source(), "sessions/sessions", name)
-		_, err := os.ReadFile(path)
-		must(t, err)
 		must(t, os.WriteFile(path, []byte("different"), 0600))
 		f.measure(t)
-		_, err = f.store.Seal(f.o, nil)
+		_, err := f.store.Seal(f.o, nil)
 		held(t, err)
 	}
 }

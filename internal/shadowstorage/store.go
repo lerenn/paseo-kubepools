@@ -51,13 +51,13 @@ func (s Store) Seal(o Snapshot, settled *Receipt) (Cycle, error) {
 			}
 		case "bound":
 			old := r.Current
-			if settled == nil || r.Receipt == nil || *settled != *r.Receipt || o.PodID != settled.WriterID ||
+			if settled == nil || !old.valid(s.Now()) || !r.sameClaims(o) || r.Receipt == nil || *settled != *r.Receipt || o.PodID != settled.WriterID ||
 				o.WorkspaceID != old.WorkspaceID || o.OwnerID != old.OwnerID || o.OwnerGeneration != old.OwnerGeneration ||
-				o.RouteID != old.RouteID || o.RouteGeneration < old.RouteGeneration || o.Native != old.Native ||
+				o.RouteID != old.RouteID || o.RouteGeneration < old.RouteGeneration || !o.Native.sameSession(old.Native) ||
 				o.BarrierID == old.BarrierID || o.ProviderTerm < old.ProviderTerm || o.SnapshotRevision <= old.SnapshotRevision {
 				return ErrHeld
 			}
-			r.History = append(r.History, *settled)
+			r.History = append(r.History, settlement{*settled, r.Capacity, r.Plan})
 			r.Source = r.Candidate
 		default:
 			return ErrHeld
@@ -71,6 +71,13 @@ func (s Store) Seal(o Snapshot, settled *Receipt) (Cycle, error) {
 		}
 		*r = record{Stage: "sealed", CycleID: rand.Text(), Current: o, CheckpointID: checkpoint,
 			Source: r.Source, LastBoundary: o.SnapshotRevision, History: r.History}
+		r.Plan, err = s.makePlan(r)
+		if err != nil {
+			return err
+		}
+		if !o.valid(s.Now()) {
+			return ErrHeld
+		}
 		if err = s.save(r); err != nil {
 			return err
 		}
@@ -103,11 +110,11 @@ func (s Store) Observe(cycleID string, o Snapshot) error {
 	return s.locked(func(r *record) error {
 		old := r.Current
 		if cycleID == "" || r.CycleID != cycleID || r.Invalid || o.ProviderTerm < old.ProviderTerm ||
-			o.SnapshotRevision < old.SnapshotRevision {
+			(o.ProviderTerm == old.ProviderTerm && o.SnapshotRevision < old.SnapshotRevision) {
 			return ErrHeld
 		}
-		safe := old.valid(s.Now()) && o.valid(s.Now()) && o.Subject == old.Subject && o.PodID == old.PodID &&
-			o.Native == old.Native && o.Profile == old.Profile && maps.Equal(o.Volumes, old.Volumes) &&
+		safe := o.SnapshotRevision >= old.SnapshotRevision && old.valid(s.Now()) && o.valid(s.Now()) && o.Subject == old.Subject && o.PodID == old.PodID &&
+			reflect.DeepEqual(old.Rebuild, o.Rebuild) && o.Native == old.Native && o.Profile == old.Profile && maps.Equal(o.Volumes, old.Volumes) &&
 			maps.Equal(o.Mounts, old.Mounts) && maps.Equal(o.Fingerprints, old.Fingerprints)
 		if o.Fence == old.Fence {
 			if safe && reflect.DeepEqual(o, old) {
@@ -139,13 +146,21 @@ func (s Store) Observe(cycleID string, o Snapshot) error {
 }
 
 func (s Store) intact(r *record, candidate bool) error {
-	if !image(r.CheckpointID) {
+	if !image(r.CheckpointID) || r.Plan.CycleID != r.CycleID || r.Plan.CheckpointID != r.CheckpointID {
 		return ErrHeld
 	}
 	for _, name := range []string{r.Source, r.CheckpointID} {
 		if err := checkTree(filepath.Join(s.Root, name), r.Current); err != nil {
 			return err
 		}
+	}
+	if r.Cold != "" {
+		if err := s.checkCold(r); err != nil {
+			return err
+		}
+	}
+	if err := s.checkInputs(r); err != nil {
+		return err
 	}
 	if candidate {
 		if !image(r.Candidate) {
@@ -194,7 +209,7 @@ func (r *record) matches(q Request, now uint64) bool {
 // ReturnRequested persists one conditional reservation, never a writer.
 func (s Store) ReturnRequested(q Request) error {
 	return s.locked(func(r *record) error {
-		if r.Stage != "parked" || !r.matches(q, s.Now()) {
+		if r.Stage != "parked" || !r.matches(q, s.Now()) || !r.prepared() {
 			return ErrHeld
 		}
 		if err := s.intact(r, false); err != nil {
@@ -208,23 +223,26 @@ func (s Store) ReturnRequested(q Request) error {
 // Verify copies outside the lock. A lost barrier, fenced absence or leadership
 // change can win during the copy. A stale copy has no binding or authority.
 func (s Store) Verify(q Request) error {
-	var o Snapshot
+	var snapshot record
 	err := s.locked(func(r *record) error {
 		if r.Stage != "restoring" || !r.matches(q, s.Now()) {
 			return ErrHeld
 		}
-		o = r.Current
-		return nil
+		// Consume the build right before copying. A crash or failed copy
+		// holds this attempt for reconciliation rather than rebuilding.
+		r.Stage = "building"
+		snapshot = *r
+		return s.save(r)
 	})
 	if err != nil {
 		return err
 	}
-	name, err := cloneTree(s.Root, filepath.Join(s.Root, q.CheckpointID), o)
+	name, err := s.restore(&snapshot)
 	if err != nil {
 		return err
 	}
 	return s.locked(func(r *record) error {
-		if r.Stage != "restoring" || !r.matches(q, s.Now()) {
+		if r.Stage != "building" || !r.matches(q, s.Now()) {
 			return ErrHeld
 		}
 		r.Candidate = name
@@ -241,7 +259,7 @@ func (s Store) Verify(q Request) error {
 func (s Store) Bind(q Request) (Receipt, error) {
 	var result Receipt
 	err := s.locked(func(r *record) error {
-		if r.Stage != "verified" || !r.matches(q, s.Now()) || r.Pending == nil || *r.Pending != q {
+		if r.Stage != "verified" || !r.prepared() || !r.matches(q, s.Now()) || r.Pending == nil || *r.Pending != q {
 			return ErrHeld
 		}
 		if err := s.intact(r, true); err != nil {
@@ -283,7 +301,7 @@ func (s Store) Lookup(q Request) Result {
 		}
 		switch r.Stage {
 		case "bound":
-			if r.Receipt == nil || r.Receipt.Request != q || r.Receipt.Version != Version || !ids(r.Receipt.ReceiptID) ||
+			if !r.prepared() || r.Receipt == nil || r.Receipt.Request != q || r.Receipt.Version != Version || !ids(r.Receipt.ReceiptID) ||
 				r.Receipt.WriterID != r.Current.Return.Candidate {
 				return ErrHeld
 			}

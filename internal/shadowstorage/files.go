@@ -112,6 +112,10 @@ func cloneTree(root, source string, s Snapshot) (string, error) {
 // Hash paths, file types, modes, link targets and logical contents in sorted
 // order, optionally copying them. Unrepresentable objects veto the whole tree.
 func tree(root, dst string) (Digest, error) {
+	return project(root, dst, nil)
+}
+
+func project(root, dst string, omit func(string) bool) (Digest, error) {
 	if !directory(root) {
 		return Digest{}, errStorage
 	}
@@ -124,6 +128,9 @@ func tree(root, dst string) (Digest, error) {
 		name, err := filepath.Rel(root, path)
 		if err != nil || !utf8.ValidString(name) {
 			return errStorage
+		}
+		if omit != nil && !d.IsDir() && omit(name) {
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
