@@ -34,7 +34,7 @@ func directory(path string) bool {
 }
 
 // All paths are private, trusted fixture roots. Only accepted role names
-// are used to construct paths. Never walk through a fixture symlink.
+// are used to construct paths. Copy links as links and keep their resolution within a volume.
 func checkTree(root string, s Snapshot) error {
 	if !directory(root) {
 		return errStorage
@@ -119,9 +119,14 @@ func project(root, dst string, omit func(string) bool) (Digest, error) {
 	if !directory(root) {
 		return Digest{}, errStorage
 	}
+	volume, err := os.OpenRoot(root)
+	if err != nil {
+		return Digest{}, err
+	}
+	defer volume.Close()
 	h := sha256.New()
 	var dirs []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -163,6 +168,11 @@ func project(root, dst string, omit func(string) bool) (Digest, error) {
 		case mode&os.ModeSymlink != 0:
 			link, err := os.Readlink(path)
 			if err != nil || filepath.IsAbs(link) || !filepath.IsLocal(filepath.Join(filepath.Dir(name), link)) || !utf8.ValidString(link) {
+				return errStorage
+			}
+			// Resolve the entire chain within this physical volume. Cleaning
+			// the link text alone misses ".." following a directory link.
+			if _, err := volume.Stat(name); err != nil {
 				return errStorage
 			}
 			fmt.Fprintf(h, "%q", link)

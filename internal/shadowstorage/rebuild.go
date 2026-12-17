@@ -97,6 +97,20 @@ func (s Store) trial(p RebuildProof, it item) bool {
 	return err == nil && got == p.Contents
 }
 
+// Evaluate every selected recipe and the host at the same instant, after
+// expensive hashing and again at the journal publication boundary.
+func (r *record) authorizedAt(now uint64) bool {
+	if !r.Current.valid(now) {
+		return false
+	}
+	for name, it := range r.Plan.Items {
+		if it.Action == "rebuild" && r.Current.Rebuild.Files[name].Recipe.Until <= now {
+			return false
+		}
+	}
+	return true
+}
+
 func (s Store) checkInputs(r *record) error {
 	for name, it := range r.Plan.Items {
 		if it.Action == "rebuild" && !s.inputs(r.Current.Rebuild.Files[name]) {

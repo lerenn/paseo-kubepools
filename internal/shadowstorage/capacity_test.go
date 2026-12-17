@@ -188,3 +188,48 @@ func TestNoReclaimWithoutSupport(t *testing.T) {
 		}
 	}
 }
+
+// Cross the recipe deadline while the host capabilities remain valid.
+// The first read by inputs is still authorized. Bind also checks the request
+// first. Expire during tree verification or just before journal publication.
+func TestExpiryDuringCommit(t *testing.T) {
+	for _, tc := range []struct {
+		step       string
+		validReads int
+	}{{"settle", 1}, {"settle", 2}, {"bind", 2}, {"bind", 3}, {"lookup", 2}} {
+		t.Run(tc.step, func(t *testing.T) {
+			f := selective(t)
+			a := f.reclaim(t)
+			if tc.step != "settle" {
+				f.confirm(t)
+				f.provision(a)
+				f.advance(t, "verified")
+				if tc.step == "lookup" {
+					f.advance(t, "bound")
+				}
+			}
+			before := f.read(t)
+			reads := 0
+			f.store.Now = func() uint64 {
+				reads++
+				if reads <= tc.validReads {
+					return 24
+				}
+				return 25
+			}
+			switch tc.step {
+			case "settle":
+				held(t, f.store.ConfirmReturn(before.expectedReturn()))
+			case "bind":
+				_, err := f.store.Bind(f.q)
+				held(t, err)
+			case "lookup":
+				unknown(t, f.store.Lookup(f.q))
+			}
+			after := f.read(t)
+			if reads <= tc.validReads || after.Stage != before.Stage || (before.Capacity == nil && after.Capacity != nil) || (before.Receipt == nil && after.Receipt != nil) {
+				t.Fatal("expiry failed to fence the dependent transition")
+			}
+		})
+	}
+}

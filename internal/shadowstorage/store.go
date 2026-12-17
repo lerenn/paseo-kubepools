@@ -170,7 +170,7 @@ func (s Store) intact(r *record, candidate bool) error {
 			return err
 		}
 	}
-	if !r.Current.valid(s.Now()) {
+	if !r.authorizedAt(s.Now()) {
 		return ErrHeld
 	}
 	return nil

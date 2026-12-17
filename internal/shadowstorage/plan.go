@@ -283,7 +283,7 @@ func (s Store) checkCold(r *record) error {
 func (r *record) prepared() bool {
 	a := r.Plan.accounting()
 	if a.RebuildItems == 0 {
-		return r.Cold == ""
+		return r.Cold == "" && r.Current.Rehydration == (Rehydration{})
 	}
 	v := r.Current
 	proof := v.Rehydration
@@ -291,7 +291,7 @@ func (r *record) prepared() bool {
 		return false
 	}
 	if a.EligibleClaimBytes == 0 {
-		return true
+		return !proof.Provisioned && proof.Cache == (Volume{}) && proof.CacheMount == (Mount{})
 	}
 	expected := v.Volumes["go-cache"]
 	expected.ClaimUID, expected.PVUID = v.Rebuild.NewClaimUID, v.Rebuild.NewPVUID

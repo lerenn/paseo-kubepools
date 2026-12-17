@@ -290,3 +290,22 @@ func TestFailedRehydration(t *testing.T) {
 		})
 	}
 }
+
+func TestUnexpectedCacheReplacement(t *testing.T) {
+	for _, runtimeOnly := range []bool{false, true} {
+		f := cacheFixture(t, false, 128)
+		f.o.Rebuild.DedicatedGo = false
+		if runtimeOnly {
+			f.provision(f.reclaim(t))
+		} else {
+			f.o.Rebuild.Supported = false
+			f.advance(t, "parked")
+		}
+		f.o.Rehydration.Provisioned = true
+		f.o.Rehydration.Cache = f.o.Volumes["go-cache"]
+		f.o.Rehydration.Cache.ClaimUID = "unrequested"
+		f.offer(t)
+		held(t, f.store.ReturnRequested(f.q))
+		unknown(t, f.store.Lookup(f.q))
+	}
+}

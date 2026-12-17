@@ -124,6 +124,11 @@ func (s Store) save(r *record) error {
 	if err != nil {
 		return err
 	}
+	// A deadline can pass while syncing the temporary journal. Never
+	// prevent a safety latch or a tombstone from revoking authority.
+	if !r.Invalid && r.Stage != "resident" && r.Stage != "absent" && !r.authorizedAt(s.Now()) {
+		return ErrHeld
+	}
 	if err = os.Rename(f.Name(), filepath.Join(root, "state")); err != nil {
 		return err
 	}

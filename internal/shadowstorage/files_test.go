@@ -195,3 +195,41 @@ func TestNativeMismatchEvenWithNewDigests(t *testing.T) {
 		held(t, err)
 	}
 }
+
+func TestLinkChainContainment(t *testing.T) {
+	for _, tc := range []struct {
+		name, target string
+		safe         bool
+	}{
+		{"inside", "back/worktree/data", true},
+		{"cross-volume", "back/../sessions/sessions/transcript", false},
+		{"dangling", "back/missing", false},
+		{"cycle", "link", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fresh(t, "standard", "idle")
+			root := filepath.Join(f.source(), "home")
+			dir := filepath.Join(root, "worktree")
+			must(t, os.Symlink("..", filepath.Join(dir, "back")))
+			must(t, os.Symlink(tc.target, filepath.Join(dir, "link")))
+			// Measure the modified inventory from scratch. A stale digest alone
+			// would hide a link that looks local until an earlier link is resolved.
+			sum, err := tree(root, "")
+			if !tc.safe {
+				held(t, err)
+				return
+			}
+			must(t, err)
+			v := f.o.Volumes["home"]
+			v.Contents = sum
+			f.o.Volumes["home"] = v
+			f.advance(t, "bound")
+			base := filepath.Join(f.store.Root, f.read(t).Candidate, "home", "worktree")
+			got, err := filepath.EvalSymlinks(filepath.Join(base, "link"))
+			must(t, err)
+			if got != filepath.Join(base, "data") {
+				t.Fatal("restored link points outside candidate")
+			}
+		})
+	}
+}
