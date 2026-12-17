@@ -20,6 +20,10 @@ type DockerStateClaim struct {
 	} `json:"spec"`
 }
 
+func (k *KubeClient) ListDockerStateClaims(ctx context.Context) ([]DockerStateClaim, error) {
+	return listResource[DockerStateClaim](ctx, k, k.path("/api/v1", "persistentvolumeclaims", ""), "")
+}
+
 func (k *KubeClient) GetDockerStateClaim(ctx context.Context, name string) (*DockerStateClaim, error) {
 	var claim DockerStateClaim
 	found, err := k.request(ctx, http.MethodGet, k.path("/api/v1", "persistentvolumeclaims", name), nil, &claim)

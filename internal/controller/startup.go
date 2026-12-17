@@ -15,6 +15,7 @@ import (
 )
 
 type controllerConfig struct {
+	DockerStateFleet  bool   `json:"dockerStateFleet"`
 	DockerStateCanary string `json:"dockerStateCanary"`
 	WarmCompatibility *struct {
 		From string `json:"from"`
@@ -77,6 +78,9 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if config.DockerStateCanary != "" && (!hasLeadership || !dockerStateSandboxName.MatchString(config.DockerStateCanary)) {
 		return errors.New("dockerStateCanary requires controller leadership and exactly one stable sandbox name")
 	}
+	if config.DockerStateFleet && (!hasLeadership || config.DockerStateCanary != "") {
+		return errors.New("dockerStateFleet requires leadership and no canary selector")
+	}
 	profiles, gid, err := load(config.Profiles, owner, releaseRevision)
 	if err != nil {
 		return err
@@ -109,7 +113,7 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		logError = func(error) {}
 	}
 	c := &Controller{
-		dockerState: dockerStateCanary{sandbox: config.DockerStateCanary, owner: owner.UID, client: client},
+		dockerState: dockerStateCanary{sandbox: config.DockerStateCanary, fleet: config.DockerStateFleet, owner: owner.UID, client: client},
 		client:      client, store: store, opener: opener, directExecImage: config.DirectExecImage, principals: config.Principals, profiles: profiles,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),

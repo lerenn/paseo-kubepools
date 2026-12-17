@@ -175,7 +175,7 @@ func (c *Controller) runMaintenance(ctx context.Context, label string, interval 
 }
 
 func (c *Controller) startMaintenance(ctx context.Context) {
-	if c.dockerState.sandbox != "" {
+	if c.dockerState.sandbox != "" || c.dockerState.fleet {
 		go c.runMaintenance(ctx, "Docker state teardown", time.Second, c.reconcileDockerState)
 	}
 

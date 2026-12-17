@@ -16,8 +16,18 @@ type memoryDockerClaims struct {
 	creates int
 }
 
-func (m *memoryDockerClaims) GetDockerStateClaim(context.Context, string) (*leadership.DockerStateClaim, error) {
-	return m.claim, nil
+func (m *memoryDockerClaims) ListDockerStateClaims(context.Context) ([]leadership.DockerStateClaim, error) {
+	if m.claim == nil {
+		return nil, nil
+	}
+	return []leadership.DockerStateClaim{*m.claim}, nil
+}
+
+func (m *memoryDockerClaims) GetDockerStateClaim(_ context.Context, name string) (*leadership.DockerStateClaim, error) {
+	if m.claim != nil && m.claim.Metadata.Name == name {
+		return m.claim, nil
+	}
+	return nil, nil
 }
 
 func (m *memoryDockerClaims) CreateDockerStateClaim(_ context.Context, claim *leadership.DockerStateClaim) error {
@@ -90,9 +100,13 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 		t.Fatalf("stop did not persist teardown before attempting Pod deletion: %v", err)
 	}
 
-	// A new controller can finish teardown from the claim alone.
+	// A new fleet controller can discover and finish a teardown recorded by
+	// the single-sandbox controller without the old sandbox configured.
 	kube.pod = nil
-	restarted := &Controller{client: kube, store: store, dockerState: c.dockerState}
+	restarted := &Controller{
+		client: kube, store: store,
+		dockerState: dockerStateCanary{owner: "owner", client: claims, fleet: true},
+	}
 	for range 2 {
 		if err := restarted.reconcileDockerState(ctx); err != nil {
 			t.Fatal(err)
@@ -100,5 +114,41 @@ func TestDockerStateRetainedAcrossReplacementAndReconciledAfterStop(t *testing.T
 	}
 	if claims.claim != nil {
 		t.Fatal("teardown did not delete the claim")
+	}
+}
+
+func TestFleetDockerStateAllowsConcurrentClaimsAndReattachment(t *testing.T) {
+	ctx := context.Background()
+	claims := &memoryDockerClaims{}
+	c := &Controller{dockerState: dockerStateCanary{owner: "owner", client: claims}}
+	name := c.workspaceName(Request{Principal: dockerStatePrincipal, Workspace: "fleet-test"})
+	if _, enabled := c.dockerState.forWorkspace(name, dockerStatePrincipal); enabled {
+		t.Fatal("omitted fleet flag must leave the fleet disabled")
+	}
+	c.dockerState.fleet = true
+	d, enabled := c.dockerState.forWorkspace(name, dockerStatePrincipal)
+	if !enabled {
+		t.Fatal("configured Stack principal must use persistent storage")
+	}
+	if _, enabled := c.dockerState.forWorkspace(name, "different-principal"); enabled {
+		t.Fatal("fleet leaked to another principal")
+	}
+	newManifest := func() podManifest {
+		volume := podspec.Object{"name": "docker-state", "emptyDir": podspec.Object{"sizeLimit": "28Gi"}}
+		return podManifest{object: podspec.Pod{Spec: podspec.Object{"volumes": []podspec.Object{volume}}}}
+	}
+	first := newManifest()
+	if err := d.prepare(ctx, &first); err != nil {
+		t.Fatal(err)
+	}
+	replacement := newManifest()
+	if err := d.prepare(ctx, &replacement); err != nil || claims.creates != 1 {
+		t.Fatalf("expected reattachment: %v", err)
+	}
+	other := d
+	other.sandbox = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fresh := newManifest()
+	if err := other.prepare(ctx, &fresh); err != nil || claims.creates != 2 {
+		t.Fatalf("expected independent allocation: %v", err)
 	}
 }

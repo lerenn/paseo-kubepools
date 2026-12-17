@@ -1,0 +1,18 @@
+{
+  "version": "sandbox.restore.v1",
+  "receiptId": "receipt-1",
+  "workspaceId": "workspace-a",
+  "cycleId": "cycle-1",
+  "ownerId": "owner-a",
+  "ownerGeneration": 7,
+  "routeId": "route-a",
+  "routeGeneration": 4,
+  "providerTerm": 3,
+  "barrierId": "barrier-1",
+  "snapshotRevision": 12,
+  "checkpointId": "checkpoint-1",
+  "sessionId": "session-a",
+  "requestId": "return-1",
+  "reservationId": "reservation-1",
+  "writerId": "writer-b"
+}

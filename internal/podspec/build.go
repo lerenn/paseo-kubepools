@@ -432,12 +432,37 @@ func (v *buildVolumeSet) relay(settings *Relay) Object {
 }
 
 // UseDockerStateClaim changes the Docker data source while keeping the two
-// DinD mounts and the pod-local socket unchanged.
+// DinD mounts and the pod-local socket unchanged. The Stack profile's 6 GiB
+// request also covers disk-backed Docker data on the EmptyDir path. With a PVC
+// the request only needs to cover node-local DinD scratch.
 func UseDockerStateClaim(pod Pod, claim string) bool {
 	for _, volume := range objects(pod.Spec["volumes"]) {
 		if volume["name"] == "docker-state" && volume["emptyDir"] != nil {
 			delete(volume, "emptyDir")
 			volume["persistentVolumeClaim"] = Object{"claimName": claim}
+			// A fresh claim needs initial group setup. A reattached Docker
+			// filesystem must retain the modes and groups inside image layers.
+			// Direct exec can add fsGroup later in the launch path.
+			security := cloneObject(object(pod.Spec["securityContext"]))
+			security["fsGroupChangePolicy"] = "OnRootMismatch"
+			pod.Spec["securityContext"] = security
+			for _, container := range objects(pod.Spec["containers"]) {
+				if container["name"] != "docker" {
+					continue
+				}
+				resources := object(container["resources"])
+				requests := object(resources["requests"])
+				if requests["ephemeral-storage"] == "6Gi" {
+					// Profiles are reused by concurrent launches. Copy both
+					// levels before applying the PVC-only request.
+					resources = cloneObject(resources)
+					requests = cloneObject(requests)
+					requests["ephemeral-storage"] = "1Gi"
+					resources["requests"] = requests
+					container["resources"] = resources
+				}
+				break
+			}
 			return true
 		}
 	}

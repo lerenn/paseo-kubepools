@@ -267,7 +267,7 @@ func TestAnyshiftStackGoCacheVolume(t *testing.T) {
 	if !slices.ContainsFunc(objects(pod.Spec["volumes"]), func(v Object) bool {
 		claim := object(object(object(v["ephemeral"])["volumeClaimTemplate"])["spec"])
 		return v["name"] == goCacheName && claim["storageClassName"] == "cache-class" &&
-			object(object(claim["resources"])["requests"])["storage"] == "16Gi"
+			object(object(claim["resources"])["requests"])["storage"] == "8Gi"
 	}) {
 		t.Fatal("missing bounded pod-owned cache claim")
 	}
@@ -279,5 +279,41 @@ func TestAnyshiftStackGoCacheVolume(t *testing.T) {
 	if !HasGoCache(pod) || len(objects(pod.Spec["initContainers"])) != 0 ||
 		object(pod.Spec["securityContext"])["fsGroup"] != nil {
 		t.Fatal("cache should reuse the direct-exec group without creating a root initializer")
+	}
+}
+
+func TestDockerStateClaimReducesOnlyStackSidecarEphemeralRequest(t *testing.T) {
+	resources := Object{
+		"requests": Object{"cpu": "100m", "memory": "1Gi", "ephemeral-storage": "6Gi"},
+		"limits":   Object{"memory": "8Gi", "ephemeral-storage": "30Gi"},
+	}
+	main := Object{"name": "main", "resources": Object{"requests": Object{"ephemeral-storage": "2Gi"}}}
+	docker := Object{"name": "docker", "resources": resources}
+	volume := Object{"name": "docker-state", "emptyDir": Object{"sizeLimit": "28Gi"}}
+	security := Object{"runAsNonRoot": true}
+	pod := Pod{Spec: Object{"volumes": []Object{volume}, "containers": []Object{main, docker}, "securityContext": security}}
+
+	if !UseDockerStateClaim(pod, "sbx-test-docker-state") {
+		t.Fatal("PVC conversion failed")
+	}
+	gotSecurity := object(pod.Spec["securityContext"])
+	if gotSecurity["fsGroupChangePolicy"] != "OnRootMismatch" || gotSecurity["runAsNonRoot"] != true || gotSecurity["fsGroup"] != nil {
+		t.Fatalf("unexpected PVC security context: %v", gotSecurity)
+	}
+	if security["fsGroupChangePolicy"] != nil {
+		t.Fatalf("shared legacy security context changed: %v", security)
+	}
+	pvcResources := object(docker["resources"])
+	if got := object(pvcResources["requests"])["ephemeral-storage"]; got != "1Gi" {
+		t.Fatalf("PVC-backed DinD request = %v, want 1Gi", got)
+	}
+	if got := object(resources["requests"])["ephemeral-storage"]; got != "6Gi" {
+		t.Fatalf("shared profile request changed: %v", got)
+	}
+	if got := object(pvcResources["limits"])["ephemeral-storage"]; got != "30Gi" {
+		t.Fatalf("scratch limit changed: %v", got)
+	}
+	if got := object(object(main["resources"])["requests"])["ephemeral-storage"]; got != "2Gi" {
+		t.Fatalf("main request changed: %v", got)
 	}
 }
