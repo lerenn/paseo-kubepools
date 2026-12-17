@@ -32,17 +32,17 @@ type cursor struct {
 }
 
 type record struct {
-	Candidate              string
-	Cursor                 cursor
-	Original               Inventory
-	Writer                 string
-	Allocations            int
-	HostSealed, LateDemand bool
+	Candidate                          string
+	Cursor                             cursor
+	Original                           Inventory
+	Writer                             string
+	Allocations                        int
+	HostSealed, Continuous, LateDemand bool
 }
 
 func newLedger(at Cut) *ledger {
 	return &ledger{record: record{
-		Cursor: cursor{at, resident}, Writer: at.PodUID, HostSealed: true,
+		Cursor: cursor{at, resident}, Writer: at.PodUID, HostSealed: true, Continuous: true,
 	}}
 }
 
@@ -52,6 +52,16 @@ func (l *ledger) demand() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.LateDemand = true
+	l.Cursor.At.Revision++
+}
+
+// This authoritative host event is serialized with every transition. Resealing
+// cannot exclude writes during a gap. Only a new cycle starts with continuity.
+func (l *ledger) barrier(sealed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.HostSealed = sealed
+	l.Continuous = l.Continuous && sealed
 	l.Cursor.At.Revision++
 }
 
@@ -82,7 +92,7 @@ func (l *ledger) advance(e event) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	c := l.Cursor
-	if e.Expected != c || !c.At.valid() || !l.HostSealed || l.LateDemand {
+	if e.Expected != c || !c.At.valid() || !l.HostSealed || !l.Continuous || l.LateDemand {
 		return false
 	}
 

@@ -74,6 +74,9 @@ transcripts, process arguments or file contents.
 record and replace the leader at each boundary. They drop replies, redeliver
 events, race requests and change evidence. Late demand or loss of the host
 barrier blocks the old cycle, retaining its last record for reconciliation.
+The fake assumes the host serializes every barrier change with the journal.
+Once lost, continuity stays false through restarts and resealing, even with no
+reported demand. A new cycle would require independent reconciliation.
 A mutex models an authoritative atomic transaction covering the effect and
 receipt. JSON round trips model restart from that committed record. Neither
 proves crash durability or atomicity across external systems.
