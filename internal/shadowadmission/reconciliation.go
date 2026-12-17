@@ -149,10 +149,30 @@ func (s *state) participants(c *allocation, a Authority) []*entry {
 	return ready
 }
 
-// Ready returns a read-only ordered view of compatible intents. Recheck
-// each participant independently and require fresh proof of the same
-// committed writer on every read. The consumer owns all effect receipts.
-func (q *Queue) Ready(now int64, id string, a Authority) ([]Request, error) {
+// ReadyEvidence is a point-in-time admission observation. The admission
+// leader is independent of the provider term in the original bind receipt.
+type ReadyEvidence struct {
+	AdmissionTerm uint64
+	Receipt       Receipt
+}
+
+// ReadyFor checks one complete returning action under the same fence as Ready.
+// A compatible sibling keeps the original physical reservation and receipt.
+// This read issues no grant or delivery right. The host must authenticate the
+// action and hold its barrier through each conditional claim or send, including
+// a fresh check at that boundary. The local queue lock ends before return.
+func (q *Queue) ReadyFor(now int64, reservationID string, action Request, a Authority) (ReadyEvidence, error) {
+	_, evidence, err := q.readReady(now, reservationID, a, &action)
+	return evidence, err
+}
+
+// A logical hold after observing participants must still persist any
+// invalidations. Never expose a result if the transaction fails to save.
+func (q *Queue) readReady(now int64, id string, a Authority, action *Request) ([]*entry, ReadyEvidence, error) {
+	if q == nil || q.leader == 0 {
+		return nil, ReadyEvidence{}, ErrFenced
+	}
+	var evidence ReadyEvidence
 	var ready []*entry
 	var held bool
 	err := q.transaction(func(s *state) error {
@@ -175,13 +195,32 @@ func (q *Queue) Ready(now int64, id string, a Authority) ([]Request, error) {
 				return nil
 			}
 		}
+		if action != nil {
+			if c.Restore == nil || !action.Returning ||
+				!slices.ContainsFunc(ready, func(e *entry) bool { return e.Request == *action }) {
+				held = true
+				return nil
+			}
+			evidence = ReadyEvidence{AdmissionTerm: s.Leader, Receipt: *c.Proof}
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, ReadyEvidence{}, err
 	}
 	if held {
-		return nil, ErrHeld
+		return nil, ReadyEvidence{}, ErrHeld
+	}
+	return ready, evidence, nil
+}
+
+// Ready returns a read-only ordered view of compatible intents. Recheck
+// each participant independently and require fresh proof of the same
+// committed writer on every read. The consumer owns all effect receipts.
+func (q *Queue) Ready(now int64, id string, a Authority) ([]Request, error) {
+	ready, _, err := q.readReady(now, id, a, nil)
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(ready, func(a, b *entry) int {
 		if a.Sequence < b.Sequence {
