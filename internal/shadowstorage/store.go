@@ -220,8 +220,9 @@ func (s Store) ReturnRequested(q Request) error {
 	})
 }
 
-// Verify copies outside the lock. A lost barrier, fenced absence or leadership
-// change can win during the copy. A stale copy has no binding or authority.
+// Verify copies outside the lock. Barrier loss or leadership change can
+// invalidate the cycle during the copy. A claimed build remains unresolved
+// until verified. FenceAbsent cannot prove absence while it is in flight.
 func (s Store) Verify(q Request) error {
 	var snapshot record
 	err := s.locked(func(r *record) error {

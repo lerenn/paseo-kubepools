@@ -309,3 +309,36 @@ func TestUnexpectedCacheReplacement(t *testing.T) {
 		unknown(t, f.store.Lookup(f.q))
 	}
 }
+
+func TestInterruptedBuildHolds(t *testing.T) {
+	f := selective(t)
+	a := f.reclaim(t)
+	f.confirm(t)
+	f.provision(a)
+	f.advance(t, "restoring")
+	pin := material(f.store.Root, f.o.Rebuild.Files[goItem].Recipe.Source)
+	offline := filepath.Join(f.store.Root, "offline")
+	must(t, os.Rename(pin, offline))
+	held(t, f.store.Verify(f.q))
+	must(t, os.Rename(offline, pin))
+
+	// Even with all inputs back, a new leader cannot infer that the first
+	// build had no effect. Only an explicit reconciliation could resolve it.
+	s := Store{Root: f.store.Root, Now: f.store.Now}
+	held(t, s.FenceAbsent(f.q))
+	held(t, s.ReturnRequested(f.q))
+	held(t, s.Verify(f.q))
+	_, err := s.Bind(f.q)
+	held(t, err)
+	unknown(t, s.Lookup(f.q))
+	f.o.Sealed = false
+	f.o.refresh()
+	held(t, s.Observe(f.cycle.ID, f.o))
+	f.o.Sealed = true
+	f.o.refresh()
+	held(t, s.Observe(f.cycle.ID, f.o))
+	r := f.read(t)
+	if !r.Invalid || r.Stage != "building" || r.Receipt != nil || r.Candidate != "" {
+		t.Fatal("unresolved rebuild lost its fence")
+	}
+}
