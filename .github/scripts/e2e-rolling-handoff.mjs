@@ -10,7 +10,7 @@ import { connect } from "node:http2";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { poll, rolloutRefusal, sandboxReady, stopForRollback, watchForward, writeOnce, writerProtected } from "./rolling-forward.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { sandboxName } from "./sandbox-fixtures.mjs";
 
@@ -38,7 +38,7 @@ const identity = "gateway.rolling-handoff.test";
 const token = randomBytes(32).toString("base64url");
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const auth = { authorization: `Bearer ${token}` };
-const children = [];
+const forwards = [];
 const sessions = [];
 const temp = mkdtempSync(join(tmpdir(), "rolling-handoff-"));
 const retryHeader = "x-paseo-rollout-retry";
@@ -143,16 +143,7 @@ function rejectUpgrade(name, values, failure) {
 }
 
 async function until(description, check) {
-  const deadline = Date.now() + 90_000;
-  let last;
-  while (Date.now() < deadline) {
-    try {
-      const value = await check();
-      if (value) return value;
-    } catch (error) { last = error; }
-    await delay(250);
-  }
-  throw new Error(`Timed out waiting for ${description}.`, { cause: last });
+  return poll(description, check, 90_000, 250);
 }
 
 const holder = (name) => get("lease", name).spec.holderIdentity;
@@ -165,29 +156,12 @@ const endpoint = (name, uid) => get("endpointslices", "-l", `kubernetes.io/servi
 async function forward(pod, opts = {}) {
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", "--address", "127.0.0.1",
     `pod/${pod.metadata.name}`, ":8443"]);
-  children.push(child);
-  const lines = createInterface({ input: child.stdout });
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
-  let timer;
-  try {
-    const port = await new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", (code) => reject(new Error(`kubectl port-forward exited ${code}: ${stderr.trim()}`)));
-      timer = setTimeout(() => reject(new Error(`kubectl port-forward timed out: ${stderr.trim()}`)), 10_000);
-      lines.on("line", (line) => {
-        const address = /^Forwarding from 127\.0\.0\.1:(\d+) -> 8443$/.exec(line);
-        if (address) resolve(Number(address[1]));
-      });
-    });
-    return { port, ...opts };
-  } finally {
-    clearTimeout(timer);
-    lines.close();
-  }
+  const server = await watchForward(child, pod, opts);
+  forwards.push(server);
+  return server;
 }
 
-function jsonRequest({ port, ...tls }, method, path, body, hold = false) {
+function jsonRequest({ port, tls }, method, path, body, hold = false) {
   let req;
   const result = new Promise((resolve, reject) => {
     const data = body && JSON.stringify(body);
@@ -207,12 +181,15 @@ function jsonRequest({ port, ...tls }, method, path, body, hold = false) {
   });
   return { result, release: () => req.end("}") };
 }
-const call = (server, method, path, data) => jsonRequest(server, method, path, data).result;
+function call(server, method, path, data) {
+  const send = () => jsonRequest(server, method, path, data).result;
+  return method === "GET" ? send() : writeOnce(method, path, send);
+}
 const path = (workspace) => `/v1/gateway/sandboxes/${workspace}`;
 const settings = { profile: "standard", privileged: false, root, git: { layout: "none" } };
 
 function exec(server, workspace, script, onOutput = () => {}) {
-  const { port, ...tls } = server;
+  const { port, tls } = server;
   const session = connect(`https://127.0.0.1:${port}`, tls);
   sessions.push(session);
   const stream = session.request({ ":method": "POST", ":path": path(workspace) + "/exec", ...auth, "x-paseo-sandbox-api": "2" });
@@ -331,6 +308,7 @@ async function stageSessionGuard(values, selectedChart) {
     const positive = submit(probe);
     const negative = submit(wrongCommand);
     if (positive.error || negative.error) throw positive.error ?? negative.error;
+    if (positive.status !== 0 && positive.stderr.includes("ValidatingAdmissionPolicy")) return false;
     if (positive.status !== 0) throw new Error(positive.stderr);
     return negative.status !== 0 && negative.stderr.includes("ValidatingAdmissionPolicy");
   });
@@ -351,7 +329,7 @@ async function startLegacyForwardFixture() {
   const legacyGateway = await until("the legacy Gateway", () => podsFor(gateway).find(ready));
   const legacyEndpoint = await forward(legacyGateway, tls());
   await until("a legacy sandbox with a stored route", async () =>
-    (await call(legacyEndpoint, "PUT", path("long"), settings)).body.sandbox?.ready);
+    sandboxReady(await call(legacyEndpoint, "PUT", path("long"), settings)));
   const recorded = await exec(legacyEndpoint, "long", `printf 'legacy transcript\\n' > "$HOME/.claude/projects/pre-migration.jsonl"`);
   assert.deepEqual(recorded, { code: 0, stdout: "" });
   await stopWorkspace(legacyEndpoint, "long");
@@ -369,13 +347,15 @@ async function verifyForwardMigration(currentGateway, identities) {
   // routing from this Gateway before probing the route, without creating it.
   await until("the Gateway to discover the standard profile from its backend", async () => {
     const response = await call(currentEdge, "GET", "/v1/gateway/profiles");
+    if (rolloutRefusal(response)) return false;
     assert.equal(response.status, 200, JSON.stringify(response.body));
-    return response.body.profiles?.some(({ id, controller }) => id === settings.profile && controller === "standard");
+    assert.ok(Array.isArray(response.body.profiles));
+    return response.body.profiles.some(({ id, controller }) => id === settings.profile && controller === "standard");
   });
   // Every attempt is read-only and the route must still produce an exact
   // profile-mismatch refusal. A rollout retry means the probe has not run yet.
   await until("the copied route to reject an incompatible profile", async () => {
-    const { port, ...credentials } = currentEdge;
+    const { port, tls: credentials } = currentEdge;
     const session = connect(`https://127.0.0.1:${port}`, credentials);
     try {
       const stream = session.request({ ":method": "POST", ":path": path("long") + "/exec", ...auth,
@@ -389,9 +369,9 @@ async function verifyForwardMigration(currentGateway, identities) {
       const status = headers[":status"];
       const retry = headers[retryHeader];
       const details = JSON.stringify({ gateway: currentGateway.metadata.name, status, retry, body });
-      if (status === 503 && retry === "1") {
+      if (rolloutRefusal({ status, headers, body })) {
         console.log("Migrated route probe received a rollout retry:", details);
-        throw new Error(details);
+        return false;
       }
       return { status, body, details };
     } finally { session.destroy(); }
@@ -401,7 +381,7 @@ async function verifyForwardMigration(currentGateway, identities) {
   });
   await until("the migrated workspace to resume", async () => {
     const response = await call(currentEdge, "PUT", path("long"), settings);
-    return response.body.sandbox?.ready && !response.body.sandbox.deleting;
+    return sandboxReady(response);
   });
   assert.deepEqual(await exec(currentEdge, "long", 'cat "$HOME/.claude/projects/pre-migration.jsonl"'),
     { code: 0, stdout: "legacy transcript\n" });
@@ -476,10 +456,13 @@ async function verifyManagedGatewayState() {
   console.log("Kind staged a retained chart-managed RWX claim at zero replicas, then started and rolled its Gateway without replacing the claim.");
 }
 
-async function verifyMaintenanceRollback(routeFiles, currentEdge) {
+async function verifyMaintenanceRollback(routeFiles, expectedGateway) {
   const claims = () => (forwardFromLegacy ? ["sessions", "legacy-routes", "routes"] : ["sessions", "routes"]).map(claimIdentity);
   const existingClaims = claims();
-  for (const workspace of ["long", "new", "contended"]) await stopWorkspace(currentEdge, workspace);
+  await stopForRollback(expectedGateway, {
+    active: () => active(gateway), endpoint: (uid) => endpoint(gateway, uid),
+    open: (pod) => forward(pod, tls()), call, stop: stopWorkspace,
+  });
   // Stop accepting launches, then wait for all current and draining Pods before starting any
   // Lease-unaware binaries on the same claims. This is native kind, with no translated vCluster Pods.
   await fenceDeployments();
@@ -496,7 +479,7 @@ async function verifyMaintenanceRollback(routeFiles, currentEdge) {
   const rolledBack = await forward(oldVersion, tls());
   await until("the workspace to resume after maintenance rollback", async () => {
     const response = await call(rolledBack, "PUT", path("long"), settings);
-    return response.body.sandbox?.ready && !response.body.sandbox.deleting;
+    return sandboxReady(response);
   });
   assert.deepEqual(await exec(rolledBack, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   if (forwardFromLegacy) {
@@ -543,7 +526,7 @@ try {
   });
   if (legacyIdentities) await verifyForwardMigration(oldGateway, legacyIdentities);
   const oldEdge = await forward(oldGateway, tls());
-  await until("the initial sandbox", async () => (await call(oldEdge, "PUT", path("long"), settings)).body.sandbox?.ready);
+  await until("the initial sandbox", async () => sandboxReady(await call(oldEdge, "PUT", path("long"), settings)));
   const oldWorkspace = get("pod", workspacePod("long"));
   let started = false;
   const long = exec(oldEdge, "long", `printf 'started\\n'; echo transcript > "$HOME/.claude/projects/rollout.jsonl"; while [ ! -e /tmp/rollout-release ]; do sleep 0.1; done; printf 'finished\\n'`,
@@ -560,11 +543,10 @@ try {
   assert.ok(JSON.parse(protection.metadata.annotations["paseo.dev/active-workspaces"]).includes(oldWorkspace.metadata.name));
   await until("the successor protecting the previous controller's active workspace", async () => {
     const response = await call(oldEdge, "PUT", path("long"), settings);
-    assert.equal(response.status, 503, JSON.stringify(response.body));
-    return response.headers[retryHeader] === "1" && /previous controller/.test(response.body.error);
+    return writerProtected(response);
   });
   assert.equal(get("pod", oldWorkspace.metadata.name).metadata.uid, oldWorkspace.metadata.uid);
-  await until("a new sandbox created by the successor backend", async () => (await call(oldEdge, "PUT", path("new"), settings)).body.sandbox?.ready);
+  await until("a new sandbox created by the successor backend", async () => sandboxReady(await call(oldEdge, "PUT", path("new"), settings)));
   assert.equal(get("pod", workspacePod("new")).spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
   assert.equal(holder(backend), newBackend.metadata.uid);
 
@@ -579,12 +561,15 @@ try {
   }
   await until("the old Gateway refusing new work", async () => {
     const response = await call(oldEdge, "GET", "/v1/gateway/profiles");
-    return response.status === 503 && response.headers[retryHeader] === "1";
+    if (rolloutRefusal(response)) return true;
+    assert.equal(response.status, 200);
+    assert.ok(Array.isArray(response.body.profiles));
+    return false;
   });
   assert.equal(holder(gateway), oldGateway.metadata.uid, "Gateway cannot hand off while its old request can still mutate the claim");
   assert.ok(podsFor(gateway).some((pod) => pod.metadata.uid !== oldGateway.metadata.uid && !ready(pod)));
   pending.release();
-  assert.equal((await pending.result).status, 200);
+  assert.equal((await writeOnce("PUT", path("contended"), () => pending.result)).status, 200);
   const newGateway = await until("the successor Gateway endpoint", () => {
     const pod = active(gateway);
     return pod && pod.metadata.uid !== oldGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
@@ -593,7 +578,7 @@ try {
   assert.equal(newGateway.spec.containers[0].image, image);
   assert.deepEqual(newGateway.spec.containers[0].command, ["/paseo-gateway"]);
   const newEdge = await forward(newGateway, tls());
-  await until("the successor seeing the held request's route", async () => (await call(newEdge, "GET", path("contended"))).body.sandbox?.ready);
+  await until("the successor seeing the held request's route", async () => sandboxReady(await call(newEdge, "GET", path("contended"))));
   const routeFiles = onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n");
   assert.equal(routeFiles.length, 3);
   assert.ok(routeFiles.every((name) => /^[0-9a-f]{64}\.json$/.test(name)));
@@ -602,12 +587,14 @@ try {
   assert.deepEqual(await long, { code: 0, stdout: "started\nfinished\n" });
   await until("the drained workspace being replaced", async () => {
     const response = await call(newEdge, "PUT", path("long"), settings);
-    if (!response.body.sandbox?.ready || response.body.sandbox.deleting) return false;
-    return get("pod", oldWorkspace.metadata.name).metadata.uid !== oldWorkspace.metadata.uid;
+    if (!sandboxReady(response)) return false;
+    const replacementUID = get("pod", oldWorkspace.metadata.name).metadata.uid;
+    assert.ok(replacementUID && replacementUID !== oldWorkspace.metadata.uid, "Ready sandbox still has the old writer UID");
+    return true;
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
-  let rollbackEdge = newEdge;
+  let rollbackGateway = newGateway;
   if (nodeGatewayChart) {
     let goStreamStarted = false;
     const goStream = exec(newEdge, "long",
@@ -622,10 +609,11 @@ try {
     });
     assert.equal(nodeGateway.spec.containers[0].image, nodeGatewayImage);
     assert.deepEqual(nodeGateway.spec.containers[0].command, ["node"]);
-    rollbackEdge = await forward(nodeGateway, tls());
+    rollbackGateway = nodeGateway;
+    const rollbackEdge = await forward(nodeGateway, tls());
     k("exec", workspacePod("long"), "-c", "main", "--", "touch", "/tmp/go-rollout-release");
     assert.deepEqual(await goStream, { code: 0, stdout: "go-started\ngo-finished\n" });
-    assert.equal((await call(rollbackEdge, "GET", path("contended"))).body.sandbox?.ready, true);
+    assert.equal(sandboxReady(await call(rollbackEdge, "GET", path("contended"))), true);
     assert.deepEqual(await exec(rollbackEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
     console.log("Kind rolled Node Gateway to Go and back without losing routes or session state.");
   }
@@ -634,9 +622,9 @@ try {
   swappedBackend.controller.sessionStorage.claimName = "another-session-claim";
   swappedBackend.controller.sessionStorage.accessMode = "ReadWriteMany";
   rejectUpgrade("standard", swappedBackend, /Retire the existing state writers before switching/);
-  if (rollbackChart) await verifyMaintenanceRollback(routeFiles, rollbackEdge);
+  if (rollbackChart) await verifyMaintenanceRollback(routeFiles, rollbackGateway);
 } finally {
   for (const session of sessions) session.destroy();
-  for (const child of children) child.kill();
+  await Promise.all(forwards.map((server) => server.close()));
   rmSync(temp, { recursive: true, force: true });
 }
