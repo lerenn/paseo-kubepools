@@ -120,8 +120,7 @@ test("ambiguous PUT responses fail closed and explicit rollout refusals remain v
   for (const status of [408, 502, 503]) {
     await assert.rejects(writeOnce("PUT", "long", async () => ({ status, headers: {} })), WriteFailed);
   }
-  const retry = { status: 503, body: {}, headers: { "x-paseo-rollout-retry": "1" } };
-  assert.equal(await writeOnce("PUT", "long", async () => retry), retry);
+  assert.equal((await writeOnce("PUT", "long", async () => marked)).ready, false);
 });
 
 test("startup timeout reaps the child and shutdown is idempotent", async (t) => {
@@ -155,60 +154,139 @@ test("exit before banner and forced shutdown both settle after child close", asy
   assert.equal(stubborn.signalCode, "SIGKILL");
 });
 
-const ready = { status: 200, body: { sandbox: { ready: true } } };
-const marked = { status: 503, headers: { "x-paseo-rollout-retry": "1" }, body: {} };
-const protectedReply = { ...marked, body: { error: "Still running on the previous controller." } };
+const uid = "2dbffe0e-2d99-46bc-91c3-06c122a51208";
+const old = "83c5504f-e7cd-46fb-a2a8-b01753a7fec3";
+const current = { currentUid: () => uid };
+const replacement = { ...current, replacing: old };
+const legacy = { legacy: true };
+const running = { profile: "standard", phase: "Running", ready: true, deleting: false, gitLayout: "none" };
+const waiting = { ...running, phase: "Pending", ready: false };
+const reply = (sandbox, extra) => ({ status: 200, body: { sandbox, ...extra } });
+const ready = reply({ ...running, podUid: uid });
+const marked = { status: 503, headers: { "x-paseo-rollout-retry": "1" }, body: { error: "Gateway is draining." } };
+const protectedReply = { ...marked, body: { error: "This workspace is still running a command on the previous controller. Retry shortly." } };
 
-// Always offer a passing second response. An accidental retry would mask the first failure.
-function scriptedPuts(first, second, check) {
+// Always offer a valid second response. An accidental retry would mask the first failure.
+function scriptedPuts(first, identity = current, protect = false) {
   let count = 0;
+  const second = protect ? protectedReply : identity.legacy ? reply(running) : ready;
   const send = async () => ++count === 1 ? first : second;
-  const run = () => poll("sandbox state", async () =>
-    check(await writeOnce("PUT", "/sandbox", send)), 1_000, 1);
+  const run = () => poll("sandbox state", async () => {
+    const response = await writeOnce("PUT", "/sandbox", send, identity);
+    return protect ? writerProtected(response) : response.ready;
+  }, 1_000, 1);
   return { run, count: () => count };
 }
 
 test("a successful PUT while fenced fails even if the next reply would prove protection", async () => {
-  const calls = scriptedPuts(ready, protectedReply, writerProtected);
+  const calls = scriptedPuts(ready, current, true);
   await assert.rejects(calls.run(), /successor accepted work/);
   assert.equal(calls.count(), 1);
 });
 
-for (const [label, first] of [
-  ["missing sandbox", { status: 200, body: {} }],
-  ["null body", { status: 200, body: null }],
-  ["unexpected conflict", { status: 409, body: { error: "conflict" } }],
-  ["wrong success status", { ...ready, status: 202 }],
-  ["missing readiness", { status: 200, body: { sandbox: {} } }],
-  ["null without pending replacement", { status: 200, body: { sandbox: null } }],
-  ["non-boolean readiness", { status: 200, body: { sandbox: { ready: "false" } } }],
-  ["unexpected pending reason", { status: 200, body: { sandbox: null, pending: "unknown" } }],
-  ["terminal pod", { status: 200, body: { sandbox: { ready: false, phase: "Failed" } } }],
-  ["ambiguous marked reply", { ...marked, body: ready.body }],
-  ["success with refusal marker", { ...ready, headers: marked.headers }],
-  ["contradictory readiness", { status: 200, body: { sandbox: { ready: true, phase: "Pending" } } }],
-  ["unmarked refusal", { ...marked, headers: {} }],
-]) {
+function rejectOnce(label, first, identity) {
   test(`one PUT only on ${label} even with a ready reply queued`, async () => {
-    const calls = scriptedPuts(first, ready, sandboxReady);
+    const calls = scriptedPuts(first, identity);
     await assert.rejects(calls.run(), WriteFailed);
     assert.equal(calls.count(), 1);
   });
 }
 
-test("only explicit progress or marked handoff refusals permit another PUT", async () => {
-  for (const first of [
-    { status: 200, body: { sandbox: { ready: false } } },
-    { status: 200, body: { sandbox: { ready: true, deleting: true } } },
-    { status: 200, body: { sandbox: null, pending: "replacement" } },
-    { status: 200, body: { sandbox: { ready: false }, pending: "replacement" } },
-    marked,
-  ]) {
-    const calls = scriptedPuts(first, ready, sandboxReady);
-    assert.equal(await calls.run(), true);
-    assert.equal(calls.count(), 2);
+for (const [version, identity] of [["v0.8.19", legacy], ["current", current]]) {
+  for (const status of [waiting, running]) {
+    const complete = identity.legacy ? status : { ...status, podUid: uid };
+    const name = `${version} ${status.phase}`;
+    rejectOnce(`${name} with only readiness`, reply({ ready: status.ready }), identity);
+    for (const [key, wrong] of Object.entries({ profile: 1, phase: false, ready: "false", deleting: 0, ...(!identity.legacy && { podUid: 5 }) })) {
+      const missing = { ...complete };
+      delete missing[key];
+      rejectOnce(`${name} missing ${key}`, reply(missing), identity);
+      rejectOnce(`${name} null ${key}`, reply({ ...complete, [key]: null }), identity);
+      rejectOnce(`${name} mistyped ${key}`, reply({ ...complete, [key]: wrong }), identity);
+    }
+    for (const [label, invalid] of [
+      ["wrong profile", { profile: "docker" }],
+      ["wrong Git layout", { gitLayout: "linked" }],
+      ["unexpected submodule", { gitSubmodules: ["x"] }],
+      ["unknown phase", { phase: "Unknown" }],
+      ["terminal pod", { phase: "Failed" }],
+      ["stuck writer", { stuckTerminatingSeconds: 700 }],
+      ["wrong UID", { podUid: old }],
+      ["malformed UID", { podUid: "not-a-uid" }],
+    ]) rejectOnce(`${name} ${label}`, reply({ ...complete, ...invalid }), identity);
   }
-  const protection = scriptedPuts({ ...marked, body: { error: "Gateway is draining." } }, protectedReply, writerProtected);
-  assert.equal(await protection.run(), true);
-  assert.equal(protection.count(), 2);
+  rejectOnce(`${version} Ready while Pending`, reply({ ...waiting, ...(!identity.legacy && { podUid: uid }), ready: true }), identity);
+}
+
+const queued = { pending: "replacement" };
+const retiring = { ...running, podUid: old, deleting: true };
+for (const [label, first, identity] of [
+  ["missing sandbox", { status: 200, body: {} }],
+  ["null body", { status: 200, body: null }],
+  ["unexpected conflict", { status: 409, body: { error: "conflict" } }],
+  ["wrong success status", { ...ready, status: 202 }],
+  ["null without pending replacement", reply(null)],
+  ["unsolicited replacement", reply(null, queued)],
+  ["legacy replacement marker", reply(null, queued), legacy],
+  ["unexpected pending reason", reply(null, { pending: "unknown" }), replacement],
+  ["ready queued pod", reply({ ...running, podUid: old }, queued), replacement],
+  ["deleting queued pod", reply({ ...retiring, ready: false }, queued), replacement],
+  ["starting queued pod", reply(null, { ...queued, start: { warm: true } }), replacement],
+  ["wrong queued UID", reply({ ...waiting, podUid: uid }, queued), replacement],
+  ["old pod returned after replacement", reply(retiring), { ...replacement, heldUid: uid }],
+  ["queue returned after replacement", reply(null, queued), { ...replacement, heldUid: uid }],
+  ["wrong retiring UID", reply({ ...retiring, podUid: uid }), replacement],
+  ["ready terminal pod", reply({ ...retiring, phase: "Failed" }), replacement],
+  ["old UID still serving", reply({ ...running, podUid: old }), replacement],
+  ["new workspace retiring", reply(retiring)],
+  ["success with error", reply(ready.body.sandbox, { error: "bad" })],
+  ["contradictory start", reply(ready.body.sandbox, { start: { warm: true, cold: "empty" } })],
+  ["invalid replacement", reply(retiring, { start: { replaced: null } }), replacement],
+  ["ambiguous marked reply", { ...marked, body: { ...marked.body, ...ready.body } }],
+  ["empty marked reply", { ...marked, body: {} }],
+  ["unknown marked error", { ...marked, body: { error: "maybe previous controller" } }],
+  ["unsupported legacy marker", marked, legacy],
+  ["mismatched UID across progress", ready, { ...current, heldUid: old }],
+  ["malformed failure details", reply(retiring, { start: { replaced: { reason: "Failed", exitCode: "1" } } }), replacement],
+  ["wrong marker", { ...marked, headers: { "x-paseo-rollout-retry": "0" } }],
+  ["success with refusal marker", { ...ready, headers: marked.headers }],
+  ["unmarked refusal", { ...marked, headers: {} }],
+]) rejectOnce(label, first, identity);
+
+const replaced = { start: { replaced: { reason: "ProfileChanged" } } };
+for (const [label, first, identity, count] of [
+  ["v0.8.19 ready", reply(running), legacy, 1],
+  ["v0.8.19 cold launch", reply(waiting, { start: { cold: "empty" } }), legacy, 2],
+  ["v0.8.19 retiring stale pod", reply({ ...running, deleting: true }, replaced), legacy, 2],
+  ["current ready", ready, current, 1],
+  ["current pending", reply({ ...waiting, podUid: uid, gitSubmodules: [] }), current, 2],
+  ["current running before readiness", reply({ ...running, podUid: uid, ready: false }), current, 2],
+  ["current retiring stale pod", reply(retiring, replaced), replacement, 2],
+  ["current retiring failed pod", reply({ ...retiring, phase: "Failed", ready: false }), replacement, 2],
+  ["current queued old pod", reply({ ...running, podUid: old, ready: false }, queued), replacement, 2],
+  ["current queued after retirement", reply(null, queued), replacement, 2],
+  ["current replacement ready", reply(ready.body.sandbox, replaced), replacement, 1],
+  ["marked handoff refusal", marked, current, 2],
+]) {
+  test(`${label} resolves in ${count} PUT(s)`, async () => {
+    const calls = scriptedPuts(first, identity);
+    assert.equal(await calls.run(), true);
+    assert.equal(calls.count(), count);
+  });
+}
+
+test("only a marked refusal can precede writer protection", async () => {
+  const calls = scriptedPuts(marked, current, true);
+  assert.equal(await calls.run(), true);
+  assert.equal(calls.count(), 2);
+});
+
+test("held request keeps its UID through the Go and Node Gateways", () => {
+  const held = { ...current, read: true, heldUid: uid };
+  assert.equal(sandboxReady(ready, held), true);
+  assert.equal(sandboxReady(reply({ ...waiting, podUid: uid }), held), false);
+  assert.throws(() => sandboxReady(reply(running), held));
+  assert.throws(() => sandboxReady(ready, { ...held, heldUid: old }));
+  assert.throws(() => sandboxReady(ready, { ...held, currentUid: () => old }));
+  assert.throws(() => sandboxReady(reply(null, queued), held));
 });

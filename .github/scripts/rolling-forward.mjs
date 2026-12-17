@@ -66,58 +66,116 @@ export async function poll(description, check, timeoutMs, intervalMs) {
   throw new Error(`Timed out waiting for ${description}.`);
 }
 
+function fields(value, allowed) {
+  assert.ok(value && typeof value === "object" && !Array.isArray(value));
+  for (const key of Object.keys(value)) assert.ok(allowed.includes(key), `Unexpected field ${key}`);
+}
+
+const protectedWriter = "This workspace is still running a command on the previous controller. Retry shortly.";
+const handoffErrors = new Set([
+  protectedWriter, "Gateway is draining.", "Gateway is not the active leader.", "Gateway leadership is changing.",
+  "Controller is not the active leader.", "Controller leadership is changing.", "Controller is temporarily unavailable.",
+]);
+
 export function rolloutRefusal({ status, headers, body }) {
   const marker = headers?.["x-paseo-rollout-retry"];
   if (marker === undefined) return false;
   assert.equal(status, 503);
   assert.equal(marker, "1");
-  assert.ok(body && typeof body === "object" && !Array.isArray(body) && !("sandbox" in body) && !("pending" in body));
-  if ("error" in body) assert.ok(typeof body.error === "string" && body.error.trim());
+  fields(body, ["error"]);
+  assert.ok(handoffErrors.has(body.error), "Unexpected rollout refusal");
   return true;
 }
 
 export function writerProtected(response) {
   assert.ok(rolloutRefusal(response), "The successor accepted work or failed to signal a rollout refusal");
-  assert.equal(typeof response.body.error, "string");
-  return /previous controller/.test(response.body.error);
+  return response.body.error === protectedWriter;
 }
 
-export function sandboxReady(response) {
-  if (rolloutRefusal(response)) return false;
+const uidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function checkFailure(failure, history = false) {
+  const strings = ["container", "finishedAt", "message", "limit"];
+  fields(failure, ["reason", "exitCode", "likelyOOM", ...strings, ...(history ? ["podUid", "at", "replaced"] : [])]);
+  assert.ok(typeof failure.reason === "string" && failure.reason.trim());
+  for (const key of strings) if (key in failure) assert.equal(typeof failure[key], "string");
+  if ("exitCode" in failure) assert.ok(Number.isInteger(failure.exitCode));
+  if ("likelyOOM" in failure) assert.equal(typeof failure.likelyOOM, "boolean");
+  if (history) {
+    assert.match(failure.podUid, uidPattern);
+    assert.ok(typeof failure.at === "string" && Number.isFinite(Date.parse(failure.at)));
+    assert.equal(typeof failure.replaced, "boolean");
+  }
+}
+
+function checkStart(start, deleting) {
+  fields(start, ["warm", "warmOutcome", "cold", "replaced"]);
+  if ("warm" in start) assert.equal(start.warm, true);
+  if ("cold" in start) assert.ok(typeof start.cold === "string" && !start.warm);
+  if ("warmOutcome" in start) {
+    assert.ok(["hit", "empty", "incompatible", "unavailable"].includes(start.warmOutcome));
+    assert.equal(start.warmOutcome === "hit", !!start.warm);
+  }
+  if ("replaced" in start) checkFailure(start.replaced);
+  assert.ok(start.warm || "cold" in start || start.replaced);
+  if (deleting) assert.deepEqual(Object.keys(start), ["replaced"]);
+}
+
+// The backend selects the contract. A Node Gateway in front of Go still forwards podUid.
+export function sandboxReady(response, { legacy = false, currentUid, replacing, heldUid, read = false } = {}) {
+  if (rolloutRefusal(response)) {
+    assert.ok(!legacy, "v0.8.19 does not support handoff retries");
+    return false;
+  }
   assert.equal(response.status, 200);
-  assert.ok(response.body && typeof response.body === "object" && !Array.isArray(response.body));
-  const { sandbox, pending } = response.body;
-  assert.ok(!("error" in response.body), "Unexpected error in a successful sandbox response");
+  fields(response.body, read ? ["sandbox", "lastFailure"] : ["sandbox", "pending", "start"]);
+  const { sandbox, pending, start, lastFailure } = response.body;
   if (pending !== undefined) {
+    assert.ok(!legacy && replacing && heldUid === undefined, "Unexpected replacement");
+    assert.match(replacing, uidPattern);
     assert.equal(pending, "replacement");
+    assert.equal(start, undefined);
     if (sandbox === null) return false; // Old UID retired, replacement still queued.
     assert.equal(sandbox?.ready, false);
+    assert.equal(sandbox.deleting, false);
   }
-  assert.equal(typeof sandbox?.ready, "boolean");
-  if (sandbox.deleting !== undefined) assert.equal(typeof sandbox.deleting, "boolean");
-  if (sandbox.profile !== undefined) assert.equal(sandbox.profile, "standard");
-  if (sandbox.phase !== undefined) {
-    assert.ok(["Pending", "Running", "Failed", "Succeeded"].includes(sandbox.phase));
-    if (!sandbox.deleting) assert.ok(["Pending", "Running"].includes(sandbox.phase));
-    if (sandbox.ready && !sandbox.deleting) assert.equal(sandbox.phase, "Running");
+  fields(sandbox, ["profile", "phase", "ready", "deleting", "gitLayout", "gitSubmodules", "podUid"]);
+  const { profile, phase, ready, deleting, podUid } = sandbox;
+  assert.equal(profile, "standard");
+  assert.equal(typeof ready, "boolean");
+  assert.equal(typeof deleting, "boolean");
+  assert.ok(["Pending", "Running"].includes(phase) || (deleting && ["Failed", "Succeeded"].includes(phase)));
+  if (ready) assert.equal(phase, "Running");
+  if ("gitLayout" in sandbox) assert.equal(sandbox.gitLayout, "none");
+  if ("gitSubmodules" in sandbox) assert.deepEqual(sandbox.gitSubmodules, []);
+  if (start !== undefined) checkStart(start, deleting);
+  if (lastFailure !== undefined) checkFailure(lastFailure, true);
+  if (legacy) {
+    assert.ok(!("podUid" in sandbox), "Unexpected pod UID on v0.8.19");
+  } else {
+    assert.match(podUid, uidPattern);
+    if (deleting || pending) {
+      // The named Pod can disappear before this reply arrives. Only the known old UID may retire.
+      assert.equal(heldUid, undefined, "Old writer returned after its replacement");
+      assert.equal(podUid, replacing, "Wrong retiring writer");
+    } else {
+      assert.notEqual(podUid, replacing, "Replacement still has the old writer UID");
+      if (heldUid !== undefined) assert.equal(podUid, heldUid, "Held request changed pod");
+      assert.equal(podUid, currentUid(), "Response does not identify the workspace Pod");
+    }
   }
-  if (sandbox.deleting) return false;
-  return sandbox.ready;
+  // Both controllers can preserve Running/Ready on a terminating Pod.
+  return ready && !deleting;
 }
 
-export async function writeOnce(method, path, send) {
+export async function writeOnce(method, path, send, identity) {
   try {
     const response = await send();
-    if (method === "PUT") {
-      sandboxReady(response); // Validate before a caller can decide to poll again.
-    } else {
-      assert.equal(method, "DELETE");
-      assert.equal(response.status, 202);
-      // Acceptance starts retirement. The caller separately verifies Pod absence.
-      assert.ok(response.body && typeof response.body === "object" && !Array.isArray(response.body));
-      assert.ok(!("error" in response.body));
-      if ("sandbox" in response.body) assert.equal(response.body.sandbox, null);
-    }
+    if (method === "PUT") return { ...response, ready: sandboxReady(response, identity) };
+    assert.equal(method, "DELETE");
+    assert.equal(response.status, 202);
+    assert.equal(response.headers?.["x-paseo-rollout-retry"], undefined);
+    assert.deepEqual(response.body, { sandbox: null });
     return response;
   } catch (cause) {
     throw new WriteFailed(`${method} ${path} failed, refusing to replay`, { cause });
