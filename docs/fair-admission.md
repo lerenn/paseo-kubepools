@@ -166,4 +166,6 @@ the term. The eight cuts span the initial state through settlement. An extra
 case separates an effect from its lost confirmation. The tests interleave
 workers deterministically and check actual simulated sends and writer starts.
 They cannot establish real persistence, distributed fencing, session recovery,
-cluster performance or reclaimable capacity.
+cluster performance or reclaimable capacity. The standalone cases check
+only the admission boundary when a participant is absent. Preserving ordinary
+standalone functionality is a contract requirement for a future implementation.

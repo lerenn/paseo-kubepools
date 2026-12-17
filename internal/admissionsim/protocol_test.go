@@ -17,13 +17,21 @@ type route struct {
 	generation     int
 }
 
+type requirements struct {
+	isolation  string
+	privileged bool
+	units      int
+}
+
 type binding struct {
+	profile requirements
 	route
 	owner, revision string
 	epoch           int
 }
 
 type request struct {
+	needs requirements
 	intent
 	binding
 	workspace, action, session    string
@@ -38,7 +46,7 @@ type checks struct {
 }
 
 type capabilities struct {
-	version, authorities                                        int
+	version, authorities, validUntil                            int
 	barrier, conditionalClose, sameSession, receipts, retainAll bool
 }
 
@@ -65,7 +73,7 @@ type receipt struct {
 // by recovery. There is deliberately no reliable event stream.
 type records struct {
 	now, term                 int
-	host                      capabilities
+	host, gateway             capabilities
 	providers                 map[string]capabilities
 	current                   map[string]binding
 	registered                map[intent]request
@@ -83,11 +91,16 @@ type records struct {
 
 func (r request) key() allocation { return allocation{r.workspace, r.route} }
 
+func (c capabilities) validAt(now int) bool {
+	return c.version == 1 && c.authorities == 1 && now < c.validUntil &&
+		c.sameSession && c.receipts
+}
+
 func (s *records) supported(r request) bool {
 	c := s.providers[r.provider]
-	return s.host.version == 1 && s.host.authorities == 1 && s.host.barrier &&
-		s.host.conditionalClose && s.host.sameSession && s.host.receipts &&
-		c.version == 1 && c.authorities == 1 && c.sameSession && c.receipts && c.retainAll
+	return s.host.validAt(s.now) && s.host.barrier && s.host.conditionalClose &&
+		s.gateway.validAt(s.now) && s.gateway.retainAll &&
+		c.validAt(s.now) && c.retainAll && r.needs == r.profile
 }
 
 // The decision and its pending continuation are one durable source write.

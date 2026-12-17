@@ -7,9 +7,13 @@ import (
 )
 
 func fixture() (*records, request) {
-	full := capabilities{1, 1, true, true, true, true, true}
+	full := capabilities{
+		version: 1, authorities: 1, validUntil: 30, barrier: true, conditionalClose: true,
+		sameSession: true, receipts: true, retainAll: true,
+	}
+	profile := requirements{isolation: "private", units: 1}
 	s := &records{
-		now: 5, term: 1, host: full,
+		now: 5, term: 1, host: full, gateway: full,
 		providers: map[string]capabilities{"blue": full, "green": full},
 		current:   map[string]binding{}, registered: map[intent]request{},
 		sessions: map[intent]string{}, state: map[intent]checks{},
@@ -18,8 +22,8 @@ func fixture() (*records, request) {
 		sending: map[intent]receipt{}, downstream: map[intent]receipt{}, done: map[intent]receipt{},
 	}
 	r := request{
-		intent:    intent{principal{"east", "project", "workflow"}, "run-1", "after-decision"},
-		binding:   binding{route{"blue", "small", 4}, "original", "rev-a", 2},
+		intent: intent{principal{"east", "project", "workflow"}, "run-1", "after-decision"},
+		needs:  profile, binding: binding{profile, route{"blue", "small", 4}, "original", "rev-a", 2},
 		workspace: "alpha", action: "continue", session: "native-1",
 		generation: 3, eligible: 5, expires: 20,
 	}
@@ -192,8 +196,9 @@ func TestRevocationAtEveryBoundary(t *testing.T) {
 			b.revision = "rev-b"
 			s.current[r.workspace] = b
 		},
-		"provider gone": func(s *records, r request, _ *checks) { delete(s.providers, r.provider) },
-		"withdrawn":     func(s *records, r request, _ *checks) { s.withdraw(r.principal, r) },
+		"expired gateway discovery": func(s *records, _ request, _ *checks) { s.gateway.validUntil = s.now },
+		"provider gone":             func(s *records, r request, _ *checks) { delete(s.providers, r.provider) },
+		"withdrawn":                 func(s *records, r request, _ *checks) { s.withdraw(r.principal, r) },
 	}
 	for _, name := range slices.Sorted(maps.Keys(changes)) {
 		change := changes[name]
@@ -245,6 +250,9 @@ func TestUntrustedEvidence(t *testing.T) {
 
 func TestOptionalCapabilities(t *testing.T) {
 	changes := map[string]func(*records){
+		"ambiguous gateway": func(s *records) { s.gateway.authorities = 2 },
+		"old gateway":       func(s *records) { s.gateway.version = 0 },
+		"expired provider":  func(s *records) { c := s.providers["blue"]; c.validUntil = s.now; s.providers["blue"] = c },
 		"no host fence":     func(s *records) { s.host.barrier = false },
 		"unsafe close":      func(s *records) { s.host.conditionalClose = false },
 		"no restoration":    func(s *records) { s.host.sameSession = false },
@@ -286,4 +294,21 @@ func TestOldWriterSurvivesRouteChange(t *testing.T) {
 	require(t, !s.withdraw(old.principal, old) && s.reconcile(old.intent) == "blocked")
 	require(t, s.decide(next.principal, next) && s.reconcile(next.intent) == "blocked")
 	require(t, len(s.writerStarts) == 1 && len(s.effects) == 0 && s.writers[old.workspace] == s.grants[old.key()])
+}
+
+func TestIncompatibleSiblingCannotShareGrant(t *testing.T) {
+	for _, needs := range []requirements{
+		{isolation: "shared", units: 1},
+		{isolation: "private", units: 1, privileged: true},
+		{isolation: "private", units: 2},
+	} {
+		s, r := fixture()
+		require(t, s.decide(r.principal, r) && s.reconcile(r.intent) == "complete")
+		other := r
+		other.consumer = "other"
+		other.needs = needs
+		s.register(other)
+		require(t, s.decide(other.principal, other) && s.reconcile(other.intent) == "blocked")
+		require(t, len(s.effects) == 1 && len(s.writerStarts) == 1 && len(s.demand) == 1)
+	}
 }
