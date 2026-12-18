@@ -139,6 +139,10 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if err != nil {
 		return err
 	}
+	handler, err = configureParking(handler, os.Getenv("PARKING_BACKEND_ORIGIN"), os.Getenv("PARKING_BACKEND_TLS_DIR"))
+	if err != nil {
+		return err
+	}
 	server, err := NewServer(":8443", healthAddress, handler, "/tls", os.Getenv("GATEWAY_CLIENT_CA_FILE"))
 	if err != nil {
 		return err

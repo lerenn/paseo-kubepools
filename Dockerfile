@@ -5,9 +5,10 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ \
   ./cmd/controller ./cmd/gateway ./cmd/mcp-relay \
-  ./cmd/session-bootstrap ./cmd/retire-fenced
+  ./cmd/session-bootstrap ./cmd/retire-fenced ./cmd/parking-authority
 
 FROM scratch
+COPY --from=build /out/parking-authority /paseo-parking-authority
 COPY --from=build /out/controller /paseo-controller
 COPY --from=build /out/gateway /paseo-gateway
 COPY --from=build /out/mcp-relay /paseo-mcp-relay

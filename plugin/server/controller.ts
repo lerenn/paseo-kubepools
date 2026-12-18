@@ -10,6 +10,10 @@ import { compatibleSandboxApi, initialSandboxApi, levelForPeer, sandboxApiHeader
 const gatewayLevels = new Map<string, number>();
 const rolloutRetryHeader = "x-paseo-rollout-retry";
 import type { Connection } from "../shared/settings.js";
+import {
+  parkingChange, parkingQuery, readParkingResult,
+  type ParkingAction, type ParkingChange, type ParkingQuery, type ParkingStatus,
+} from "../shared/parking.js";
 
 export class ControllerError extends Error {
   constructor(
@@ -101,7 +105,8 @@ function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
 function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false, beforeRequest?: () => void): Promise<T> {
-  const level = gatewayLevels.get(c.controllerUrl) ?? initialSandboxApi;
+  const parking = path.startsWith("/v1/parking/");
+  const level = parking ? 2 : gatewayLevels.get(c.controllerUrl) ?? initialSandboxApi;
   return new Promise((resolve, reject) => {
     let token = "";
     let ca: Buffer | undefined;
@@ -113,6 +118,18 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
     }
     const url = new URL(path === "/healthz" ? "/v1/gateway/healthz" : path.replace(/^\/v1\//, "/v1/gateway/"), c.controllerUrl);
     const payload = body === undefined ? undefined : JSON.stringify(body);
+    if (parking) {
+      if (!token || url.protocol !== "https:" || url.username || url.password) {
+        return reject(new Error("A configured Gateway is required."));
+      }
+      // The final veto runs after reading the current trust material and
+      // serializing the exact request. It is local and must be synchronous.
+      const veto: unknown = beforeRequest?.();
+      if (veto !== undefined) {
+        void Promise.resolve(veto).catch(() => {});
+        return reject(new Error("Expected a synchronous parking check."));
+      }
+    }
     const req = httpsRequest(
       url,
       {
@@ -133,11 +150,28 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
         res.on("error", (error) => reject(gatewayConnectionError(error)));
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
-          if (size > 256 * 1024) req.destroy(new Error("Gateway response was too large"));
+          if (size > (parking ? 4096 : 256 * 1024)) req.destroy(new Error("Gateway response was too large"));
           else chunks.push(chunk);
         });
         res.on("end", () => {
           const status = res.statusCode ?? 0;
+          if (parking) {
+            // No version negotiation, rollout retries or error body forwarding.
+            if (size > 4096 || status !== 200 || res.headers[sandboxApiHeader] !== "2" ||
+                res.headers["content-type"] !== "application/json" || res.headers["content-encoding"] !== undefined ||
+                res.headers[rolloutRetryHeader] !== undefined) {
+              return reject(new Error("Parking response unavailable."));
+            }
+            try {
+              const text = Buffer.concat(chunks).toString("utf8").trim();
+              const result = JSON.parse(text);
+              // The Gateway emits compact JSON. Duplicate keys disappear on re-encoding.
+              if (text === JSON.stringify(result)) return resolve(result as T);
+            } catch {
+              // Report no response data to the caller.
+            }
+            return reject(new Error("Invalid parking response."));
+          }
           // An ingress can answer before a Gateway is reachable. A Gateway's own 502 may instead
           // report an API mismatch, and 503 without the rollout marker can indicate a storage error.
           if (method === "GET" && res.headers[sandboxApiHeader] === undefined && [502, 503, 504].includes(status)) {
@@ -184,6 +218,20 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
     req.on("error", (error) => reject(gatewayConnectionError(error)));
     req.end(payload);
   });
+}
+
+// A failed change may have committed. Resolve it by querying its original
+// operation ID. The caller supplies an already authorized Gateway connection.
+export async function parkingRequest(
+  connection: Connection,
+  ...[action, input, beforeSend]: [action: "status", input: ParkingQuery] |
+    [action: ParkingAction, input: ParkingChange, beforeSend?: () => void]
+): Promise<ParkingStatus> {
+  if (action !== "status" && action !== "park" && action !== "requeue") throw new Error("Invalid parking action.");
+  const query = action === "status" ? parkingQuery.parse(input) : parkingChange.parse(input);
+  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, query, 15_000, false,
+    action === "status" ? undefined : beforeSend);
+  return readParkingResult(action, query, result);
 }
 
 const sandboxPath = (workspaceId: string) => `/v1/sandboxes/${encodeURIComponent(workspaceId)}`;

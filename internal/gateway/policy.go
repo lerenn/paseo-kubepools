@@ -16,10 +16,11 @@ import (
 )
 
 var (
-	identifier  = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
-	tokenHash   = regexp.MustCompile(`^[a-f0-9]{64}$`)
-	bearer      = regexp.MustCompile(`^Bearer ([A-Za-z0-9_-]{43,256})$`)
-	displayName = regexp.MustCompile(`^[\pL\pN][\pL\pN ._-]*$`)
+	parkingWorkspace = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$`)
+	identifier       = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	tokenHash        = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	bearer           = regexp.MustCompile(`^Bearer ([A-Za-z0-9_-]{43,256})$`)
+	displayName      = regexp.MustCompile(`^[\pL\pN][\pL\pN ._-]*$`)
 )
 
 type Config struct {
@@ -42,6 +43,7 @@ type ProfileConfig struct {
 }
 
 type PrincipalConfig struct {
+	ManualParking     map[string]string `json:"manualParking,omitempty"`
 	TokenSHA256       string            `json:"tokenSha256"`
 	Profiles          []string          `json:"profiles"`
 	BackendPrincipals map[string]string `json:"backendPrincipals"`
@@ -54,6 +56,7 @@ type Route struct {
 }
 
 type Principal struct {
+	parking map[string]Route
 	Name    string
 	hash    []byte
 	routes  map[string]Route
@@ -140,6 +143,16 @@ func NewPolicy(cfg Config) (*Policy, error) {
 		}
 		if len(principal.routes) == 0 {
 			return nil, fmt.Errorf("principal %q needs at least one approved profile", name)
+		}
+		if len(config.ManualParking) > 0 {
+			principal.parking = make(map[string]Route)
+			for workspace, alias := range config.ManualParking {
+				route, ok := principal.Route(alias)
+				if !ok || !parkingWorkspace.MatchString(workspace) {
+					return nil, fmt.Errorf("manual parking requires a valid workspace and a granted profile")
+				}
+				principal.parking[workspace] = route
+			}
 		}
 		policy.principals = append(policy.principals, principal)
 	}

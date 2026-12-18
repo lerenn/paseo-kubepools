@@ -123,7 +123,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if g.draining.Load() {
 			message = "Gateway is draining."
 		}
-		reportError(w, &backendError{http.StatusServiceUnavailable, message, true})
+		// Parking clients must reconcile the original operation, even during a rollout.
+		reportError(w, &backendError{http.StatusServiceUnavailable, message, !strings.HasPrefix(path, "/v1/parking/")})
 		return
 	}
 	principal, ok := g.policy.Authenticate(r.Header.Get("Authorization"))
@@ -132,6 +133,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if principal.parking != nil && strings.HasPrefix(path, "/v1/parking/") {
+		g.serveParking(w, r, principal, path)
+		return
+	}
 	release := func() {}
 	if g.leader != nil {
 		var entered bool

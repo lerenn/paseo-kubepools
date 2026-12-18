@@ -139,7 +139,11 @@ jobs:
           container=$(docker create "$image")
           trap 'docker rm "$container" >/dev/null' EXIT
           docker export "$container" | tar -tf - | sed 's#^\./##' > "$RUNNER_TEMP/sandbox-image-files"
-          for binary in controller gateway mcp-relay session-bootstrap retire-fenced; do
+          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = '1000:1000'
+          rc=0
+          docker run --rm --network none --entrypoint /paseo-parking-authority "$image" || rc=$?
+          test "$rc" = 1
+          for binary in controller gateway mcp-relay session-bootstrap retire-fenced parking-authority; do
             grep -Fxq "paseo-$binary" "$RUNNER_TEMP/sandbox-image-files"
           done
           if grep -Eq '(^|/)(node|nodejs|npm|npx|[^/]*\.(js|mjs|cjs))$|(^|/)node_modules/' "$RUNNER_TEMP/sandbox-image-files"; then
