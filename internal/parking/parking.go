@@ -1,0 +1,185 @@
+// Package parking defines the manual parking protocol. It has no scheduler
+// and owns no worker state.
+package parking
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"regexp"
+	"unicode/utf8"
+)
+
+const MaxBody = 4096
+
+type Operation struct {
+	Action           string `json:"action"`
+	ID               string `json:"id"`
+	ExpectedRevision string `json:"expectedRevision"`
+}
+
+// Snapshot is a verified observation from the service that owns the durable
+// operation. A historical observation can never enable another action.
+type Snapshot struct {
+	Principal  string     `json:"principal"`
+	Sandbox    string     `json:"sandbox"`
+	Profile    string     `json:"profile"`
+	Revision   string     `json:"revision"`
+	State      string     `json:"state"`
+	Operation  *Operation `json:"operation,omitempty"`
+	CanPark    bool       `json:"canPark"`
+	CanRequeue bool       `json:"canRequeue"`
+	HoldReason string     `json:"holdReason,omitempty"`
+}
+
+// Request carries no identity assertions. The route determines the action.
+type Request struct {
+	WorkspaceID      string `json:"workspaceId"`
+	OperationID      string `json:"operationId,omitempty"`
+	ExpectedRevision string `json:"expectedRevision,omitempty"`
+}
+
+type Result struct {
+	WorkspaceID string `json:"workspaceId"`
+	OperationID string `json:"operationId,omitempty"`
+	State       string `json:"state"`
+	Revision    string `json:"revision"`
+	CanPark     bool   `json:"canPark"`
+	CanRequeue  bool   `json:"canRequeue"`
+	HoldReason  string `json:"holdReason,omitempty"`
+}
+
+var (
+	identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$`)
+	revision   = regexp.MustCompile(`^[a-f0-9]{64}$`)
+)
+
+// Require the exact field names and types. Comparing with the encoding of
+// the typed value rejects null, aliases, missing fields and empty optionals.
+// Token inspection also rejects duplicate names, including escaped aliases.
+func decode(r io.Reader, dst any) bool {
+	b, err := io.ReadAll(io.LimitReader(r, MaxBody+1))
+	if err != nil || len(b) > MaxBody || !utf8.Valid(b) || json.Unmarshal(b, dst) != nil {
+		return false
+	}
+	encoded, err := json.Marshal(dst)
+	if err != nil {
+		return false
+	}
+	return sameObject(b, encoded)
+}
+
+func sameObject(input, expected []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(expected, &fields) != nil {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(input))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return false
+	}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if !ok || err != nil {
+			return false
+		}
+		want, ok := fields[name]
+		if !ok {
+			return false
+		}
+		delete(fields, name)
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil {
+			return false
+		}
+		if want[0] == '{' {
+			if !sameObject(raw, want) {
+				return false
+			}
+		} else if want[0] == '"' {
+			var s string
+			if raw[0] != '"' || json.Unmarshal(raw, &s) != nil {
+				return false
+			}
+			value, _ := json.Marshal(s)
+			if !bytes.Equal(value, want) {
+				return false
+			}
+		} else if !bytes.Equal(raw, want) {
+			return false
+		}
+	}
+	end, err := d.Token()
+	return err == nil && end == json.Delim('}') && len(fields) == 0
+}
+
+func ParseRequest(r io.Reader, action string) (Request, bool) {
+	var q Request
+	if !decode(r, &q) || !identifier.MatchString(q.WorkspaceID) {
+		return Request{}, false
+	}
+	switch action {
+	case "status":
+		return q, q.ExpectedRevision == "" && (q.OperationID == "" || identifier.MatchString(q.OperationID))
+	case "park", "requeue":
+		return q, identifier.MatchString(q.OperationID) && revision.MatchString(q.ExpectedRevision)
+	default:
+		return Request{}, false
+	}
+}
+
+func ParseSnapshot(r io.Reader) (Snapshot, bool) {
+	var s Snapshot
+	ok := decode(r, &s)
+	return s, ok
+}
+
+func (s Snapshot) Matches(principal, sandbox, id string) bool {
+	if s.Principal != principal || s.Sandbox != sandbox || s.Profile == "" || !revision.MatchString(s.Revision) {
+		return false
+	}
+	if id != "" && (s.Operation == nil || s.Operation.ID != id || s.CanPark || s.CanRequeue) {
+		return false
+	}
+	if op := s.Operation; op != nil {
+		if !identifier.MatchString(op.ID) || !revision.MatchString(op.ExpectedRevision) || op.ExpectedRevision == s.Revision {
+			return false
+		}
+	}
+	if (s.CanPark || s.CanRequeue) && s.HoldReason != "" {
+		return false
+	}
+	switch s.State {
+	case "running":
+		if id != "" {
+			return s.Operation.Action == "requeue" && s.HoldReason == ""
+		}
+		return s.Operation == nil && !s.CanRequeue && (s.HoldReason == "" || s.HoldReason == "activity_unverified")
+	case "parking":
+		return s.Operation != nil && s.Operation.Action == "park" && !s.CanPark && !s.CanRequeue && (s.HoldReason == "" || s.HoldReason == "retirement_unconfirmed")
+	case "parked":
+		return s.Operation != nil && s.Operation.Action == "park" && !s.CanPark && (s.HoldReason == "" || s.HoldReason == "queue_unavailable")
+	case "queued", "restoring":
+		return s.Operation != nil && s.Operation.Action == "requeue" && !s.CanPark && !s.CanRequeue && s.HoldReason == ""
+	}
+	return false
+}
+
+func (s Snapshot) Result(workspace string) Result {
+	out := Result{WorkspaceID: workspace, State: s.State, Revision: s.Revision, CanPark: s.CanPark, CanRequeue: s.CanRequeue, HoldReason: s.HoldReason}
+	if s.Operation != nil {
+		out.OperationID = s.Operation.ID
+	}
+	return out
+}
+
+func (q Request) Held(reason string) Result {
+	return Result{WorkspaceID: q.WorkspaceID, OperationID: q.OperationID, State: "held", Revision: "unavailable", HoldReason: reason}
+}
+
+func (q Request) Unknown() Result {
+	out := q.Held("operation_unknown")
+	out.State = "unknown"
+	return out
+}

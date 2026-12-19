@@ -48,6 +48,7 @@ type Handler struct {
 	allowDirect bool
 	leader      Leader
 	operations  Operations
+	parking     ParkingBackend
 }
 
 type Leader interface {
@@ -245,6 +246,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal := h.authenticate(r)
 	if principal == "" {
 		reject(w, http.StatusUnauthorized, "Authentication required.")
+		return
+	}
+	if h.parking != nil && strings.HasPrefix(path, "/v1/parking/") {
+		h.serveParking(w, r, principal, path)
 		return
 	}
 	if !h.ready() {

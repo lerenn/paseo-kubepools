@@ -59,7 +59,11 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	if contentType == "application/octet-stream" {
+	if strings.HasPrefix(path, "/v1/parking/") {
+		// A submitted operation must never acquire a replayable request body.
+		req.GetBody = nil
+	}
+	if contentType == "application/octet-stream" || strings.HasPrefix(path, "/v1/parking/") {
 		req.Header.Set("X-Paseo-Sandbox-Profile", route.Profile)
 		if route.Privileged {
 			req.Header.Set("X-Paseo-Sandbox-Privileged", "true")
