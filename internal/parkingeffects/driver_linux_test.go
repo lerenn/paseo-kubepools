@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
 )
 
 func sum(s string) string { b := sha256.Sum256([]byte(s)); return hex.EncodeToString(b[:]) }

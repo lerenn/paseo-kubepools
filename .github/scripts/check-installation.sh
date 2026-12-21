@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-chart=charts/paseo-sandboxes
+chart=charts/paseo-kubepools
 values=config/installation-values.example.yaml
 helper=scripts/helm-installation
 dir=$(mktemp -d)
@@ -33,8 +33,8 @@ for id in gateway standard docker; do
       (.name == "GATEWAY_LEADERSHIP_ENABLED" or .name == "CONTROLLER_LEADERSHIP_ENABLED") and .value == "true")'
 done
 yq -o=json 'select(.kind == "PersistentVolumeClaim")' "$dir/gateway.yaml" | jq -e '
-  .metadata.name == "gateway-sandbox-gateway-state" and
-  .metadata.namespace == "paseo-sandboxes" and
+  .metadata.name == "gateway-kubepools-gateway-state" and
+  .metadata.namespace == "paseo-kubepools" and
   .metadata.annotations["helm.sh/resource-policy"] == "keep" and
   .metadata.annotations["argocd.argoproj.io/sync-options"] == "Prune=confirm,Delete=confirm" and
   .spec.accessModes == ["ReadWriteMany"] and
@@ -58,7 +58,7 @@ yq -o=json 'select(.kind == "Deployment")' "$dir/external-gateway.yaml" | jq -e 
 reject 'Set gateway.stateStorage.storageClassName' "$helper" "$values" gateway template gateway "$chart" \
   --set gateway.stateStorage.storageClassName=
 reject 'Choose one claim owner' "$helper" "$values" gateway template gateway "$chart" \
-  --set-json 'persistentVolumeClaims={"gateway-sandbox-gateway-state":{"accessModes":["ReadWriteMany"],"size":"1Gi"}}'
+  --set-json 'persistentVolumeClaims={"gateway-kubepools-gateway-state":{"accessModes":["ReadWriteMany"],"size":"1Gi"}}'
 reject 'gateway.replicas must be 0 or 1' "$helper" "$values" gateway template gateway "$chart" --set gateway.replicas=2
 reject 'gateway.stateAccessMode must match' "$helper" "$values" gateway template gateway "$chart" \
   --set 'gateway.stateClaimName=legacy,gateway.stateAccessMode=ReadWriteOncePod'
@@ -91,106 +91,106 @@ done
 "$helper" "$values" gateway > "$dir/gateway-values.yaml"
 yq -e '.gateway.internalTLS.bootstrap == true and
   .gateway.internalTLS.clusterResourceNamespace == "cert-manager" and
-  .internalTLS.issuerName == "paseo-sandbox-internal" and .internalTLS.bootstrap == null' "$dir/gateway-values.yaml"
+  .internalTLS.issuerName == "kubepools-internal" and .internalTLS.bootstrap == null' "$dir/gateway-values.yaml"
 
 yq '.gateway.internalTLS.clusterResourceNamespace = "pki-system"' "$dir/gateway-values.yaml" > "$dir/tls.yaml"
 yq '.internalTLS = (.internalTLS * .gateway.internalTLS) | del(.gateway.internalTLS)' "$dir/tls.yaml" > "$dir/legacy-tls.yaml"
-helm template gateway "$chart" -n paseo-sandboxes -f "$dir/tls.yaml" > "$dir/tls-render.yaml"
-helm template gateway "$chart" -n paseo-sandboxes -f "$dir/legacy-tls.yaml" > "$dir/legacy-tls-render.yaml"
+helm template gateway "$chart" -n paseo-kubepools -f "$dir/tls.yaml" > "$dir/tls-render.yaml"
+helm template gateway "$chart" -n paseo-kubepools -f "$dir/legacy-tls.yaml" > "$dir/legacy-tls-render.yaml"
 diff "$dir/tls-render.yaml" "$dir/legacy-tls-render.yaml"
 yq -r 'select(.kind == "Issuer").metadata.namespace' "$dir/tls-render.yaml" | grep -Fx pki-system
-helm template gateway "$chart" -n paseo-sandboxes -f "$dir/tls.yaml" --set gateway.internalTLS.bootstrap=false > "$dir/unmanaged-tls.yaml"
+helm template gateway "$chart" -n paseo-kubepools -f "$dir/tls.yaml" --set gateway.internalTLS.bootstrap=false > "$dir/unmanaged-tls.yaml"
 if grep -Eq '^kind: (Issuer|ClusterIssuer)$' "$dir/unmanaged-tls.yaml"; then
   exit 1
 fi
 
 config "$dir/gateway.yaml" | jq -e '
-  .backends.standard.url == "https://standard-sandbox-controller.standard.svc" and
-  .backends.docker.url == "https://docker-sandbox-controller.docker.svc" and
-  .profiles == {
-    standard: {backend: "standard", profile: "standard", privileged: false},
-    docker: {backend: "docker", profile: "docker", privileged: true}
+  .backends.standard.url == "https://standard-pool-controller.standard.svc" and
+  .backends.docker.url == "https://docker-pool-controller.docker.svc" and
+  .pools == {
+    standard: {backend: "standard", pool: "standard", privileged: false},
+    docker: {backend: "docker", pool: "docker", privileged: true}
   } and
-  .principals["paseo-daemon"].profiles == ["standard", "docker"]
+  .principals["paseo-daemon"].pools == ["standard", "docker"]
 '
 config "$dir/standard.yaml" | jq -e '
-  (.profiles | keys) == ["standard"] and
-  .profiles.standard.container.resources.requests == {cpu: "250m", memory: "256Mi"}
+  (.pools | keys) == ["standard"] and
+  .pools.standard.container.resources.requests == {cpu: "250m", memory: "256Mi"}
 '
 config "$dir/docker.yaml" | jq -e '
-  (.profiles | keys) == ["docker"] and
-  .profiles.docker.container.resources.requests == {cpu: "500m", memory: "512Mi"} and
-  .profiles.docker.docker.resources.requests == {cpu: "500m", memory: "512Mi"}
+  (.pools | keys) == ["docker"] and
+  .pools.docker.container.resources.requests == {cpu: "500m", memory: "512Mi"} and
+  .pools.docker.docker.resources.requests == {cpu: "500m", memory: "512Mi"}
 '
 
 yq '
   .controllers.old-standard = .controllers.standard |
   .controllers.old-standard.alias = "standard" |
-  .controllers.old-standard.profile.id = "internal-standard" |
-  .controllers.old-standard.principals.paseo-daemon.profiles = ["internal-standard"] |
+  .controllers.old-standard.pool.id = "internal-standard" |
+  .controllers.old-standard.principals.paseo-daemon.pools = ["internal-standard"] |
   .controllers.old-standard.principals.standard-only = .controllers.old-standard.principals.paseo-daemon |
   .controllers.old-standard.url = "https://legacy.example.test" |
   .controllers.old-standard.caFile = "/backend-trust/legacy-ca.crt" |
   .controllers.old-standard.clusterDisplayName = "Legacy cluster" |
   .principals.paseo-daemon.backendPrincipals.old-standard = .principals.paseo-daemon.backendPrincipals.standard |
   del(.controllers.standard, .principals.paseo-daemon.backendPrincipals.standard) |
-  .principals.standard-only = {"tokenSha256": "example", "profiles": ["standard"], "backendPrincipals": {"old-standard": "standard-only"}}
+  .principals.standard-only = {"tokenSha256": "example", "pools": ["standard"], "backendPrincipals": {"old-standard": "standard-only"}}
 ' "$values" > "$dir/alias.yaml"
 "$helper" "$dir/alias.yaml" gateway template gateway "$chart" > "$dir/canonical-gateway.yaml"
 "$helper" "$dir/alias.yaml" old-standard template standard "$chart" > "$dir/canonical-controller.yaml"
 config "$dir/canonical-gateway.yaml" | jq -e '
   .backends["old-standard"] == {url: "https://legacy.example.test", caFile: "/backend-trust/legacy-ca.crt", clusterDisplayName: "Legacy cluster"} and
-  .profiles.standard == {backend: "old-standard", profile: "internal-standard", privileged: false} and
-  .principals["standard-only"].profiles == ["standard"] and
+  .pools.standard == {backend: "old-standard", pool: "internal-standard", privileged: false} and
+  .principals["standard-only"].pools == ["standard"] and
   .principals["standard-only"].backendPrincipals == {"old-standard": "standard-only"}
 '
 # Direct values and --set overrides can render routes before any backend is running.
 "$helper" "$dir/alias.yaml" gateway > "$dir/direct-values.yaml"
-helm template gateway "$chart" -n paseo-sandboxes -f "$dir/direct-values.yaml" \
+helm template gateway "$chart" -n paseo-kubepools -f "$dir/direct-values.yaml" \
   --set gateway.backends.old-standard.url=https://override.example.test > "$dir/direct-render.yaml"
 config "$dir/direct-render.yaml" | jq -e '
   .backends["old-standard"].url == "https://override.example.test" and
-  .profiles.standard == {backend: "old-standard", profile: "internal-standard", privileged: false}
+  .pools.standard == {backend: "old-standard", pool: "internal-standard", privileged: false}
 '
 config "$dir/canonical-controller.yaml" | jq -e '
-  (.profiles | keys) == ["internal-standard"] and
-  .principals["paseo-daemon"].profiles == ["internal-standard"]
+  (.pools | keys) == ["internal-standard"] and
+  .principals["paseo-daemon"].pools == ["internal-standard"]
 '
 
 "$helper" "$dir/alias.yaml" gateway | yq -o=json | jq '
-  .gateway.profiles = {
-    standard: {backend: "old-standard", profile: "internal-standard", privileged: false},
-    docker: {backend: "docker", profile: "docker", privileged: true}
+  .gateway.pools = {
+    standard: {backend: "old-standard", pool: "internal-standard", privileged: false},
+    docker: {backend: "docker", pool: "docker", privileged: true}
   } |
-  del(.gateway.backends[].alias, .gateway.backends[].profile, .gateway.backends[].privileged) |
+  del(.gateway.backends[].alias, .gateway.backends[].pool, .gateway.backends[].privileged) |
   del(.namespace.create) |
   {releases: {gateway: .}}
 ' > "$dir/legacy-gateway.yaml"
 "$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" > "$dir/legacy-render.yaml"
 diff "$dir/canonical-gateway.yaml" "$dir/legacy-render.yaml"
-reject 'routes to multiple controller profiles' "$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" \
-  --set-json 'gateway.profiles.other={"backend":"old-standard","profile":"other","privileged":false}'
-reject 'grants unknown profile alias' "$helper" "$values" gateway template gateway "$chart" \
-  --set 'gateway.principals.paseo-daemon.profiles={standard,missing}'
+reject 'routes to multiple controller pools' "$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" \
+  --set-json 'gateway.pools.other={"backend":"old-standard","pool":"other","privileged":false}'
+reject 'grants unknown pool alias' "$helper" "$values" gateway template gateway "$chart" \
+  --set 'gateway.principals.paseo-daemon.pools={standard,missing}'
 reject 'which is unavailable on this backend' "$helper" "$values" standard template standard "$chart" \
-  --set 'controller.principals.paseo-daemon.profiles={docker}'
+  --set 'controller.principals.paseo-daemon.pools={docker}'
 
-yq '.controllers.standard.namespace.create = true | .controllers.standard.namespace.labels.team = "sandboxes"' "$values" > "$dir/namespace.yaml"
+yq '.controllers.standard.namespace.create = true | .controllers.standard.namespace.labels.team = "workspaces"' "$values" > "$dir/namespace.yaml"
 "$helper" "$dir/namespace.yaml" standard template standard "$chart" --namespace=standard > "$dir/namespace-render.yaml"
-yq -r 'select(.kind == "Namespace") | .metadata.name + ":" + .metadata.labels.team' "$dir/namespace-render.yaml" | grep -Fx 'standard:sandboxes'
+yq -r 'select(.kind == "Namespace") | .metadata.name + ":" + .metadata.labels.team' "$dir/namespace-render.yaml" | grep -Fx 'standard:workspaces'
 reject 'conflicts with standard namespace' "$helper" "$dir/namespace.yaml" standard template standard "$chart" -n wrong
 "$helper" "$dir/namespace.yaml" standard > "$dir/backend-values.yaml"
 helm template standard "$chart" -n legacy-standard -f "$dir/backend-values.yaml" > "$dir/raw-render.yaml"
 yq -r 'select(.kind == "Namespace").metadata.name' "$dir/raw-render.yaml" | grep -Fx 'legacy-standard'
 "$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" --set namespace.create=true > "$dir/owned-legacy.yaml"
-yq -r 'select(.kind == "Namespace").metadata.name' "$dir/owned-legacy.yaml" | grep -Fx paseo-sandboxes
+yq -r 'select(.kind == "Namespace").metadata.name' "$dir/owned-legacy.yaml" | grep -Fx paseo-kubepools
 
 # Mount edits only opt the selected backend into the dedicated state ConfigMap.
 "$helper" "$values" standard template standard "$chart" \
-  --set-json 'controller.profile.optionalMounts={"samples":{"claimName":"datasets","subPath":"approved/samples","mountPath":"/home/paseo/mounts/samples"}}' \
+  --set-json 'controller.pool.optionalMounts={"samples":{"claimName":"datasets","subPath":"approved/samples","mountPath":"/home/paseo/mounts/samples"}}' \
   --set 'controller.principals.paseo-daemon.mountEditors={standard}' > "$dir/mounts.yaml"
 state=$(yq -r 'select(.kind == "ConfigMap" and .metadata.annotations."helm.sh/resource-policy" == "keep").metadata.name' "$dir/mounts.yaml")
-test "$state" = standard-sandbox-controller-mounts
+test "$state" = standard-pool-controller-mounts
 yq -o=json 'select(.kind == "Role")' "$dir/mounts.yaml" | jq -e --arg state "$state" '
   any(.rules[]; .resources == ["configmaps"] and .resourceNames == [$state] and .verbs == ["get", "patch"])
 '
@@ -208,10 +208,10 @@ done
 # The controller mounts only the session PVC's data/ directory, never the claim root, and the
 # Docker guard pins every slot below data/slots/.
 "$helper" "$values" docker template docker "$chart" \
-  --set controller.profile.admission.enabled=true \
+  --set controller.pool.admission.enabled=true \
   --set image=registry.example.invalid/controller@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
   --set controller.image=registry.example.invalid/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
-  --set controller.profile.docker.image=registry.example.invalid/dind@sha256:3333333333333333333333333333333333333333333333333333333333333333 \
+  --set controller.pool.docker.image=registry.example.invalid/dind@sha256:3333333333333333333333333333333333333333333333333333333333333333 \
   > "$dir/session-data.yaml"
 yq -o=json 'select(.kind == "Deployment")' "$dir/session-data.yaml" | jq -e '
   [.spec.template.spec.containers[0].volumeMounts[] | select(.name == "session-storage")] ==
@@ -223,10 +223,10 @@ reject 'accepts claimName' "$helper" "$values" standard template standard "$char
 
 # Provider presets mount the plugin's credential mirror, never the daemon's own files.
 "$helper" "$values" standard template standard "$chart" \
-  --set-json 'controller.sandbox.sharedHome={"claimName":"paseo-home","providers":{"claude":true,"codex":true}}' \
+  --set-json 'controller.poolDefaults.sharedHome={"claimName":"paseo-home","providers":{"claude":true,"codex":true}}' \
   > "$dir/providers.yaml"
 yq -r 'select(.kind == "ConfigMap" and .data."config.json") | .data."config.json"' "$dir/providers.yaml" | jq -e '
-  [.profiles[].sharedHome.mounts[] | select(.mountPath != "/home/paseo/.gitconfig")] as $mounts |
+  [.pools[].sharedHome.mounts[] | select(.mountPath != "/home/paseo/.gitconfig")] as $mounts |
   ($mounts | length) == 5 and
   ($mounts | all(.subPath | startswith(".paseo-sandbox/credentials/"))) and
   ($mounts | all(.access == "ro")) and

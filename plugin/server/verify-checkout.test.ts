@@ -39,7 +39,7 @@ test("a worktree at the verified commit, with its exact content, passes", async 
 test("a tampered tree, a planted commit-graph, a changed, extra or missing file, a mode change or another HEAD fails", async () => {
   const { dir, main, wt, commit, git } = fixture();
   try {
-    // A sandbox rewrites the loose tree of src/ under the same ID, pointing a.txt at its own blob.
+    // A workspace rewrites the loose tree of src/ under the same ID, pointing a.txt at its own blob.
     const subtree = git(main, "rev-parse", `${commit}:src`);
     const path = join(main, ".git", "objects", subtree.slice(0, 2), subtree.slice(2));
     const original = readFileSync(path);
@@ -86,7 +86,7 @@ test("the base must be a commit origin publishes", async (t) => {
     git(main, "remote", "add", "origin", origin);
     const { pinToOrigin } = await import("./verify-checkout.js");
     await pinToOrigin({ sourceCheckout: main, commit, allowProtocols: ["file"] });
-    // A commit only the shared repository has (a sandbox wrote it) is refused.
+    // A commit only the shared repository has (a workspace wrote it) is refused.
     writeFileSync(join(wt, "src", "a.txt"), "sandbox\n");
     git(wt, "commit", "-qam", "unpublished");
     await assert.rejects(pinToOrigin({ sourceCheckout: main, commit: git(wt, "rev-parse", "HEAD"), allowProtocols: ["file"] }),
@@ -123,7 +123,7 @@ test("the base must be in the history of origin's protected branch", async () =>
     const { verifyBaseOnOrigin } = await import("./verify-checkout.js");
     const opts = { sourceCheckout: main, home: dir, allowProtocols: ["file"] };
     assert.equal(await verifyBaseOnOrigin({ ...opts, commit }), "main", "origin's default branch");
-    // Pushed to another branch of origin (as a sandbox with a push-capable key could): not trusted by default.
+    // Pushed to another branch of origin (as a workspace with a push-capable key could): not trusted by default.
     writeFileSync(join(wt, "src", "a.txt"), "pushed\n");
     git(wt, "commit", "-qam", "pushed");
     const pushed = git(wt, "rev-parse", "HEAD");

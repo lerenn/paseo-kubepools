@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/gateway"
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/gateway"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 type pinnedSource struct {
@@ -77,8 +77,8 @@ func (s *pinnedSource) Bind(ctx context.Context, i Intent, o Observation, veto f
 }
 func pinFixture() (*pinnedSource, Snapshot, Intent, pa.Permit) {
 	a := pa.Assignment{FrontPrincipal: "original", Workspace: "target", Alias: "compute", Principal: "service", Generation: "9007199254740993", Binding: sum("bytes"), LedgerID: "ledger", Device: "1", Inode: "2"}
-	component := strings.TrimPrefix(gateway.SandboxPath(gateway.WorkspaceKey(a.FrontPrincipal, a.Workspace), a.Alias), "/v1/sandboxes/")
-	o := Original{a, "cluster", podspec.SandboxName(a.Principal, component, "cluster"), sum("leaf"), "", []byte("bytes")}
+	component := strings.TrimPrefix(gateway.WorkspacePath(gateway.WorkspaceKey(a.FrontPrincipal, a.Workspace), a.Alias), "/v1/sandboxes/")
+	o := Original{a, "cluster", podspec.EnrollmentKey(a.Principal, component, "cluster"), sum("leaf"), "", []byte("bytes")}
 	data, _ := json.Marshal([]any{"parking.enrollment.v1", o.Service, o.Sandbox, o.Assignment})
 	o.Enrollment = hashBytes(data)
 	q := Selectors{o.Enrollment, sum("intake"), sum("session")}

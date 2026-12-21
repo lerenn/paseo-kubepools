@@ -18,7 +18,7 @@ export type GitLayout =
 
 // A linked worktree's admin directory, verified: its .git file must point directly under
 // <commonDir>/worktrees, and that directory's gitdir and commondir files must point back at the checkout
-// and the common directory. A sandbox can rewrite all three, so a redirection is refused, never followed.
+// and the common directory. A workspace can rewrite all three, so a redirection is refused, never followed.
 export async function linkedWorktree(workTree: string, commonDir: string) {
   const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(join(workTree, ".git"), "utf8"))?.[1];
   if (!pointer || !isAbsolute(pointer)) return undefined;
@@ -43,12 +43,12 @@ export async function gitLayout(root: string, commonDir: string | null): Promise
   const linked = await linkedWorktree(root, commonDir);
   if (!linked) {
     throw new Error("The workspace's .git file or its worktree metadata does not point back at this checkout. " +
-      "Run `git worktree repair` on the daemon before launching a sandbox.");
+      "Run `git worktree repair` on the daemon before launching a workspace.");
   }
   return { layout: "linked", admin: linked.name };
 }
 
-// The Git directory is mounted read-only in sandboxes, with objects, refs and logs mounted read-write
+// The Git directory is mounted read-only in workspaces, with objects, refs and logs mounted read-write
 // over it and worktrees/ hidden behind a pod-local directory (internal/podspec). These must exist
 // before a launch: the kubelet would otherwise create them as root, which the daemon couldn't write later.
 export const writableGitDirectories = ["objects", "refs", "logs"] as const;
@@ -59,19 +59,19 @@ const inside = (parent: string, path: string) => {
   return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel));
 };
 
-// Before a launch or a warm pod. Refuses what would still let a sandbox run code as the daemon, warns
+// Before a launch or a warm pod. Refuses what would still let a workspace run code as the daemon, warns
 // about what only Paseo's own (not yet hardened) Git could run, and creates the mounted directories
 // as the daemon user.
-// - extensions.worktreeConfig makes the sandbox's own config.worktree a writable config source.
-// - reftable repositories keep their refs in reftable/, which sandboxes can't write.
+// - extensions.worktreeConfig makes the workspace's own config.worktree a writable config source.
+// - reftable repositories keep their refs in reftable/, which workspaces can't write.
 // - A commondir file in the main Git directory sends Git in the main checkout elsewhere.
-// - A symlink or a hardlink among the protected files and directories that leads into sandbox-writable
+// - A symlink or a hardlink among the protected files and directories that leads into workspace-writable
 //   storage: the pod's read-only mount covers one name, but the daemon reaches the same file through
-//   another. Sandbox-writable storage is every checkout of the repository and the Git directory's
+//   another. Workspace-writable storage is every checkout of the repository and the Git directory's
 //   objects, refs, logs and admin directories.
-// - An include that resolves into sandbox-writable storage.
-// - core.hooksPath or core.fsmonitor in sandbox-writable storage (such as husky's .husky) is only
-//   reported: the plugin's Git never runs them and the sandbox keeps using its hooks in the pod, but
+// - An include that resolves into workspace-writable storage.
+// - core.hooksPath or core.fsmonitor in workspace-writable storage (such as husky's .husky) is only
+//   reported: the plugin's Git never runs them and the workspace keeps using its hooks in the pod, but
 //   Paseo's own Git would run them (see docs/git-hardening-proposal.md).
 export async function prepareGitProtection(
   { root, commonDir, layout, admin, parked = false, warn = console.error }:
@@ -93,11 +93,11 @@ export async function prepareGitProtection(
     config(["--includes", "--get", "core.fsmonitor"]),
   ]);
   if (worktreeConfig === "true") {
-    throw new Error("This repository sets extensions.worktreeConfig, which lets a sandbox write Git config the daemon " +
-      "would run. Unset it (git config --unset extensions.worktreeConfig) to launch sandboxes.");
+    throw new Error("This repository sets extensions.worktreeConfig, which lets a workspace write Git config the daemon " +
+      "would run. Unset it (git config --unset extensions.worktreeConfig) to launch workspaces.");
   }
   if (refStorage === "reftable") {
-    throw new Error("This repository stores refs in reftable, which sandboxes can't update. Sandboxes support the files ref storage.");
+    throw new Error("This repository stores refs in reftable, which workspaces can't update. Sandboxes support the files ref storage.");
   }
   // Every checkout of this repository, from the admin directories' back-pointers, and the Git directory's
   // writable parts. A standalone checkout's own .git is read-only in its pod.
@@ -112,7 +112,7 @@ export async function prepareGitProtection(
   }
   const gitWritable = [...writableGitDirectories, "worktrees", parkDirectory].map((name) => join(commonDir, name));
   const expand = (path: string) => path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
-  const sandboxWritable = (path: string) => {
+  const instanceWritable = (path: string) => {
     const target = expand(path);
     return [...checkouts].some((checkout) => inside(checkout, target) && !inside(commonDir, target)) ||
       gitWritable.some((directory) => inside(directory, target));
@@ -121,15 +121,15 @@ export async function prepareGitProtection(
   for (const line of includes.split("\n").filter(Boolean)) {
     const value = line.slice(line.indexOf(" ") + 1);
     const target = value.startsWith("~") || isAbsolute(value) ? expand(value) : join(commonDir, value);
-    if (sandboxWritable(target) || sandboxWritable(await resolved(target))) {
-      throw new Error(`This repository's config includes ${value}, which a sandbox can write. Move the included file ` +
-        "out of the checkouts and the Git directory's objects, refs and logs to launch sandboxes.");
+    if (instanceWritable(target) || instanceWritable(await resolved(target))) {
+      throw new Error(`This repository's config includes ${value}, which a workspace can write. Move the included file ` +
+        "out of the checkouts and the Git directory's objects, refs and logs to launch workspaces.");
     }
   }
   for (const [key, value] of [["core.hooksPath", hooksPath], ["core.fsmonitor", fsmonitor]] as const) {
     if (!value || value === "true" || value === "false") continue;
-    if ((!isAbsolute(value) && !value.startsWith("~")) || sandboxWritable(value)) {
-      warn(`Kubernetes Sandbox: ${root} sets ${key} to "${value}", where a sandbox can write. The plugin's Git never ` +
+    if ((!isAbsolute(value) && !value.startsWith("~")) || instanceWritable(value)) {
+      warn(`KubePools: ${root} sets ${key} to "${value}", where a workspace can write. The plugin's Git never ` +
         "runs it; Paseo's own Git still may, so review it before working in this workspace on the daemon.");
     }
   }
@@ -140,17 +140,17 @@ export async function prepareGitProtection(
   const expect = async (path: string, kind: "file" | "directory") => {
     const entry = await lstat(path).catch(() => undefined);
     if (!entry || entry.isSymbolicLink() || (kind === "file" ? !entry.isFile() : !entry.isDirectory())) {
-      throw new Error(`${path} must be a real ${kind}, not a symlink, before a sandbox can use this repository. ` +
+      throw new Error(`${path} must be a real ${kind}, not a symlink, before a workspace can use this repository. ` +
         "Check it for tampering, then restore it on the daemon.");
     }
     if (kind === "file" && entry.nlink > 1) {
-      throw new Error(`${path} has other hard links, through which a sandbox could change it. Check it for tampering, ` +
+      throw new Error(`${path} has other hard links, through which a workspace could change it. Check it for tampering, ` +
         "then replace it with a single copy on the daemon.");
     }
   };
   await expect(commonDir, "directory");
   if (await lstat(join(commonDir, "commondir")).catch(() => undefined)) {
-    throw new Error(`${join(commonDir, "commondir")} redirects this repository's Git to another directory, as a sandbox ` +
+    throw new Error(`${join(commonDir, "commondir")} redirects this repository's Git to another directory, as a workspace ` +
       "from before v0.8.10 could have planted. Check it, remove it on the daemon, and launch again.");
   }
   await expect(join(commonDir, "config"), "file");
@@ -158,35 +158,35 @@ export async function prepareGitProtection(
     await expect(join(commonDir, name), "directory");
   }
   // Replace refs swap any object Git reads, for Paseo's own Git too: pods mount refs/replace read-only,
-  // so it must exist as a real directory, and hold none (a sandbox from before v0.8.17 could have planted some).
+  // so it must exist as a real directory, and hold none (a workspace from before v0.8.17 could have planted some).
   const replace = join(commonDir, "refs", "replace");
   await mkdir(replace, { recursive: true, mode: 0o700 });
   await expect(replace, "directory");
   const packed = await readFile(join(commonDir, "packed-refs"), "utf8").catch(() => "");
   if ((await readdir(replace, { recursive: true })).length || /^[0-9a-f]+ refs\/replace\//m.test(packed)) {
     throw new Error(`${commonDir} has replace refs (refs/replace), which make Git, including Paseo's, read other objects ` +
-      "than those named. A sandbox could have planted them. Review them with git replace -l and delete them with " +
-      "git replace -d on the daemon to launch sandboxes.");
+      "than those named. A workspace could have planted them. Review them with git replace -l and delete them with " +
+      "git replace -d on the daemon to launch workspaces.");
   }
   // Directories Git reads programs or attributes from: they may be links (dotfile managers make them),
-  // but not into sandbox-writable storage.
+  // but not into workspace-writable storage.
   for (const name of ["hooks", "info", "modules", parkDirectory]) {
     const path = join(commonDir, name);
     const entry = await lstat(path).catch(() => undefined);
-    if (entry?.isSymbolicLink() && sandboxWritable(await resolved(path))) {
-      throw new Error(`${path} links into storage a sandbox can write. Restore a real directory on the daemon to launch sandboxes.`);
+    if (entry?.isSymbolicLink() && instanceWritable(await resolved(path))) {
+      throw new Error(`${path} links into storage a workspace can write. Restore a real directory on the daemon to launch workspaces.`);
     }
   }
   const hooks = await resolved(join(commonDir, "hooks"));
   for (const hook of await readdir(hooks).catch(() => [] as string[])) {
     const path = join(hooks, hook);
     const entry = await lstat(path);
-    if (entry.isSymbolicLink() && sandboxWritable(await resolved(path))) {
-      throw new Error(`The hook ${path} links into storage a sandbox can write. Copy the hook into .git/hooks to launch sandboxes.`);
+    if (entry.isSymbolicLink() && instanceWritable(await resolved(path))) {
+      throw new Error(`The hook ${path} links into storage a workspace can write. Copy the hook into .git/hooks to launch workspaces.`);
     }
     if (entry.isFile() && entry.nlink > 1) {
-      throw new Error(`The hook ${path} has other hard links, through which a sandbox could change it. ` +
-        "Replace it with a single copy on the daemon to launch sandboxes.");
+      throw new Error(`The hook ${path} has other hard links, through which a workspace could change it. ` +
+        "Replace it with a single copy on the daemon to launch workspaces.");
     }
   }
   if (adminDir) {
@@ -203,7 +203,7 @@ export type Submodule = { module: string; admin: string };
 
 // The workspace's submodule checkouts that are linked worktrees of repositories under
 // <commonDir>/modules (as a daemon-side worktree setup such as `asdev worktree adopt` makes them),
-// recursively. A sandbox can edit .gitmodules and the checkouts, so each one is verified: inside the
+// recursively. A workspace can edit .gitmodules and the checkouts, so each one is verified: inside the
 // workspace without symlinks, its .git file pointing directly into <commonDir>/modules/<module>/worktrees,
 // and that admin directory's gitdir and commondir pointing back. Anything else is left out (not mounted).
 export async function discoverSubmodules(root: string, commonDir: string): Promise<(Submodule & { checkout: string })[]> {
@@ -241,7 +241,7 @@ export async function discoverSubmodules(root: string, commonDir: string): Promi
         continue;
       }
       if (found.length >= maxSubmodules) {
-        throw new Error(`This workspace has more than ${maxSubmodules} submodule repositories; sandboxes support at most ${maxSubmodules}.`);
+        throw new Error(`This workspace has more than ${maxSubmodules} submodule repositories; workspaces support at most ${maxSubmodules}.`);
       }
       found.push({ module, admin, checkout: directory });
       await walk(directory, repository, depth + 1);

@@ -8,7 +8,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 const crashLoopWindow = 10 * time.Minute
@@ -32,7 +32,7 @@ func limitMessage(message string) string {
 	return message
 }
 
-func podFailure(pod *leadership.SandboxPod) *Failure {
+func podFailure(pod *leadership.WorkspacePod) *Failure {
 	if pod == nil || pod.Metadata.DeletionTimestamp != nil {
 		return nil
 	}
@@ -193,7 +193,7 @@ func (c *crashTracker) loopMessage(workspace, uid string) string {
 	if record == nil || !record.looped || (uid != "" && record.uid != uid) {
 		return ""
 	}
-	return fmt.Sprintf("The sandbox crashed again (%s) %d min after it was restarted, so it is not restarted again. Raise the profile's limits if needed, then stop the sandbox in Paseo and launch again.",
+	return fmt.Sprintf("The workspace crashed again (%s) %d min after it was restarted, so it is not restarted again. Raise the pool's limits if needed, then stop the workspace in Paseo and launch again.",
 		record.failure.describe(), record.restartedMinutes)
 }
 

@@ -8,7 +8,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/relay"
+	"github.com/lerenn/paseo-kubepools/internal/relay"
 )
 
 func main() {

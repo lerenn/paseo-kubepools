@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
 type memoryJournal struct{ data json.RawMessage }
@@ -84,21 +84,24 @@ func TestCrashLoopAfterFailedReplacement(t *testing.T) {
 }
 
 type deletionTestClient struct {
-	sandboxControllerClient
-	pod    *leadership.SandboxPod
+	workspaceClient
+	pod    *leadership.WorkspacePod
 	err    error
 	events chan string
 }
 
-func (c *deletionTestClient) GetSandbox(context.Context, string) (*leadership.SandboxPod, error) {
+func (c *deletionTestClient) GetWorkspace(_ context.Context, name string) (*leadership.WorkspacePod, error) {
+	if c.pod != nil && c.pod.Metadata.Name != name {
+		return nil, nil
+	}
 	return c.pod, nil
 }
 
-func (c *deletionTestClient) DeleteSandbox(context.Context, *leadership.SandboxPod, bool) error {
+func (c *deletionTestClient) DeleteWorkspace(context.Context, *leadership.WorkspacePod, bool) error {
 	return c.err
 }
 
-func (c *deletionTestClient) CreateEvent(_ context.Context, _ *leadership.SandboxPod, _, reason, message, _ string) error {
+func (c *deletionTestClient) CreateEvent(_ context.Context, _ *leadership.WorkspacePod, _, reason, message, _ string) error {
 	c.events <- reason + " " + message
 	return nil
 }
@@ -108,16 +111,16 @@ func TestIdleAndStopDeletionReportFailureThenRetry(t *testing.T) {
 		t.Run(cause, func(t *testing.T) {
 			ctx := context.Background()
 			call := Request{Principal: "principal", Workspace: "ws"}
-			pod := &leadership.SandboxPod{}
+			pod := &leadership.WorkspacePod{}
 			pod.Metadata.UID = "4ee05cf3-40c3-4628-9d6c-7a69fc326469"
 			pod.Metadata.Labels = map[string]string{managedLabel: managedBy, instanceLabel: "controller", principalLabel: call.Principal}
-			pod.Metadata.Annotations = map[string]string{profileAnnotation: "standard", workspaceKeyAnnotation: lifecycle.WorkspaceKey(call.Workspace)}
+			pod.Metadata.Annotations = map[string]string{poolAnnotation: "standard", workspaceKeyAnnotation: lifecycle.WorkspaceKey(call.Workspace)}
 			pod.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
 			kube := &deletionTestClient{pod: pod, err: errors.New("sensitive-api-overflow"), events: make(chan string, 1)}
 			c := &Controller{
 				client: kube, writers: writerManager{serviceName: "controller", serviceUID: "owner"},
-				profiles:     map[string]controllerProfile{"standard": {idle: time.Minute}},
-				principals:   map[string]Principal{call.Principal: {Profiles: []string{"standard"}}},
+				pools:        map[string]controllerPool{"standard": {idle: time.Minute}},
+				principals:   map[string]Principal{call.Principal: {Pools: []string{"standard"}}},
 				replacements: newReplacementQueue(&memoryJournal{}), crashes: newCrashTracker(time.Now),
 			}
 			pod.Metadata.Name = c.workspaceName(call)

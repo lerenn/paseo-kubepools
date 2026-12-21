@@ -4,10 +4,10 @@ Status: proposal for upstream Paseo, not filed. It complements [worktree reserva
 
 ## Problem
 
-A worktree manager may hand Paseo a checkout that still needs a short update, for example a prepared checkout moving to the base commit Paseo just fetched. The manager could do that work at the same time as other preparation tied to the workspace, such as claiming a pre-started sandbox. In Paseo 0.18 that isn't possible:
+A worktree manager may hand Paseo a checkout that still needs a short update, for example a prepared checkout moving to the base commit Paseo just fetched. The manager could do that work at the same time as other preparation tied to the workspace, such as claiming a pre-started workspace. In Paseo 0.18 that isn't possible:
 
 - `WorktreeManagerRegistration.create` must return only once the checkout is final. Paseo then verifies it, writes `paseo/worktree.json`, registers the workspace and immediately reads the project config and runs setup.
-- The manager does not know the workspace ID, so it cannot start workspace-scoped work, such as a sandbox claim keyed by workspace, while it is still updating the checkout.
+- The manager does not know the workspace ID, so it cannot start workspace-scoped work, such as a workspace claim keyed by workspace, while it is still updating the checkout.
 
 The result is that the checkout update and workspace preparation run one after the other.
 
@@ -50,7 +50,7 @@ type PluginWorktreeCreateInput = PluginWorktreeCreateRequest & {
 };
 ```
 
-The manager keeps returning only once the checkout is final, but can start workspace-scoped work (the sandbox claim, session activation) at the start of `create` and run it alongside its own update. Paseo's flow does not change. This covers the slow part, which is the sandbox claim. It does not remove the need for the checkout to be final before `create` returns.
+The manager keeps returning only once the checkout is final, but can start workspace-scoped work (the workspace claim, session activation) at the start of `create` and run it alongside its own update. Paseo's flow does not change. This covers the slow part, which is the workspace claim. It does not remove the need for the checkout to be final before `create` returns.
 
 ## Compatibility
 

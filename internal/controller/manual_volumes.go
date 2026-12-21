@@ -6,8 +6,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 type claimPin struct{ UID, Volume string }
@@ -66,7 +66,7 @@ type parkingSpec struct {
 	Containers, InitContainers []mountSet
 }
 
-// Compare the effective mounts against the independently rebuilt profile.
+// Compare the effective mounts against the independently rebuilt pool.
 // Keep dynamic expressions and raw devices out of this lifecycle.
 func (m podManifest) storage() (parkingSpec, error) {
 	var s parkingSpec
@@ -77,7 +77,7 @@ func (m podManifest) storage() (parkingSpec, error) {
 	return s, nil
 }
 
-func (r coldLaunch) layout(c *Controller, p *leadership.SandboxPod, m podManifest) bool {
+func (r coldLaunch) layout(c *Controller, p *leadership.WorkspacePod, m podManifest) bool {
 	if !r.matches(c, p) {
 		return false
 	}

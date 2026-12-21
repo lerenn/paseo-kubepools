@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { sandboxName } from "./sandbox-fixtures.mjs";
+import { workspaceName } from "./workspace-fixtures.mjs";
 
 const [kubeconfig, node, image] = process.argv.slice(2);
 assert.ok(kubeconfig && node && image, "Expected the kind kubeconfig, node container, and controller image.");
@@ -21,7 +21,7 @@ const fixtureImage = process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim";
 assert.match(namespace, /^[a-z0-9-]+$/);
 const backend = "standard-sandbox-controller";
 const gateway = "edge-sandbox-gateway";
-const chart = process.env.E2E_CANDIDATE_CHART ?? "charts/paseo-sandboxes";
+const chart = process.env.E2E_CANDIDATE_CHART ?? "charts/paseo-kubepools";
 const candidateVersion = process.env.E2E_CANDIDATE_VERSION;
 const nodeGatewayChart = process.env.E2E_NODE_GATEWAY_CHART;
 const nodeGatewayImage = process.env.E2E_NODE_GATEWAY_IMAGE;
@@ -112,6 +112,7 @@ const helm = (verb, name, values, selectedChart = chart) => run("helm", ["--kube
   verb, name, selectedChart, "-n", namespace, ...(verb === "upgrade" ? ["--reset-values"] : []), "-f", "-"], JSON.stringify(values));
 const initial = {
   installation: { role: "backend" }, image, namespace: { create: false }, controller: {
+    serviceName: backend, legacyWorkspaceNames: Boolean(rollbackChart && !forwardFromLegacy),
     image: process.env.E2E_WORKSPACE_IMAGE ?? "paseo-e2e-workspace:1",
     tlsSecretName: "backend-serving", gatewayClientCASecretName: "ca", rollingUpdate: { enabled: true, bootstrap: true },
     drainGraceMs: 60_000,
@@ -127,7 +128,7 @@ const initial = {
 };
 const edge = {
   installation: { role: "gateway" }, image: nodeGatewayImage ?? image, namespace: { create: false }, gateway: {
-    tlsSecretName: "gateway-serving", credentialsSecretName: "gateway-client", clientIdentity: identity, stateClaimName: "routes",
+    serviceName: gateway, tlsSecretName: "gateway-serving", credentialsSecretName: "gateway-client", clientIdentity: identity, stateClaimName: "routes",
     rollingUpdate: { enabled: true, bootstrap: true }, drainGraceMs: 60_000,
     backends: { standard: { url: `https://${backend}.${namespace}.svc` } },
     principals: { operator: { tokenSha256: digest(token), profiles: ["standard"], backendPrincipals: { standard: "operator" } } },
@@ -252,16 +253,22 @@ function exec(server, workspace, script, onOutput = () => {}) {
   stream.end(Buffer.concat([frame(0, Buffer.from(JSON.stringify({ command: ["sh", "-ec", script], cwd: root, tty: false }))), frame(3)]));
   return result;
 }
-const workspacePod = (workspace) => sandboxName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
+const workspacePod = (workspace) => {
+  const name = workspaceName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
+  return rollbackChart && (!forwardFromLegacy || workspace === "long") ? name.replace(/^workspace-/, "sbx-") : name;
+};
 const tls = () => ({ ca: readFileSync(file("ca.crt")), servername: "localhost" });
 
 function legacyValues() {
   const backendValues = structuredClone(initial);
   backendValues.image = rollbackImage;
+  delete backendValues.controller.serviceName;
+  delete backendValues.controller.legacyWorkspaceNames;
   delete backendValues.controller.rollingUpdate;
   delete backendValues.controller.drainGraceMs;
   const gatewayValues = structuredClone(edge);
   gatewayValues.image = rollbackImage;
+  delete gatewayValues.gateway.serviceName;
   delete gatewayValues.gateway.rollingUpdate;
   delete gatewayValues.gateway.drainGraceMs;
   if (forwardFromLegacy) gatewayValues.gateway.stateClaimName = "legacy-routes";
@@ -357,7 +364,7 @@ async function startLegacyForwardFixture() {
   helm("install", "edge", gatewayValues, rollbackChart);
   const legacyGateway = await until("the legacy Gateway", () => podsFor(gateway).find(ready));
   const legacyEndpoint = await forward(legacyGateway, tls());
-  await until("a legacy sandbox with a stored route", async () =>
+  await until("a legacy workspace with a stored route", async () =>
     (await call(legacyEndpoint, "PUT", path("long"), settings)).body.sandbox?.ready);
   const recorded = await exec(legacyEndpoint, "long", `printf 'legacy transcript\\n' > "$HOME/.claude/projects/pre-migration.jsonl"`);
   assert.deepEqual(recorded, { code: 0, stdout: "" });
@@ -372,22 +379,22 @@ async function verifyForwardMigration(currentGateway, identities) {
   const currentEdge = await forward(currentGateway, tls());
   assert.deepEqual(["sessions", "legacy-routes", "routes"].map(claimIdentity), identities);
   assert.deepEqual(routeChecksums("routes"), routeChecksums("legacy-routes"));
-  // The migrated-route proof depends on backend profile discovery. Confirm
+  // The migrated-route proof depends on backend pool discovery. Confirm
   // routing from this Gateway before probing the route, without creating it.
-  await until("the Gateway to discover the standard profile from its backend", async () => {
+  await until("the Gateway to discover the standard pool from its backend", async () => {
     const response = await call(currentEdge, "GET", "/v1/gateway/profiles");
     assert.equal(response.status, 200, JSON.stringify(response.body));
     return response.body.profiles?.some(({ id, controller }) => id === settings.profile && controller === "standard");
   });
   // Every attempt is read-only and the route must still produce an exact
-  // profile-mismatch refusal. A rollout retry means the probe has not run yet.
-  await until("the copied route to reject an incompatible profile", async () => {
+  // pool-mismatch refusal. A rollout retry means the probe has not run yet.
+  await until("the copied route to reject an incompatible pool", async () => {
     const { port, ...credentials } = currentEdge;
     const session = connect(`https://127.0.0.1:${port}`, credentials);
     try {
       const stream = session.request({ ":method": "POST", ":path": path("long") + "/exec", ...auth,
         "x-paseo-sandbox-api": "2", "x-paseo-sandbox-profile": "different-profile" });
-      stream.setTimeout(45_000, () => stream.destroy(new Error("Migrated route probe timed out after Gateway profile discovery succeeded.")));
+      stream.setTimeout(45_000, () => stream.destroy(new Error("Migrated route probe timed out after Gateway pool discovery succeeded.")));
       stream.end();
       const [headers] = await once(stream, "response");
       const chunks = [];
@@ -404,7 +411,7 @@ async function verifyForwardMigration(currentGateway, identities) {
     } finally { session.destroy(); }
   }).then(({ status, body, details }) => {
     assert.equal(status, 409, details);
-    assert.match(body.error, /profile changed/i, details);
+    assert.match(body.error, /(?:profile|pool) changed/i, details);
   });
   await until("the migrated workspace to resume", async () => {
     const response = await call(currentEdge, "PUT", path("long"), settings);
@@ -417,7 +424,7 @@ async function verifyForwardMigration(currentGateway, identities) {
 
 async function verifyManagedGatewayState() {
   const release = "managed";
-  const deployment = `${release}-sandbox-gateway`;
+  const deployment = `${release}-kubepools-gateway`;
   const claimName = `${deployment}-state`;
   const className = `${namespace}-gateway-rwx`;
   const volume = `/e2e/${namespace}/managed-routes`;
@@ -432,6 +439,7 @@ async function verifyManagedGatewayState() {
   } });
 
   const values = structuredClone(edge);
+  delete values.gateway.serviceName;
   delete values.gateway.stateClaimName;
   delete values.gateway.rollingUpdate;
   values.gateway.stateStorage = { storageClassName: className };
@@ -550,7 +558,7 @@ try {
   });
   if (legacyIdentities) await verifyForwardMigration(oldGateway, legacyIdentities);
   const oldEdge = await forward(oldGateway, tls());
-  await until("the initial sandbox", async () => (await call(oldEdge, "PUT", path("long"), settings)).body.sandbox?.ready);
+  await until("the initial workspace", async () => (await call(oldEdge, "PUT", path("long"), settings)).body.sandbox?.ready);
   const oldWorkspace = get("pod", workspacePod("long"));
   let started = false;
   const long = exec(oldEdge, "long", `printf 'started\\n'; echo transcript > "$HOME/.claude/projects/rollout.jsonl"; while [ ! -e /tmp/rollout-release ]; do sleep 0.1; done; printf 'finished\\n'`,
@@ -571,7 +579,7 @@ try {
     return response.headers[retryHeader] === "1" && /previous controller/.test(response.body.error);
   });
   assert.equal(get("pod", oldWorkspace.metadata.name).metadata.uid, oldWorkspace.metadata.uid);
-  await until("a new sandbox created by the successor backend", async () => (await call(oldEdge, "PUT", path("new"), settings)).body.sandbox?.ready);
+  await until("a new workspace created by the successor backend", async () => (await call(oldEdge, "PUT", path("new"), settings)).body.sandbox?.ready);
   assert.equal(get("pod", workspacePod("new")).spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
   assert.equal(holder(backend), newBackend.metadata.uid);
 
@@ -616,7 +624,7 @@ try {
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
   // Run the deadline fixture on the Helm-managed policy. The legacy migration stages its policy independently.
   if (!forwardFromLegacy) {
-    // Enable the deadline, then restart without changing the sandbox pod revision.
+    // Enable the deadline, then restart without changing the workspace pod revision.
     initial.controller.drainDeadlineMs = 12_000;
     helm("upgrade", "standard", initial);
     const deadlineBackend = await until("the deadline-enabled controller", () => {
@@ -662,7 +670,7 @@ try {
     const afterDeadline = await until("the successor to clear its cached drain record and accept exec", async () =>
       exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'));
     assert.deepEqual(afterDeadline, { code: 0, stdout: "transcript\n" });
-    console.log("The controller drain deadline cut off the held exec and preserved its sandbox pod.");
+    console.log("The controller drain deadline cut off the held exec and preserved its workspace pod.");
   }
   let rollbackEdge = newEdge;
   if (nodeGatewayChart) {

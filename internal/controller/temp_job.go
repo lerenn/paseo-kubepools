@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -22,7 +22,7 @@ type workloadConfig struct {
 	Port                                               uint16
 	Audience, ServiceAccount, Path, Stream, SizeHeader string
 	MaxSize, MaxBodyBytes                              int64
-	Profiles                                           map[string]jobTemplate
+	Pools                                              map[string]jobTemplate `json:"pools"`
 }
 
 type jobTemplate struct {
@@ -42,12 +42,12 @@ var (
 	invalidWorkload = errors.New("invalid temporary workload configuration")
 )
 
-func (cfg *workloadConfig) validate(profiles map[string]controllerProfile) error {
-	if cfg.Port == 0 || cfg.Audience == "" || len(validation.IsDNS1123Subdomain(cfg.ServiceAccount)) != 0 || !workloadPath.MatchString(cfg.Path) || !workloadID.MatchString(cfg.Stream) || !workloadHeader.MatchString(cfg.SizeHeader) || cfg.MaxSize < 1 || cfg.MaxBodyBytes < 1 || len(cfg.Profiles) == 0 {
+func (cfg *workloadConfig) validate(pools map[string]controllerPool) error {
+	if cfg.Port == 0 || cfg.Audience == "" || len(validation.IsDNS1123Subdomain(cfg.ServiceAccount)) != 0 || !workloadPath.MatchString(cfg.Path) || !workloadID.MatchString(cfg.Stream) || !workloadHeader.MatchString(cfg.SizeHeader) || cfg.MaxSize < 1 || cfg.MaxBodyBytes < 1 || len(cfg.Pools) == 0 {
 		return invalidWorkload
 	}
-	for name, t := range cfg.Profiles {
-		if _, ok := profiles[name]; !ok || !t.valid() {
+	for name, t := range cfg.Pools {
+		if _, ok := pools[name]; !ok || !t.valid() {
 			return invalidWorkload
 		}
 	}
@@ -111,7 +111,7 @@ func arguments(argv []string, id string, size int64) []string {
 	return out
 }
 
-func (t jobTemplate) manifest(p *leadership.SandboxPod, id string) podspec.Object {
+func (t jobTemplate) manifest(p *leadership.WorkspacePod, id string) podspec.Object {
 	type object = podspec.Object
 	uid := p.Metadata.UID
 	labels := map[string]string{t.OwnerLabel: uid}

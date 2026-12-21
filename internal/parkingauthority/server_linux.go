@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 const budget = 3 * time.Second

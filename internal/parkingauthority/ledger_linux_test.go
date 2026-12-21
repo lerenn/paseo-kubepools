@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 func require(t *testing.T, ok bool) {
@@ -58,7 +58,7 @@ func makeFixture(t *testing.T) *fixture {
 	must(t, os.WriteFile(filepath.Join(dir, "binding"), []byte("original"), 0600))
 	var st syscall.Stat_t
 	must(t, syscall.Stat(path, &st))
-	a := Assignment{FrontPrincipal: "front", Workspace: "target", Alias: "compute", Principal: "backend", Profile: "standard", Project: "project", Cycle: "first", Generation: "18446744073709551615", Binding: sum("original"), ServiceUID: "service", LedgerID: "ledger", Directory: dir, Device: strconv.FormatUint(uint64(st.Dev), 10), Inode: strconv.FormatUint(st.Ino, 10), HostKey: f.key(), AgentKey: f.key(), HumanKey: f.key(), AgentIssuer: "agent", HumanIssuer: "reviewer", HumanSubject: "person", CustodyKey: f.key()}
+	a := Assignment{FrontPrincipal: "front", Workspace: "target", Alias: "compute", Principal: "backend", Pool: "standard", Project: "project", Cycle: "first", Generation: "18446744073709551615", Binding: sum("original"), ServiceUID: "service", LedgerID: "ledger", Directory: dir, Device: strconv.FormatUint(uint64(st.Dev), 10), Inode: strconv.FormatUint(st.Ino, 10), HostKey: f.key(), AgentKey: f.key(), HumanKey: f.key(), AgentIssuer: "agent", HumanIssuer: "reviewer", HumanSubject: "person", CustodyKey: f.key()}
 	f.cfg = Config{Listen: "127.0.0.1:8888", TLSDir: t.TempDir(), ControllerDNS: "caller.example.invalid", ControllerLeaf: sum("client"), Service: "cluster", Mode: "accept", Assignments: []Assignment{a}}
 	f.reload()
 	must(t, os.WriteFile(path, []byte(f.target.enrollment+"\n"), 0600))

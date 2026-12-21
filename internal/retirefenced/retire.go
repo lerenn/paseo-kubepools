@@ -10,14 +10,14 @@ import (
 	"slices"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 type Kubernetes interface {
 	ServiceUID(context.Context, string) (string, error)
-	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
-	RemoveSandboxFinalizer(context.Context, *leadership.SandboxPod, string) error
+	GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error)
+	RemoveWorkspaceFinalizer(context.Context, *leadership.WorkspacePod, string) error
 }
 
 type Storage interface {
@@ -50,7 +50,7 @@ func Run(ctx context.Context, kube Kubernetes, store Storage, options Options) e
 	if err != nil {
 		return err
 	}
-	pod, err := kube.GetSandbox(ctx, options.Pod)
+	pod, err := kube.GetWorkspace(ctx, options.Pod)
 	if err != nil {
 		return err
 	}
@@ -77,7 +77,7 @@ func Run(ctx context.Context, kube Kubernetes, store Storage, options Options) e
 	if err := output.Encode(map[string]string{"step": "storage-retired", "workspace": workspace}); err != nil {
 		return err
 	}
-	current, err := kube.GetSandbox(ctx, options.Pod)
+	current, err := kube.GetWorkspace(ctx, options.Pod)
 	if err != nil {
 		return err
 	}
@@ -91,13 +91,13 @@ func Run(ctx context.Context, kube Kubernetes, store Storage, options Options) e
 	if currentWorkspace != workspace {
 		return fmt.Errorf("Pod %s changed workspace assignment; its finalizer remains", options.Pod)
 	}
-	if err := kube.RemoveSandboxFinalizer(ctx, current, sessionstorage.Finalizer); err != nil {
+	if err := kube.RemoveWorkspaceFinalizer(ctx, current, sessionstorage.Finalizer); err != nil {
 		return err
 	}
 	return output.Encode(map[string]string{"step": "released", "pod": options.Pod, "uid": options.UID, "finalizer": sessionstorage.Finalizer})
 }
 
-func check(pod *leadership.SandboxPod, options Options, owner string) (string, int, error) {
+func check(pod *leadership.WorkspacePod, options Options, owner string) (string, int, error) {
 	if pod == nil {
 		return "", 0, fmt.Errorf("Pod %s no longer exists", options.Pod)
 	}
@@ -106,9 +106,9 @@ func check(pod *leadership.SandboxPod, options Options, owner string) (string, i
 		return "", 0, fmt.Errorf("Pod identity changed; check the current name and UID")
 	}
 	owned := owner != "" && slices.ContainsFunc(metadata.Owners, func(ref leadership.Owner) bool { return ref.UID == owner })
-	if !owned || metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-sandbox-controller" ||
+	if !owned || (metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-pool-controller" && metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-sandbox-controller") ||
 		metadata.Labels["app.kubernetes.io/instance"] != options.Service {
-		return "", 0, fmt.Errorf("Pod %s is not a sandbox of this controller", options.Pod)
+		return "", 0, fmt.Errorf("Pod %s is not a workspace of this controller", options.Pod)
 	}
 	if !slices.Contains(metadata.Finalizers, sessionstorage.Finalizer) {
 		return "", 0, fmt.Errorf("Pod %s no longer holds the session-writer finalizer", options.Pod)

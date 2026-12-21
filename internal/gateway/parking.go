@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Principal, path string) {
@@ -21,7 +21,7 @@ func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Princip
 	_ = rc.SetReadDeadline(time.Now().Add(4 * time.Second))
 	q, ok := parking.ParseRequest(r.Body, action)
 	_ = rc.SetReadDeadline(time.Time{})
-	if !ok || len(r.Header.Values("Authorization")) != 1 || r.Header.Get(sandboxAPIHeader) != initialSandboxAPI ||
+	if !ok || len(r.Header.Values("Authorization")) != 1 || r.Header.Get(workspaceAPIHeader) != initialWorkspaceAPI ||
 		!parkingHeader(r.Header, "Content-Type", "application/json") || len(r.Header.Values("Content-Encoding")) != 0 {
 		sendError(w, http.StatusBadRequest, "Invalid parking request.")
 		return
@@ -32,7 +32,7 @@ func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Princip
 }
 
 // Use only the principal's preconfigured enrollment and its existing route.
-// Never create a route or start a sandbox in response to a parking request.
+// Never create a route or start a workspace in response to a parking request.
 func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string, q parking.Request) parking.Result {
 	unavailable := q.Held("gateway_unavailable")
 	if q.OperationID != "" && action == "status" {
@@ -59,12 +59,12 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 	if err != nil || record != route.Record {
 		return unavailable
 	}
-	profiles, err := g.authorizedProfiles(ctx, route)
-	if err != nil || listed(profiles, route) == nil || !g.ready() {
+	pools, err := g.authorizedPools(ctx, route)
+	if err != nil || listed(pools, route) == nil || !g.ready() {
 		return unavailable
 	}
 	mapped := q
-	mapped.WorkspaceID = strings.TrimPrefix(SandboxPath(key, route.Alias), "/v1/sandboxes/")
+	mapped.WorkspaceID = strings.TrimPrefix(WorkspacePath(key, route.Alias), "/v1/sandboxes/")
 	payload, err := json.Marshal(mapped)
 	if err != nil {
 		return unavailable
@@ -78,7 +78,7 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 		return unavailable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !parkingHeader(resp.Header, sandboxAPIHeader, initialSandboxAPI) ||
+	if resp.StatusCode != http.StatusOK || !parkingHeader(resp.Header, workspaceAPIHeader, initialWorkspaceAPI) ||
 		!parkingHeader(resp.Header, "Content-Type", "application/json") || len(resp.Header.Values(rolloutRetryHeader)) != 0 ||
 		len(resp.Header.Values("Content-Encoding")) != 0 {
 		return unavailable

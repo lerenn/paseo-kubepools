@@ -5,40 +5,47 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lerenn/paseo-kubepools/internal/poolconfig"
 	"os"
 	"strconv"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/execstream"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 type controllerConfig struct {
-	Workloads         *workloadConfig `json:"workloadAPI"`
-	WarmCompatibility *struct {
+	RequireOwner         bool            `json:"requireOwner"`
+	LegacyWorkspaceNames bool            `json:"legacyWorkspaceNames"`
+	Workloads            *workloadConfig `json:"workloadAPI"`
+	WarmCompatibility    *struct {
 		From string `json:"from"`
 		To   string `json:"to"`
 	} `json:"warmCompatibility"`
 	AllowDirect bool                       `json:"allowDirect"`
 	Principals  map[string]Principal       `json:"principals"`
-	Profiles    map[string]json.RawMessage `json:"profiles"`
+	Pools       map[string]json.RawMessage `json:"pools"`
 }
 
-type profileLoader func(raw map[string]json.RawMessage, owner leadership.Metadata, releaseRevision string) (map[string]controllerProfile, uint32, error)
+type poolLoader func(raw map[string]json.RawMessage, owner leadership.Metadata, releaseRevision string) (map[string]controllerPool, uint32, error)
 
-func runController(ctx context.Context, load profileLoader, logError func(error)) error {
+func runController(ctx context.Context, load poolLoader, logError func(error)) error {
 	source, err := os.ReadFile(os.Getenv("CONTROLLER_CONFIG"))
 	if err != nil {
 		return err
 	}
 	var config controllerConfig
+	source, err = poolconfig.Normalize(source, false)
+	if err != nil {
+		return err
+	}
 	if err := json.Unmarshal(source, &config); err != nil {
 		return err
 	}
 	namespace, service := os.Getenv("SANDBOX_NAMESPACE"), os.Getenv("CONTROLLER_SERVICE")
 	if namespace == "" || service == "" {
-		return errors.New("sandbox namespace and controller Service name are required")
+		return errors.New("workspace namespace and controller Service name are required")
 	}
 	client, err := leadership.InCluster(namespace)
 	if err != nil {
@@ -71,21 +78,21 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	}
 	hasLeadership := os.Getenv("CONTROLLER_LEADERSHIP_ENABLED") == "true"
 	if releaseRevision != "" && !hasLeadership {
-		return errors.New("sandbox release replacement requires controller leadership")
+		return errors.New("workspace release replacement requires controller leadership")
 	}
-	profiles, gid, err := load(config.Profiles, owner, releaseRevision)
+	pools, gid, err := load(config.Pools, owner, releaseRevision)
 	if err != nil {
 		return err
 	}
 	for name, principal := range config.Principals {
-		for _, granted := range principal.Profiles {
-			if _, ok := profiles[granted]; !ok {
-				return fmt.Errorf("principal %q grants an unknown profile", name)
+		for _, granted := range principal.Pools {
+			if _, ok := pools[granted]; !ok {
+				return fmt.Errorf("principal %q grants an unknown pool", name)
 			}
 		}
 		for _, editable := range principal.MountEditors {
-			if len(profiles[editable].optional) == 0 {
-				return fmt.Errorf("principal %q grants mount editing for a profile without approved mounts", name)
+			if len(pools[editable].optional) == 0 {
+				return fmt.Errorf("principal %q grants mount editing for a pool without approved mounts", name)
 			}
 		}
 	}
@@ -101,11 +108,20 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if err != nil {
 		return err
 	}
+	receipt, err := store.CheckOwner(service, owner.UID, config.RequireOwner)
+	if err != nil {
+		return err
+	}
 	if logError == nil {
 		logError = func(error) {}
 	}
+	deployment := os.Getenv("CONTROLLER_DEPLOYMENT")
+	if deployment == "" {
+		deployment = service
+	}
 	c := &Controller{
-		client: client, store: store, opener: opener, principals: config.Principals, profiles: profiles,
+		keys: receipt.Keys, deployment: deployment, legacyWorkspaceNames: config.LegacyWorkspaceNames,
+		client: client, store: store, opener: opener, principals: config.Principals, pools: pools,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
 		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
@@ -117,6 +133,10 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, fence: fence, locks: &c.locks, transition: c.transition}
 	c.warm = &warmPool{client: client, create: c.createWithSlot, report: c.reportPod, controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
 	prepare := func() error {
+		current, err := store.CheckOwner(service, owner.UID, config.RequireOwner)
+		if err != nil || revision(current) != revision(receipt) {
+			return errors.New("session ownership changed before leadership")
+		}
 		if err := store.Initialize(); err != nil {
 			return err
 		}
@@ -127,7 +147,7 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if hasLeadership {
 		healthAddress = ":8080"
 		runtime, err = leadership.New(leadership.Config{
-			Client: client, LeaseName: service, PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
+			Client: client, LeaseName: service, DeploymentName: deployment, PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
 			EnableDrainRecords: true, ControllerDrainDeadline: cutoff, PrepareToLead: prepare, LogError: logError,
 		})
 		if err != nil {
@@ -149,18 +169,18 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		return err
 	}
 	if cfg := config.Workloads; cfg != nil {
-		if !hasLeadership || cfg.validate(profiles) != nil {
+		if !hasLeadership || cfg.validate(pools) != nil {
 			return invalidWorkload
 		}
 		c.jobs = client
 		server.enableWorkloads(":"+strconv.Itoa(int(cfg.Port)), &workloadAPI{c, cfg})
 	}
-	for name, profile := range profiles {
-		if !c.manual && (config.Workloads == nil || config.Workloads.Profiles[name].NamePrefix == "") {
+	for name, pool := range pools {
+		if !c.manual && (config.Workloads == nil || config.Workloads.Pools[name].NamePrefix == "") {
 			continue
 		}
-		profile.protectedEnv = literalKeys(config.Profiles[name])
-		profiles[name] = profile
+		pool.protectedEnv = literalKeys(config.Pools[name])
+		pools[name] = pool
 	}
 	grace, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_GRACE_MS"))
 	if err != nil {

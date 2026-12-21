@@ -1,10 +1,10 @@
 import { posix } from "node:path";
-import type { ProfileMounts } from "../shared/contracts.js";
+import type { PoolMounts } from "../shared/contracts.js";
 
 // Adds what only the daemon knows to the controller's mount rows: the daemon-side path of each
 // mount (the shared home is the daemon's home directory), and a group for optional mounts, by the
 // harness whose configuration directory holds them.
-export function withDaemonPaths(mounts: ProfileMounts, home: string): ProfileMounts {
+export function withDaemonPaths(mounts: PoolMounts, home: string): PoolMounts {
   const harnessDirs = new Map<string, string>();
   for (const row of mounts.required) {
     if (row.kind === "session" && row.sandbox && row.group) harnessDirs.set(posix.dirname(row.sandbox), row.group);

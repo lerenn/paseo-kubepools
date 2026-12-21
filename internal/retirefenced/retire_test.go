@@ -7,25 +7,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 type fakeKube struct {
-	initial, fresh *leadership.SandboxPod
+	initial, fresh *leadership.WorkspacePod
 	gets           int
 	released       string
 }
 
 func (f *fakeKube) ServiceUID(context.Context, string) (string, error) { return "service-uid", nil }
-func (f *fakeKube) GetSandbox(context.Context, string) (*leadership.SandboxPod, error) {
+func (f *fakeKube) GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error) {
 	f.gets++
 	if f.gets == 1 {
 		return f.initial, nil
 	}
 	return f.fresh, nil
 }
-func (f *fakeKube) RemoveSandboxFinalizer(_ context.Context, pod *leadership.SandboxPod, finalizer string) error {
+func (f *fakeKube) RemoveWorkspaceFinalizer(_ context.Context, pod *leadership.WorkspacePod, finalizer string) error {
 	f.released = pod.Metadata.ResourceVersion + "/" + finalizer
 	return nil
 }
@@ -41,7 +41,7 @@ func (f *fakeStore) Retire(pod, workspace string) error {
 func TestRetireRequiresProofAndFreshPreconditions(t *testing.T) {
 	now := time.Now()
 	terminating := now.Add(-12 * time.Minute)
-	pod := &leadership.SandboxPod{}
+	pod := &leadership.WorkspacePod{}
 	pod.Metadata.Name = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	pod.Metadata.UID = "uid"
 	pod.Metadata.ResourceVersion = "1"

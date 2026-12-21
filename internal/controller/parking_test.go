@@ -11,7 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 type parkingFixture struct {
@@ -37,15 +38,15 @@ func (f *parkingFixture) Apply(_ context.Context, p, s string, o parking.Operati
 
 func parkingHandler(t *testing.T) (*Handler, *parkingFixture, parking.Request) {
 	t.Helper()
-	c := &Controller{profiles: map[string]controllerProfile{"small": {}, "large": {}}}
+	c := &Controller{pools: map[string]controllerPool{"small": {}, "large": {}}}
 	c.writers.serviceName = "controller"
-	h, err := New(map[string]Principal{"worker": {GatewayIdentity: "gateway.example.test", Profiles: []string{"small", "large"}}}, false, &stubLeader{accept: true}, c)
+	h, err := New(map[string]Principal{"worker": {GatewayIdentity: "gateway.example.test", Pools: []string{"small", "large"}}}, false, &stubLeader{accept: true}, c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	q := parking.Request{WorkspaceID: "gw-" + strings.Repeat("c", 64), OperationID: "first", ExpectedRevision: strings.Repeat("a", 64)}
 	f := &parkingFixture{}
-	f.current = parking.Snapshot{Principal: "worker", Sandbox: c.workspaceName(Request{Principal: "worker", Workspace: q.WorkspaceID}), Profile: "small", Revision: q.ExpectedRevision, State: "running", CanPark: true}
+	f.current = parking.Snapshot{Principal: "worker", Sandbox: podspec.EnrollmentKey("worker", q.WorkspaceID, c.writers.serviceName), Pool: "small", Revision: q.ExpectedRevision, State: "running", CanPark: true}
 	f.exact = f.current
 	f.exact.State = "parked"
 	f.exact.CanPark = false
@@ -57,12 +58,12 @@ func parkingHandler(t *testing.T) (*Handler, *parkingFixture, parking.Request) {
 func TestParkingRequiresOptInAndVerifiedGateway(t *testing.T) {
 	base, f, q := parkingHandler(t)
 	enabled := base.WithParkingBackend(f)
-	expectedProfile := "small"
+	expectedPool := "small"
 	expectedPrivilege := "false"
 	call := func(h *Handler, body, dns string) int {
 		r := httptest.NewRequest(http.MethodPost, "/v1/parking/park", strings.NewReader(body))
 		r.Header.Set(apiHeader, "2")
-		r.Header.Set("X-Paseo-Sandbox-Profile", expectedProfile)
+		r.Header.Set("X-Paseo-Sandbox-Profile", expectedPool)
 		r.Header.Set("X-Paseo-Sandbox-Privileged", expectedPrivilege)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Paseo-Backend-Principal", "worker")
@@ -91,11 +92,11 @@ func TestParkingRequiresOptInAndVerifiedGateway(t *testing.T) {
 		t.Fatal("privilege drift")
 	}
 	expectedPrivilege = "false"
-	expectedProfile = "large"
+	expectedPool = "large"
 	if call(enabled, string(b), "gateway.example.test") != 200 || f.writes != 0 {
 		t.Fatal("assignment drift")
 	}
-	expectedProfile = "small"
+	expectedPool = "small"
 	f.reads = 0
 	if call(enabled, string(b), "gateway.example.test") != 200 || f.writes != 1 || f.reads != 2 {
 		t.Fatal("operation missing")
@@ -150,7 +151,7 @@ func TestParkingFailsClosed(t *testing.T) {
 		{"busy", func(f *parkingFixture) { f.current.CanPark = false }, 0},
 		{"principal", func(f *parkingFixture) { f.current.Principal = "other" }, 0},
 		{"assignment", func(f *parkingFixture) { f.current.Sandbox = "other" }, 0},
-		{"profile", func(f *parkingFixture) { f.current.Profile = "other" }, 0},
+		{"profile", func(f *parkingFixture) { f.current.Pool = "other" }, 0},
 		{"receipt", func(f *parkingFixture) { f.exact.Operation.ID = "another" }, 1},
 		{"reused revision", func(f *parkingFixture) { f.exact.Revision = f.current.Revision }, 1},
 		{"previous revision", func(f *parkingFixture) { f.exact.Operation.ExpectedRevision = strings.Repeat("d", 64) }, 1},

@@ -20,8 +20,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/gateway"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/gateway"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 var (
@@ -45,7 +45,7 @@ type Assignment struct {
 	Workspace      string `json:"workspace"`
 	Alias          string `json:"alias"`
 	Principal      string `json:"principal"`
-	Profile        string `json:"profile"`
+	Pool           string `json:"profile"`
 	Project        string `json:"project"`
 	Cycle          string `json:"cycle"`
 	Generation     string `json:"generation"`
@@ -183,7 +183,7 @@ func enroll(c Config) (pool, error) {
 	p := pool{map[pair]Target{}, c.Mode == "accept"}
 	seen := map[string]bool{}
 	for _, a := range c.Assignments {
-		for _, s := range []string{a.FrontPrincipal, a.Workspace, a.Alias, a.Principal, a.Profile, a.Project, a.Cycle, a.Generation, a.ServiceUID, a.LedgerID, a.AgentIssuer, a.HumanIssuer, a.HumanSubject} {
+		for _, s := range []string{a.FrontPrincipal, a.Workspace, a.Alias, a.Principal, a.Pool, a.Project, a.Cycle, a.Generation, a.ServiceUID, a.LedgerID, a.AgentIssuer, a.HumanIssuer, a.HumanSubject} {
 			if !id.MatchString(s) {
 				return zero, errHeld
 			}
@@ -199,8 +199,8 @@ func enroll(c Config) (pool, error) {
 			pins[k] = true
 		}
 		key := gateway.WorkspaceKey(a.FrontPrincipal, a.Workspace)
-		component := strings.TrimPrefix(gateway.SandboxPath(key, a.Alias), "/v1/sandboxes/")
-		index := pair{a.Principal, podspec.SandboxName(a.Principal, component, c.Service)}
+		component := strings.TrimPrefix(gateway.WorkspacePath(key, a.Alias), "/v1/sandboxes/")
+		index := pair{a.Principal, podspec.EnrollmentKey(a.Principal, component, c.Service)}
 		if _, ok := p.targets[index]; ok {
 			return zero, errHeld
 		}

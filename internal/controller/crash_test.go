@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 func TestPodFailure(t *testing.T) {
@@ -31,7 +31,7 @@ func TestPodFailure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var pod leadership.SandboxPod
+			var pod leadership.WorkspacePod
 			if err := json.Unmarshal([]byte("{"+tc.metadata+spec+`,"status":`+tc.status+"}"), &pod); err != nil {
 				t.Fatal(err)
 			}

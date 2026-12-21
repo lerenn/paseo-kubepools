@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 // ParkingBackend owns enrollment, authorization and durable writer exclusion.
@@ -17,8 +18,8 @@ import (
 // grant for this exact target and operation, reject reuse across restarts, and
 // return nil only after durable acceptance. Requeue never resumes execution.
 type ParkingBackend interface {
-	Lookup(ctx context.Context, principal, sandbox, operationID string) (parking.Snapshot, error)
-	Apply(ctx context.Context, principal, sandbox string, op parking.Operation) error
+	Lookup(ctx context.Context, principal, key, operationID string) (parking.Snapshot, error)
+	Apply(ctx context.Context, principal, key string, op parking.Operation) error
 }
 
 // WithParkingBackend opts a separate handler into manual parking.
@@ -51,21 +52,21 @@ func (h *Handler) serveParking(w http.ResponseWriter, r *http.Request, principal
 		return
 	}
 	// These headers are reconstructed from the enrolled Gateway route.
-	profile := r.Header.Get("X-Paseo-Sandbox-Profile")
+	pool := r.Header.Get("X-Paseo-Sandbox-Profile")
 	c, valid := h.operations.(*Controller)
 	if !valid || c == nil || len(r.Header.Values("X-Paseo-Sandbox-Profile")) != 1 || len(r.Header.Values("X-Paseo-Sandbox-Privileged")) != 1 {
-		reject(w, http.StatusForbidden, "Verified profile required.")
+		reject(w, http.StatusForbidden, "Verified pool required.")
 		return
 	}
-	configured, exists := c.profiles[profile]
-	if !exists || r.Header.Get("X-Paseo-Sandbox-Privileged") != strconv.FormatBool(configured.docker) || !slices.Contains(h.principals[principal].Profiles, profile) {
-		reject(w, http.StatusForbidden, "Unavailable parking profile.")
+	configured, exists := c.pools[pool]
+	if !exists || r.Header.Get("X-Paseo-Sandbox-Privileged") != strconv.FormatBool(configured.docker) || !slices.Contains(h.principals[principal].Pools, pool) {
+		reject(w, http.StatusForbidden, "Unavailable parking pool.")
 		return
 	}
-	sendJSON(w, http.StatusOK, h.parkingResult(r.Context(), principal, profile, action, q))
+	sendJSON(w, http.StatusOK, h.parkingResult(r.Context(), principal, pool, action, q))
 }
 
-func (h *Handler) parkingResult(ctx context.Context, principal, profile, action string, q parking.Request) parking.Result {
+func (h *Handler) parkingResult(ctx context.Context, principal, pool, action string, q parking.Request) parking.Result {
 	unavailable := q.Held("authority_unavailable")
 	if action == "status" && q.OperationID != "" {
 		unavailable = q.Unknown()
@@ -74,10 +75,22 @@ func (h *Handler) parkingResult(ctx context.Context, principal, profile, action 
 	if !ok || c == nil || c.writers.serviceName == "" || h.leader == nil || !h.ready() || ctx.Err() != nil {
 		return unavailable
 	}
-	sandbox := c.workspaceName(Request{Principal: principal, Workspace: q.WorkspaceID})
+	key := podspec.EnrollmentKey(principal, q.WorkspaceID, c.writers.serviceName)
+	if c.manual {
+		key = c.workspaceName(Request{Principal: principal, Workspace: q.WorkspaceID})
+		unlock, err := c.lockWorkspace(ctx, key)
+		if err != nil {
+			return unavailable
+		}
+		key, _, err = c.resolveInstance(ctx, principal, key)
+		unlock()
+		if err != nil {
+			return unavailable
+		}
+	}
 	read := func(id string) (parking.Snapshot, bool) {
-		s, err := h.parking.Lookup(ctx, principal, sandbox, id)
-		return s, err == nil && ctx.Err() == nil && h.ready() && s.Matches(principal, sandbox, id) && s.Profile == profile
+		s, err := h.parking.Lookup(ctx, principal, key, id)
+		return s, err == nil && ctx.Err() == nil && h.ready() && s.Matches(principal, key, id) && s.Pool == pool
 	}
 	// Ordinary Status can retire a pod. Never use it to reconcile a receipt.
 	if action == "status" {
@@ -108,11 +121,11 @@ func (h *Handler) parkingResult(ctx context.Context, principal, profile, action 
 	op := parking.Operation{Action: action, ID: q.OperationID, ExpectedRevision: q.ExpectedRevision}
 	// An error may follow a committed write. Only a separate, exact read can
 	// settle that outcome. Never retry or infer acceptance from current state.
-	if err := h.parking.Apply(ctx, principal, sandbox, op); err != nil || ctx.Err() != nil || !h.ready() {
+	if err := h.parking.Apply(ctx, principal, key, op); err != nil || ctx.Err() != nil || !h.ready() {
 		return q.Unknown()
 	}
 	after, valid := read(op.ID)
-	if !valid || after.Profile != before.Profile || *after.Operation != op || (after.State == "running" && (!c.manual || action != "requeue")) {
+	if !valid || after.Pool != before.Pool || *after.Operation != op || (after.State == "running" && (!c.manual || action != "requeue")) {
 		return q.Unknown()
 	}
 	// API 2 acknowledges restoration separately from the readiness observation.

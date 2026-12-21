@@ -37,7 +37,7 @@ function fakeStore() {
 
 test("publication keeps an acknowledged claim even when it starts during reconciliation", async (t) => {
   const { store, reservations } = fakeStore();
-  const pool = { connectionId: "lab", profile: "standard" };
+  const pool = { connectionId: "demo", profile: "standard" };
   // A claim can unpark the admin directory after the planner snapshots a Ready reservation.
   const root = await mkdtemp(join(await realpath(tmpdir()), "claim-publication-"));
   const repo = join(root, "repo");
@@ -53,7 +53,7 @@ test("publication keeps an acknowledged claim even when it starts during reconci
   const planner = createWarmPlanner({
     store, fetcher: false, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
     configuration: async () => ({
-      connections: [{ id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true }],
+      connections: [{ id: "demo", name: "Demo", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true }],
     }) as Configuration,
     discover: async () => [{ id: "standard", label: "Standard", privileged: false, warmPoolCount: 1 }],
     protectGit: async () => { onProtection(); }, syncCredentials: async () => {},
@@ -65,7 +65,7 @@ test("publication keeps an acknowledged claim even when it starts during reconci
     },
   });
   try {
-    await planner.draft("project", repo, "main", pool);
+    await planner.draft("project", repo, "main", { connectionId: pool.connectionId, pool: pool.profile });
     await planner.reconcileNow();
     assert.ok(publications.at(-1)?.some(({ id, claimed }) => id === entry.id && !claimed));
     onProtection = () => {
@@ -87,7 +87,7 @@ test("publication keeps an acknowledged claim even when it starts during reconci
   }
 });
 
-test("each controller profile keeps warmPoolCount checkouts for its most recent targets and publishes them", async () => {
+test("each controller pool keeps warmPoolCount checkouts for its most recent targets and publishes them", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-"));
   // Track no real provider files from the developer's home.
   const home = process.env.HOME;
@@ -104,7 +104,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
       repos[name] = repo;
     }
     const { store, reservations } = fakeStore();
-    const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+    const connection = { id: "demo", name: "Demo", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
     const published: { profile: string; reservations: { id: string; root: string; gitDir: string; claimed: boolean }[] }[] = [];
     let counts: Record<string, number> = { docker: 2 };
     const assigned = new Set<string>();
@@ -124,13 +124,13 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
       },
     });
     await planner.start();
-    const docker = { connectionId: "lab", profile: "docker" };
+    const docker = { connectionId: "demo", profile: "docker" };
     // Nothing is prepared until New workspace names a target; the empty list retires old standbys.
     await planner.reconcileNow();
     assert.equal(published.at(-1)?.profile, "docker");
     assert.deepEqual(published.at(-1)?.reservations, []);
 
-    await planner.draft("p1", repos.one!, "main", docker);
+    await planner.draft("p1", repos.one!, "main", { connectionId: docker.connectionId, pool: docker.profile });
     assert.deepEqual(planner.preference(repos.one!, "refs/heads/main"), docker);
     for (let i = 0; i < 4; i++) await planner.reconcileNow();
     assert.deepEqual(store.list().map((r) => [r.repo, r.ref, r.pool?.profile]),
@@ -140,7 +140,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
       [[true, repos.one + "/.git", false], [true, repos.one + "/.git", false]]);
 
     // A second target shares the slots round-robin.
-    await planner.created("p2", repos.two!, "main", docker);
+    await planner.created("p2", repos.two!, "main", { connectionId: docker.connectionId, pool: docker.profile });
     for (let i = 0; i < 4; i++) await planner.reconcileNow();
     assert.deepEqual(store.list().map((r) => r.repo).sort(), [repos.one, repos.two].sort());
 
@@ -206,8 +206,8 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     assert.equal(planner.preference(repo, "refs/heads/main"), null);
     assert.equal(planner.preference(repo, "refs/heads/other"), undefined);
     // The created workspace's actual Execution overrides the draft.
-    await planner.created("p", repo, "main", { connectionId: "lab", profile: "docker" });
-    assert.deepEqual(planner.preference(repo, "refs/heads/main"), { connectionId: "lab", profile: "docker" });
+    await planner.created("p", repo, "main", { connectionId: "demo", pool: "docker" });
+    assert.deepEqual(planner.preference(repo, "refs/heads/main"), { connectionId: "demo", profile: "docker" });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -248,7 +248,7 @@ test("a moving base never changes the published reservation, so its Ready warm p
     };
     await commit("one");
     const store = createReservationStore(join(root, "worktrees"));
-    const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+    const connection = { id: "demo", name: "Demo", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
     const published: string[][] = [];
     const planner = createWarmPlanner({
       fetcher: false,
@@ -266,8 +266,8 @@ test("a moving base never changes the published reservation, so its Ready warm p
       },
     });
     await planner.start();
-    const docker = { connectionId: "lab", profile: "docker" };
-    await planner.draft("p", repo, "main", docker);
+    const docker = { connectionId: "demo", profile: "docker" };
+    await planner.draft("p", repo, "main", { connectionId: docker.connectionId, pool: docker.profile });
     for (let i = 0; i < 3; i++) await planner.reconcileNow();
     const [reserved] = store.list();
     assert.ok(reserved);
@@ -335,7 +335,7 @@ test("the daemon log says when the controller replaced a warm pod and when publi
     execFileSync("git", ["-C", repo, "add", "f"]);
     execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
     const { store } = fakeStore();
-    const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+    const connection = { id: "demo", name: "Demo", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
     let answer: (ids: string[]) => unknown = (ids) => ({ reservations: ids.map((id) => ({ id, state: "ready" })) });
     const logs: string[] = [];
     const planner = createWarmPlanner({
@@ -347,7 +347,7 @@ test("the daemon log says when the controller replaced a warm pod and when publi
       publish: async (_connection, body) => answer((body as { reservations: { id: string }[] }).reservations.map(({ id }) => id)),
     });
     await planner.start();
-    await planner.draft("p1", repo, "main", { connectionId: "lab", profile: "standard" });
+    await planner.draft("p1", repo, "main", { connectionId: "demo", pool: "standard" });
     for (let i = 0; i < 3; i++) await planner.reconcileNow();
     const [reserved] = store.list();
     const events = () => logs.map((line) => JSON.parse(line));
@@ -383,7 +383,7 @@ test("a verified project publishes all 46 cached modules before claim", async ()
   const moduleSource = join(root, "module");
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test",
     "-c", "user.email=test@example.test", ...args], { stdio: "pipe" }).toString().trim();
-  const pool = { connectionId: "lab", profile: "docker" };
+  const pool = { connectionId: "demo", profile: "docker" };
   const entry = { repository: repo, command: ["bash", join(repo, ".paseo", "setup-worktree.sh")], timeoutSeconds: 30 };
   const origin = "git@code.example.test:maps/pipeline.git";
   const setupLog = join(root, "setup.log");
@@ -400,7 +400,7 @@ test("a verified project publishes all 46 cached modules before claim", async ()
   const planner = createWarmPlanner({
     store, fetcher: false, stateDirectory: join(root, "planner"), intervalMs: 3_600_000,
     configuration: async () => ({
-      connections: [{ id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true }],
+      connections: [{ id: "demo", name: "Demo", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true }],
     }) as Configuration,
     discover: async () => [{ id: "docker", label: "Docker", privileged: true, warmPoolCount: 1 }],
     credentialRevision: async () => "0".repeat(64), syncCredentials: async () => {},
@@ -441,7 +441,7 @@ test("a verified project publishes all 46 cached modules before claim", async ()
     const cold = await store.claim({ ...request, branch: "cold" }, null);
     assert.ok(cold);
     assert.deepEqual((await resolveRepo(empty.path)).git, { layout: "linked", admin: empty.id });
-    await planner.draft("project", repo, "main", pool);
+    await planner.draft("project", repo, "main", { connectionId: pool.connectionId, pool: pool.profile });
     await planner.reconcileNow();
     const [staged] = publications.at(-1)!;
     assert.equal(verified, 1);
@@ -477,7 +477,7 @@ test("a verified project publishes all 46 cached modules before claim", async ()
 
 test("preparation rows follow active warm reservations and omit local and retired checkouts", async () => {
   const { store, reservations } = fakeStore();
-  const pool = { connectionId: "lab", profile: "standard" };
+  const pool = { connectionId: "demo", profile: "standard" };
   const planner = createWarmPlanner({
     store, fetcher: false, stateDirectory: "/unused",
     configuration: async () => ({ connections: [] }) as unknown as Configuration,
@@ -487,7 +487,7 @@ test("preparation rows follow active warm reservations and omit local and retire
   const warm = reservations.get(pooled!.id)!;
   reservations.get(local!.id)!.phase = "preparing";
   warm.phase = "preparing";
-  const expected = { reservationId: warm.id, ...pool, startedAt: warm.created };
+  const expected = { reservationId: warm.id, connectionId: pool.connectionId, pool: pool.profile, startedAt: warm.created };
   assert.deepEqual(planner.preparations(), [{ ...expected, status: "checkout" }]);
   warm.submodules = [];
   assert.deepEqual(planner.preparations(), [{ ...expected, status: "submodules" }]);
@@ -505,10 +505,10 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const advance = (ms: number) => t.mock.timers.setTime(Date.now() + ms);
   const { store } = fakeStore();
-  const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: join(root, "token"), caFile: "", gateway: true };
+  const connection = { id: "demo", name: "Demo", controllerUrl: "https://gateway.test", tokenFile: join(root, "token"), caFile: "", gateway: true };
   await writeFile(connection.tokenFile, "test token\n");
   const bounds = { min: 1, max: 4 };
-  const execution = { connectionId: "lab", profile: "standard" };
+  const execution = { connectionId: "demo", profile: "standard" };
   type Publish = { standbyTarget: number; reservations: { id: string; retireFor?: string }[] };
   const published: Publish[] = [];
   const ready = new Set<string>();
@@ -545,7 +545,7 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "base"]);
     for (const branch of ["old-a", "old-b", "new-a", "new-b"]) execFileSync("git", ["-C", repo, "branch", branch]);
 
-    await planner.created("project", repo, "old-a", execution);
+    await planner.created("project", repo, "old-a", { connectionId: execution.connectionId, pool: execution.profile });
     await run(2);
     const old = store.list().map(({ id }) => id);
     assert.equal(old.length, 2);
@@ -559,9 +559,9 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     assert.ok(settled?.p90LeadMs);
     assert.equal(await planner.observation(connection, "not-authorized"), undefined);
 
-    await planner.created("project", repo, "new-a", execution);
+    await planner.created("project", repo, "new-a", { connectionId: execution.connectionId, pool: execution.profile });
     advance(1000);
-    await planner.created("project", repo, "new-b", execution);
+    await planner.created("project", repo, "new-b", { connectionId: execution.connectionId, pool: execution.profile });
     await run(3);
     const rotating = published.at(-1)!;
     assert.equal(rotating.standbyTarget, 2);

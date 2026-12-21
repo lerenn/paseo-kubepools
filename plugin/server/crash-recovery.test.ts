@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { SandboxFailure } from "./controller.js";
+import type { InstanceFailure } from "./controller.js";
 import { continuedKey, continueMessage, createCrashRecovery, describeFailure, gatewayResumeMessage, type AgentControl } from "./crash-recovery.js";
 
-const oom: SandboxFailure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi", podUid: "pod-1" };
+const oom: InstanceFailure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi", podUid: "pod-1" };
 
 function fakeAgent(options: { reloadFailures?: number; activeAfterReload?: boolean; onReload?: () => void } = {}) {
   const calls: string[] = [];
@@ -28,7 +28,7 @@ const agent = (metadata: Record<string, unknown> = {}, extra = {}) =>
   ({ id: "a1", workspaceId: "ws", background: false, metadata, ...extra });
 const quick = { confirmDelaysMs: [0], reloadDelaysMs: [0, 1, 1], log: () => {} };
 
-test("a turn ended by a dead sandbox pod reopens the agent once and asks it to continue once", async () => {
+test("a turn ended by a dead workspace pod reopens the agent once and asks it to continue once", async () => {
   const logs: string[] = [];
   const recovery = createCrashRecovery({ ...quick, log: (m) => logs.push(m), lastFailure: async () => ({ ...oom, at: new Date().toISOString() }) });
   const fake = fakeAgent({ reloadFailures: 1 });
@@ -38,7 +38,7 @@ test("a turn ended by a dead sandbox pod reopens the agent once and asks it to c
     "refresh", "reload", "refresh", "reload", "refresh", `send:${continueMessage(oom)}`, `metadata:${JSON.stringify({ [continuedKey]: "pod-1" })}`,
   ]);
   assert.equal(continueMessage(oom),
-    "The sandbox pod restarted (OOMKilled in main (limit 6Gi)). Running processes and Docker containers were lost. Continue where you left off.");
+    "The workspace pod restarted (OOMKilled in main (limit 6Gi)). Running processes and Docker containers were lost. Continue where you left off.");
   assert.ok(logs.some((line) => /could not reopen agent a1 yet: hook timed out/.test(line)));
   // The same crash again (a second failed turn, or after a daemon restart): nothing more.
   const again = fakeAgent();
@@ -74,7 +74,7 @@ test("no message when the user moved on, the agent is busy, the pod did not die,
   const busy = fakeAgent({ activeAfterReload: true });
   await createCrashRecovery({ ...quick, lastFailure: failure }).turnFailed(agent(), busy.control);
   assert.ok(!busy.calls.some((call) => call.startsWith("send:")));
-  // An ordinary failed turn: the sandbox is fine, or failed long ago.
+  // An ordinary failed turn: the workspace is fine, or failed long ago.
   for (const lastFailure of [async () => undefined, async () => ({ ...oom, at: new Date(Date.now() - 3_600_000).toISOString() })]) {
     const fine = fakeAgent();
     await createCrashRecovery({ ...quick, lastFailure }).turnFailed(agent(), fine.control);
@@ -109,11 +109,11 @@ test("a pod that shows its failure only a moment after the turn failed is still 
 test("restarts and kept crashes come from what the daemon saw, in one record for every badge", async () => {
   let clock = 0;
   const logs: string[] = [];
-  let controllerFailure: SandboxFailure | undefined;
+  let controllerFailure: InstanceFailure | undefined;
   const recovery = createCrashRecovery({ ...quick, lastFailure: async () => controllerFailure, now: () => clock, log: (m) => logs.push(m) });
   // A launch replaced a dead pod: shown for 10 minutes.
   recovery.restarted("ws", oom);
-  assert.deepEqual(logs, ["Kubernetes Sandbox: sandbox restarted for workspace ws: OOMKilled in main (limit 6Gi)."]);
+  assert.deepEqual(logs, ["KubePools: workspace restarted for workspace ws: OOMKilled in main (limit 6Gi)."]);
   assert.deepEqual(recovery.recentRestarts(),
     { ws: { reason: "OOMKilled in main (limit 6Gi)", short: "OOMKilled", at: new Date(0).toISOString(), kept: false } });
   clock = 11 * 60_000;
@@ -134,12 +134,12 @@ test("restarts and kept crashes come from what the daemon saw, in one record for
   assert.equal(recovery.recentRestarts().ws3?.kept, true);
   assert.equal(describeFailure({ reason: "Evicted", message: "The node was low on resource: memory." }),
     "Evicted: The node was low on resource: memory.");
-  assert.equal(continueMessage({ reason: "ProfileChanged" }),
-    "The sandbox was restarted because its profile changed. Running processes and Docker containers were lost. Continue where you left off.");
-  recovery.restarted("ws9", { reason: "ProfileChanged" });
-  assert.equal(recovery.recentRestarts().ws9?.short, "profile changed");
+  assert.equal(continueMessage({ reason: "PoolChanged" }),
+    "The workspace was restarted because its pool changed. Running processes and Docker containers were lost. Continue where you left off.");
+  recovery.restarted("ws9", { reason: "PoolChanged" });
+  assert.equal(recovery.recentRestarts().ws9?.short, "pool changed");
   assert.equal(continueMessage({ reason: "SandboxUpdated" }),
-    "The sandbox was restarted after a controller update. Running processes and Docker containers were lost. Continue where you left off.");
+    "The workspace was restarted after a controller update. Running processes and Docker containers were lost. Continue where you left off.");
   recovery.restarted("ws10", { reason: "SandboxUpdated" });
   assert.equal(recovery.recentRestarts().ws10?.short, "controller updated");
   assert.equal(describeFailure({ container: "main", reason: "Error", exitCode: 137, limit: "6Gi", likelyOOM: true }),

@@ -5,18 +5,19 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/lerenn/paseo-kubepools/internal/poolconfig"
 	"log"
 	"os"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/retirefenced"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/retirefenced"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 func main() {
 	var options retirefenced.Options
-	flag.StringVar(&options.Pod, "pod", "", "Sandbox Pod name")
-	flag.StringVar(&options.UID, "uid", "", "Exact sandbox Pod UID")
+	flag.StringVar(&options.Pod, "pod", "", "Workspace Pod name")
+	flag.StringVar(&options.UID, "uid", "", "Exact workspace Pod UID")
 	flag.BoolVar(&options.DryRun, "dry-run", false, "Report the recovery steps without writing")
 	flag.BoolVar(&options.Confirmed, "confirm-writer-stopped", false, "The writer process is no longer present on its node")
 	flag.Parse()
@@ -25,7 +26,7 @@ func main() {
 		os.Exit(1)
 	}
 	if !options.DryRun && !options.Confirmed {
-		log.Fatal("Pass --confirm-writer-stopped only after verifying that no sandbox writer remains on the node.")
+		log.Fatal("Pass --confirm-writer-stopped only after verifying that no workspace writer remains on the node.")
 	}
 	options.Service, options.Output = os.Getenv("CONTROLLER_SERVICE"), os.Stdout
 	if err := run(options); err != nil {
@@ -39,25 +40,29 @@ func run(options retirefenced.Options) error {
 		return err
 	}
 	var config struct {
-		Profiles map[string]struct {
+		Pools map[string]struct {
 			SessionPersistence struct {
 				GID *uint32 `json:"gid"`
 			} `json:"sessionPersistence"`
-		} `json:"profiles"`
+		} `json:"pools"`
+	}
+	raw, err = poolconfig.Normalize(raw, false)
+	if err != nil {
+		return err
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
 		return err
 	}
 	var gid *uint32
-	for _, profile := range config.Profiles {
-		value := profile.SessionPersistence.GID
+	for _, pool := range config.Pools {
+		value := pool.SessionPersistence.GID
 		if value == nil || (gid != nil && *gid != *value) {
-			return fmt.Errorf("controller profiles do not agree on the session GID")
+			return fmt.Errorf("controller pools do not agree on the session GID")
 		}
 		gid = value
 	}
 	if gid == nil {
-		return fmt.Errorf("controller configuration has no session storage profiles")
+		return fmt.Errorf("controller configuration has no session storage pools")
 	}
 	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {

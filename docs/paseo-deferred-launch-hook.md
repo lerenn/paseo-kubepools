@@ -4,7 +4,7 @@ Status: proposal for Paseo core. Not filed upstream.
 
 ## Problem
 
-A plugin sometimes has to prepare a new workspace before anything may run in it, and that can take minutes. The Kubernetes Sandbox plugin runs a configured daemon-side setup, such as `asdev worktree adopt` creating worktrees for 46 submodules, before a sandbox may run anything in the workspace. The first agent of a new workspace usually starts seconds after the workspace is created, while that setup is still running.
+A plugin sometimes has to prepare a new workspace before anything may run in it, and that can take minutes. The KubePools plugin runs a configured daemon-side setup, such as `asdev worktree adopt` creating worktrees for 46 submodules, before a workspace may run anything in the workspace. The first agent of a new workspace usually starts seconds after the workspace is created, while that setup is still running.
 
 Paseo 0.18 gives the plugin no way to make that first launch wait:
 

@@ -7,23 +7,25 @@ client state is involved.
 
 ## Contract
 
+Use `pool` for new metadata. Existing choices with `profile` are read as `pool`. Supplying both fails validation.
+
 - Key: `kubernetes-sandbox.execution`
 - Value, one of:
-  - `"local"`: run on the daemon (refused when the host requires a sandbox profile);
-  - `{ "connectionId": "<gateway id>", "profile": "<profile id>", "privileged": <boolean> }`, no other key.
+  - `"local"`: run on the daemon (refused when the host requires a pool);
+  - `{ "connectionId": "<gateway id>", "pool": "<pool id>", "privileged": <boolean> }`, no other key.
 - Absent: the host's saved default Execution applies (or Local when none is saved).
 - A bad value fails the workspace creation with `Invalid metadata "kubernetes-sandbox.execution": …`. An unknown
-  Gateway or profile fails with the list of valid ones in the message.
+  Gateway or pool fails with the list of valid ones in the message.
 
 ## Finding valid values
 
-- `connectionId`: the id of a connection in **Kubernetes Sandbox → Settings** (the default Gateway is `standard`).
-- `profile` and `privileged`: the profiles that Gateway's credential may use, as the Execution dropdown shows them
-  (the `docker` profile is the privileged "Pod + Docker" one). A wrong pair is refused with the valid list, so
-  `{ "connectionId": "standard", "profile": "?", "privileged": false }` is a quick way to print them.
+- `connectionId`: the id of a connection in **KubePools → Settings** (the default Gateway is `standard`).
+- `pool` and `privileged`: the pools that Gateway's credential may use, as the Execution dropdown shows them
+  (the `docker` pool is the privileged "Pod + Docker" one). A wrong pair is refused with the valid list, so
+  `{ "connectionId": "standard", "pool": "?", "privileged": false }` is a quick way to print them.
 
 Example:
 
 ```json
-{ "kubernetes-sandbox.execution": { "connectionId": "standard", "profile": "docker", "privileged": true } }
+{ "kubernetes-sandbox.execution": { "connectionId": "standard", "pool": "docker", "privileged": true } }
 ```

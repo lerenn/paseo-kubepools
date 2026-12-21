@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"regexp"
 	"slices"
 	"strconv"
@@ -56,7 +57,7 @@ func ParseGitLayout(raw, gitDir json.RawMessage) (GitLayout, error) {
 			return layout, errors.New("linked Git layout requires an admin name and a repository path")
 		}
 		if len(layout.Submodules) > maxSubmodules {
-			return layout, fmt.Errorf("sandbox supports at most %d submodule repositories", maxSubmodules)
+			return layout, fmt.Errorf("workspace supports at most %d submodule repositories", maxSubmodules)
 		}
 		seen := make(map[string]bool, len(layout.Submodules))
 		for _, sub := range layout.Submodules {
@@ -243,11 +244,17 @@ func KeptEnvironment(spec Object) []string {
 	return result
 }
 
-func SandboxName(principal, workspace, instance string) string {
-	return "sbx-" + hashString("[" + jsString(instance) + "," + jsString(principal) + "," + jsString(workspace) + "]")[:32]
+func WorkspaceName(principal, workspace, instance string) string {
+	return workspaceid.Prefix + hashString("[" + jsString(instance) + "," + jsString(principal) + "," + jsString(workspace) + "]")[:32]
 }
 
 func hashString(value string) string {
 	hash := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(hash[:])
+}
+
+// EnrollmentKey belongs to the immutable v1 external parking protocol.
+func EnrollmentKey(principal, workspace, service string) string {
+	_, key := workspaceid.Pair(WorkspaceName(principal, workspace, service))
+	return key
 }

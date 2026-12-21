@@ -16,11 +16,11 @@ spec:
     - name: pod
       expression: object.spec
     - name: controller
-      expression: "'paseo-docker-sandbox-controller'"
+      expression: "'paseo-docker-pool-controller'"
     - name: sharedHomeClaim
       expression: "'paseo-home'"
     - name: mcpRelayCA
-      # Every sandbox pod carries the MCP relay sidecar; set the CA Secret and upstream of your relay.
+      # Every workspace pod carries the MCP relay sidecar; set the CA Secret and upstream of your relay.
       expression: "'paseo-mcp-ca'"
     - name: mcpRelayUpstream
       expression: "'https://mcp.internal.example/mcp/agents'"
@@ -28,10 +28,10 @@ spec:
       # The backend's required session PVC. Only its data/ directory is ever mounted.
       expression: "'paseo-workspace-sessions'"
     - name: sshPath
-      # SSH keys (sandbox.ssh): the path on the shared-home claim, or '' when off or without a shared home.
+      # SSH keys (poolDefaults.ssh): the path on the shared-home claim, or '' when off or without a shared home.
       expression: "''"
     - name: gitConfigMap
-      # The chart's generated Git config for SSH, <release>-sandbox-controller-sandbox-git; '' when SSH is off.
+      # The chart's generated Git config for SSH, <release>-pool-controller-workspace-git; '' when SSH is off.
       expression: "''"
     - name: sharedHomeMounts
       # Opt in with a map keyed by exact mountPath, with [subPath, access] pairs.
@@ -46,8 +46,8 @@ spec:
     - name: repositoryMount
       expression: >-
         variables.repositoryPath.matches('^/shared/repositories/([A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*/[.]git$')
-    # Git metadata a sandbox must not write is mounted read-only over the writable .git, so the daemon's
-    # own Git never runs hooks, config or redirected metadata a sandbox planted.
+    # Git metadata a workspace must not write is mounted read-only over the writable .git, so the daemon's
+    # own Git never runs hooks, config or redirected metadata a workspace planted.
     - name: gitLayout
       expression: "('paseo.dev/git-layout' in object.metadata.annotations) ? object.metadata.annotations['paseo.dev/git-layout'] : ''"
     - name: gitAdmin
@@ -118,16 +118,16 @@ spec:
     - name: assigningWarmPod
       expression: >-
         request.operation == 'UPDATE' &&
-        request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
+        request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-pool-controller' &&
         has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
         !('paseo.dev/assignment' in oldObject.metadata.labels) &&
         has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
-        object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')
+        object.metadata.labels['paseo.dev/assignment'].matches('^(workspace|sbx)-[0-9a-f]{32}$')
   validations:
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
-          (!object.metadata.name.startsWith('sbx-') ||
+          (!(object.metadata.name.startsWith('sbx-') || object.metadata.name.startsWith('workspace-')) ||
             ((!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
                 (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
                  oldObject.metadata.annotations[k] == object.metadata.annotations[k]) ||
@@ -197,10 +197,11 @@ spec:
              v.persistentVolumeClaim.claimName == variables.sessionClaim))
         ) ||
         (
-          request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
-          object.metadata.name.matches('^sbx-[0-9a-f]{32}$') &&
+          request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-pool-controller' &&
+          object.metadata.name.matches('^(workspace|sbx)-[0-9a-f]{32}$') &&
           'app.kubernetes.io/managed-by' in object.metadata.labels &&
-          object.metadata.labels['app.kubernetes.io/managed-by'] == 'paseo-sandbox-controller' &&
+          object.metadata.labels['app.kubernetes.io/managed-by'] == 'paseo-pool-controller' &&
+          !('paseo.dev/assignment' in object.metadata.labels) &&
           'app.kubernetes.io/instance' in object.metadata.labels &&
           object.metadata.labels['app.kubernetes.io/instance'] == variables.controller &&
           has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
@@ -360,7 +361,7 @@ spec:
             (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
             (!has(c.securityContext.privileged) || !c.securityContext.privileged))
         )
-      message: "The Docker guest admits only its pinned controller deployment, session bootstrap Job and Docker sandbox pod shape."
+      message: "The Docker guest admits only its pinned controller deployment, session bootstrap Job and Docker workspace pod shape."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

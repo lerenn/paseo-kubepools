@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"maps"
 	"net/http"
 	"slices"
@@ -14,36 +15,36 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/httpstream"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/execstream"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 const (
-	profileAnnotation         = "paseo.dev/profile"
-	settingsAnnotation        = "paseo.dev/settings-revision"
-	profileRevisionAnnotation = "paseo.dev/profile-revision"
-	sandboxRevisionAnnotation = "paseo.dev/sandbox-pod-revision"
-	gitAdminAnnotation        = "paseo.dev/git-admin"
-	gitLayoutAnnotation       = "paseo.dev/git-layout"
-	sshAnnotation             = "paseo.dev/ssh-files"
-	submodulesAnnotation      = "paseo.dev/git-submodules"
-	worktreeAnnotation        = "paseo.dev/worktree"
-	repositoryAnnotation      = "paseo.dev/repository"
+	poolAnnotation              = "paseo.dev/profile"
+	settingsAnnotation          = "paseo.dev/settings-revision"
+	executionRevisionAnnotation = "paseo.dev/profile-revision"
+	instanceRevisionAnnotation  = "paseo.dev/sandbox-pod-revision"
+	gitAdminAnnotation          = "paseo.dev/git-admin"
+	gitLayoutAnnotation         = "paseo.dev/git-layout"
+	sshAnnotation               = "paseo.dev/ssh-files"
+	submodulesAnnotation        = "paseo.dev/git-submodules"
+	worktreeAnnotation          = "paseo.dev/worktree"
+	repositoryAnnotation        = "paseo.dev/repository"
 )
 
-type controllerProfile struct {
-	protectedEnv                      []string
-	info, requiredMounts              any
-	idle                              time.Duration
-	docker, immediate                 bool
-	warmCount                         int
-	dynamicWarm                       bool
-	settingsRevision, profileRevision string
-	mappings                          []sessionstorage.Mapping
-	optional                          []approvedMount
-	build                             func(name, principal string, request map[string]json.RawMessage, optional []mountMapping) (podManifest, error)
+type controllerPool struct {
+	protectedEnv                        []string
+	info, requiredMounts                any
+	idle                                time.Duration
+	docker, immediate                   bool
+	warmCount                           int
+	dynamicWarm                         bool
+	settingsRevision, executionRevision string
+	mappings                            []sessionstorage.Mapping
+	optional                            []approvedMount
+	build                               func(name, principal string, request map[string]json.RawMessage, optional []mountMapping) (podManifest, error)
 }
 
 type podManifest struct {
@@ -63,30 +64,33 @@ type activityEntry struct {
 	last   time.Time
 }
 
-type sandboxControllerClient interface {
+type workspaceClient interface {
 	GetVolumeClaim(context.Context, string) (*leadership.VolumeClaim, error)
 	OpenPortForward(context.Context, string) (httpstream.Connection, error)
-	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
-	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
-	CreateSandbox(context.Context, any) (*leadership.SandboxPod, error)
-	DeleteSandbox(context.Context, *leadership.SandboxPod, bool) error
-	CreateEvent(context.Context, *leadership.SandboxPod, string, string, string, string) error
+	GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error)
+	ListWorkspacePods(context.Context, string) ([]leadership.WorkspacePod, error)
+	CreateWorkspace(context.Context, any) (*leadership.WorkspacePod, error)
+	DeleteWorkspace(context.Context, *leadership.WorkspacePod, bool) error
+	CreateEvent(context.Context, *leadership.WorkspacePod, string, string, string, string) error
 }
 
 type Controller struct {
+	deployment           string
+	legacyWorkspaceNames bool
+	keys                 map[string]string
 	jobs                 jobClient
 	streams              workloadStreams
 	manual               bool
 	fresh                sync.Map
-	client               sandboxControllerClient
+	client               workspaceClient
 	store                *sessionstorage.Store
 	leader               streamLeader
 	writers              writerManager
 	opener               execstream.Opener
 	principals           map[string]Principal
-	profiles             map[string]controllerProfile
+	pools                map[string]controllerPool
 	mounts               mountSelections
-	locks, profileLocks  workspaceLocks
+	locks, poolLocks     workspaceLocks
 	crashes              *crashTracker
 	replacements         *replacementQueue
 	notices              notices
@@ -98,58 +102,72 @@ type Controller struct {
 	logError             func(error)
 }
 
-func (c *Controller) profile(principal, name string) (controllerProfile, bool) {
-	profile, exists := c.profiles[name]
-	return profile, exists && slices.Contains(c.principals[principal].Profiles, name)
+func (c *Controller) pool(principal, name string) (controllerPool, bool) {
+	pool, exists := c.pools[name]
+	return pool, exists && slices.Contains(c.principals[principal].Pools, name)
+}
+
+func (c *Controller) prefix() string {
+	if c.legacyWorkspaceNames {
+		return workspaceid.LegacyPrefix
+	}
+	return workspaceid.Prefix
 }
 
 func (c *Controller) workspaceName(call Request) string {
-	return sandboxName(c.writers.serviceName, call.Principal, call.Workspace)
+	name := instanceName(c.writers.serviceName, call.Principal, call.Workspace)
+	if prior, ok := c.keys[name]; ok {
+		name = prior
+	}
+	if c.legacyWorkspaceNames {
+		_, name = workspaceid.Pair(name)
+	}
+	return name
 }
 
-func (c *Controller) Profiles(_ context.Context, call Request) (any, error) {
-	profiles := make([]any, 0, len(c.principals[call.Principal].Profiles))
-	for _, name := range c.principals[call.Principal].Profiles {
-		profiles = append(profiles, c.profiles[name].info)
+func (c *Controller) Pools(_ context.Context, call Request) (any, error) {
+	pools := make([]any, 0, len(c.principals[call.Principal].Pools))
+	for _, name := range c.principals[call.Principal].Pools {
+		pools = append(pools, c.pools[name].info)
 	}
-	return map[string]any{"profiles": profiles}, nil
+	return map[string]any{"profiles": pools}, nil
 }
 
 func (c *Controller) Mounts(_ context.Context, call Request) (any, error) {
-	profile, ok := c.profile(call.Principal, call.Profile)
+	pool, ok := c.pool(call.Principal, call.Pool)
 	if !ok {
-		return nil, &Refusal{Status: 403, Message: "Profile is unavailable for this credential."}
+		return nil, &Refusal{Status: 403, Message: "Pool is unavailable for this credential."}
 	}
 	return map[string]any{
-		"required": profile.requiredMounts,
-		"optional": c.mounts.available(call.Principal, call.Profile, profile.optional),
-		"editable": c.mounts.name != "" && slices.Contains(c.principals[call.Principal].MountEditors, call.Profile),
-		"warm":     profile.warmCount > 0,
+		"required": pool.requiredMounts,
+		"optional": c.mounts.available(call.Principal, call.Pool, pool.optional),
+		"editable": c.mounts.name != "" && slices.Contains(c.principals[call.Principal].MountEditors, call.Pool),
+		"warm":     pool.warmCount > 0,
 	}, nil
 }
 
 func (c *Controller) SetMounts(ctx context.Context, call Request) (any, error) {
-	profile, ok := c.profile(call.Principal, call.Profile)
+	pool, ok := c.pool(call.Principal, call.Pool)
 	if !ok {
-		return nil, &Refusal{Status: 403, Message: "Profile is unavailable for this credential."}
+		return nil, &Refusal{Status: 403, Message: "Pool is unavailable for this credential."}
 	}
-	release, err := c.profileLocks.acquire(ctx, profileKey(call.Principal, call.Profile))
+	release, err := c.poolLocks.acquire(ctx, executionKey(call.Principal, call.Pool))
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if err := c.mounts.set(ctx, call, profile.optional, slices.Contains(c.principals[call.Principal].MountEditors, call.Profile)); err != nil {
+	if err := c.mounts.set(ctx, call, pool.optional, slices.Contains(c.principals[call.Principal].MountEditors, call.Pool)); err != nil {
 		return nil, err
 	}
 	return c.Mounts(ctx, call)
 }
 
 func (c *Controller) PublishPool(ctx context.Context, call Request) (any, error) {
-	profile, ok := c.profile(call.Principal, call.Profile)
-	if !ok || profile.warmCount <= 0 {
+	pool, ok := c.pool(call.Principal, call.Pool)
+	if !ok || pool.warmCount <= 0 {
 		return nil, &Refusal{Status: 403, Message: "Warm pool is unavailable for this credential."}
 	}
-	return c.warm.publish(ctx, call, profile)
+	return c.warm.publish(ctx, call, pool)
 }
 
 func rolloutRefusal() error {
@@ -183,30 +201,8 @@ func (c *Controller) lockWorkspace(ctx context.Context, workspace string) (func(
 	return release, nil
 }
 
-func (c *Controller) find(ctx context.Context, principal, workspace string) (*leadership.SandboxPod, error) {
-	pod, err := c.client.GetSandbox(ctx, workspace)
-	if err != nil {
-		return nil, err
-	}
-	if pod == nil {
-		pod, err = c.warm.assigned(ctx, principal, workspace)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if pod != nil {
-		if !c.writers.owns(pod, principal) {
-			return nil, &Refusal{Status: 409, Message: "Sandbox name is already in use."}
-		}
-		if _, ok := c.profile(principal, pod.Metadata.Annotations[profileAnnotation]); !ok {
-			return nil, &Refusal{Status: 403, Message: "Profile access has been removed."}
-		}
-	}
-	return pod, nil
-}
-
-type sandboxStatus struct {
-	Profile                 *string   `json:"profile,omitempty"`
+type instanceStatus struct {
+	Pool                    *string   `json:"profile,omitempty"`
 	PodUID                  string    `json:"podUid,omitempty"`
 	Phase                   string    `json:"phase"`
 	Ready                   bool      `json:"ready"`
@@ -216,11 +212,11 @@ type sandboxStatus struct {
 	StuckTerminatingSeconds *int      `json:"stuckTerminatingSeconds,omitempty"`
 }
 
-func podStatus(pod *leadership.SandboxPod) *sandboxStatus {
+func podStatus(pod *leadership.WorkspacePod) *instanceStatus {
 	if pod == nil {
 		return nil
 	}
-	result := &sandboxStatus{PodUID: podIdentity(pod).PodUID, Phase: pod.Status.Phase, Deleting: pod.Metadata.DeletionTimestamp != nil}
+	result := &instanceStatus{PodUID: podIdentity(pod).PodUID, Phase: pod.Status.Phase, Deleting: pod.Metadata.DeletionTimestamp != nil}
 	if result.Phase == "" {
 		result.Phase = "Pending"
 	}
@@ -231,8 +227,8 @@ func podStatus(pod *leadership.SandboxPod) *sandboxStatus {
 		}
 	}
 	annotations := pod.Metadata.Annotations
-	if value, ok := annotations[profileAnnotation]; ok {
-		result.Profile = &value
+	if value, ok := annotations[poolAnnotation]; ok {
+		result.Pool = &value
 	}
 	if value, ok := annotations[gitLayoutAnnotation]; ok {
 		result.GitLayout = &value
@@ -266,7 +262,7 @@ func (c *Controller) activityFor(workspace string) activityEntry {
 	return c.activity[workspace]
 }
 
-func (c *Controller) retireDead(ctx context.Context, pod *leadership.SandboxPod, workspace string) (*Failure, bool, error) {
+func (c *Controller) retireDead(ctx context.Context, pod *leadership.WorkspacePod, workspace string) (*Failure, bool, error) {
 	failure := podFailure(pod)
 	if failure == nil {
 		return nil, false, nil
@@ -275,7 +271,7 @@ func (c *Controller) retireDead(ctx context.Context, pod *leadership.SandboxPod,
 		c.reportFailure(pod, failure)
 		return failure, false, nil
 	}
-	err := c.client.DeleteSandbox(ctx, pod, false)
+	err := c.client.DeleteWorkspace(ctx, pod, false)
 	if err == nil {
 		c.reportFailure(pod, failure)
 		c.reportPod(pod, "pod-failed", "deleted")
@@ -287,19 +283,19 @@ func (c *Controller) retireDead(ctx context.Context, pod *leadership.SandboxPod,
 	return failure, true, err
 }
 
-func (c *Controller) stale(pod *leadership.SandboxPod, principal, workspace string) *replacementItem {
-	profile, ok := c.profile(principal, pod.Metadata.Annotations[profileAnnotation])
+func (c *Controller) stale(pod *leadership.WorkspacePod, principal, workspace string) *replacementItem {
+	pool, ok := c.pool(principal, pod.Metadata.Annotations[poolAnnotation])
 	if !ok {
 		return nil
 	}
 	a := pod.Metadata.Annotations
 	reason := ""
 	switch {
-	case c.releaseRevision != "" && a[sandboxRevisionAnnotation] != c.releaseRevision:
+	case c.releaseRevision != "" && a[instanceRevisionAnnotation] != c.releaseRevision:
 		reason = "SandboxUpdated"
-	case a[settingsAnnotation] != "" && a[settingsAnnotation] != profile.settingsRevision:
+	case a[settingsAnnotation] != "" && a[settingsAnnotation] != pool.settingsRevision:
 		reason = "ProfileChanged"
-	case a[settingsAnnotation] == "" && a[profileRevisionAnnotation] != profile.profileRevision:
+	case a[settingsAnnotation] == "" && a[executionRevisionAnnotation] != pool.executionRevision:
 		reason = "ProfileChanged"
 	}
 	if reason == "" {
@@ -308,16 +304,16 @@ func (c *Controller) stale(pod *leadership.SandboxPod, principal, workspace stri
 	return &replacementItem{Workspace: workspace, Principal: principal, PodName: pod.Metadata.Name, PodUID: pod.Metadata.UID, Reason: reason, Identity: podIdentity(pod)}
 }
 
-func (c *Controller) staysAttached(item replacementItem, pod *leadership.SandboxPod) bool {
-	profile, _ := c.profile(item.Principal, pod.Metadata.Annotations[profileAnnotation])
-	return c.activityFor(item.Workspace).active > 0 && (item.Reason != "ProfileChanged" || !profile.immediate)
+func (c *Controller) staysAttached(item replacementItem, pod *leadership.WorkspacePod) bool {
+	pool, _ := c.pool(item.Principal, pod.Metadata.Annotations[poolAnnotation])
+	return c.activityFor(item.Workspace).active > 0 && (item.Reason != "ProfileChanged" || !pool.immediate)
 }
 
 func (c *Controller) advanceReplacement(ctx context.Context, item replacementItem, started bool, begin func() error, launch bool) (replacementResult, error) {
 	if c.writers.busy(item.Workspace) || c.parked(item.Workspace) {
 		return replacementResult{retry: true}, nil
 	}
-	current, err := c.client.GetSandbox(ctx, item.PodName)
+	current, err := c.client.GetWorkspace(ctx, item.PodName)
 	if err != nil {
 		return replacementResult{}, err
 	}
@@ -340,8 +336,8 @@ func (c *Controller) advanceReplacement(ctx context.Context, item replacementIte
 	if !started && (stale == nil || stale.Reason != item.Reason) {
 		return replacementResult{}, nil
 	}
-	profile, _ := c.profile(item.Principal, current.Metadata.Annotations[profileAnnotation])
-	immediate := launch && item.Reason == "ProfileChanged" && profile.immediate
+	pool, _ := c.pool(item.Principal, current.Metadata.Annotations[poolAnnotation])
+	immediate := launch && item.Reason == "ProfileChanged" && pool.immediate
 	if !immediate && c.activityFor(item.Workspace).active > 0 {
 		return replacementResult{failure: failure, retry: true, serving: !started && c.staysAttached(item, current)}, nil
 	}
@@ -353,7 +349,7 @@ func (c *Controller) advanceReplacement(ctx context.Context, item replacementIte
 		reason = "profile-changed"
 	}
 	c.transition(current, "replacement", "started", reason)
-	if err := c.client.DeleteSandbox(ctx, current, false); err != nil {
+	if err := c.client.DeleteWorkspace(ctx, current, false); err != nil {
 		if !errors.Is(err, leadership.ErrConflict) {
 			c.transition(current, "deletion", "failed", reason)
 			return replacementResult{}, err
@@ -365,7 +361,7 @@ func (c *Controller) advanceReplacement(ctx context.Context, item replacementIte
 	return replacementResult{failure: failure, retiring: true, pending: true}, nil
 }
 
-func (c *Controller) retireStale(ctx context.Context, pod *leadership.SandboxPod, principal, workspace string, launch bool) (*replacementResult, error) {
+func (c *Controller) retireStale(ctx context.Context, pod *leadership.WorkspacePod, principal, workspace string, launch bool) (*replacementResult, error) {
 	if pod == nil || pod.Metadata.DeletionTimestamp != nil {
 		return nil, nil
 	}
@@ -417,7 +413,7 @@ func (c *Controller) Status(ctx context.Context, call Request) (any, error) {
 	if c.parked(name) {
 		return nil, &Refusal{Status: 409, Message: "The workspace is parked or changing state."}
 	}
-	pod, err := c.find(ctx, call.Principal, name)
+	name, pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +430,7 @@ func (c *Controller) Status(ctx context.Context, call Request) (any, error) {
 			replaced = replacement != nil && replacement.retiring
 		}
 		if replaced {
-			pod, err = c.client.GetSandbox(ctx, pod.Metadata.Name)
+			pod, err = c.client.GetWorkspace(ctx, pod.Metadata.Name)
 			if err != nil {
 				return nil, err
 			}
@@ -455,12 +451,12 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	pod, err := c.find(ctx, call.Principal, name)
+	name, pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
 	}
 	if pod != nil {
-		if err := c.client.DeleteSandbox(ctx, pod, false); err != nil {
+		if err := c.client.DeleteWorkspace(ctx, pod, false); err != nil {
 			c.transition(pod, "deletion", "failed", "deleted-by-request")
 			return nil, err
 		}
@@ -482,14 +478,14 @@ func sameGitAdmin(first, second string) bool {
 	return normalize(first) == normalize(second)
 }
 
-func (c *Controller) matches(pod *leadership.SandboxPod, principal string, desired podManifest) bool {
+func (c *Controller) matches(pod *leadership.WorkspacePod, principal string, desired podManifest) bool {
 	if !c.writers.owns(pod, principal) {
 		return false
 	}
 	for key, value := range desired.annotations {
 		got, exists := pod.Metadata.Annotations[key]
 		switch key {
-		case profileRevisionAnnotation, settingsAnnotation, sandboxRevisionAnnotation, sshAnnotation, submodulesAnnotation, workspaceKeyAnnotation, launchIDAnnotation:
+		case executionRevisionAnnotation, settingsAnnotation, instanceRevisionAnnotation, sshAnnotation, submodulesAnnotation, workspaceKeyAnnotation, launchIDAnnotation:
 			continue
 		case gitAdminAnnotation:
 			if exists && sameGitAdmin(got, value) {
@@ -505,12 +501,12 @@ func (c *Controller) matches(pod *leadership.SandboxPod, principal string, desir
 	return true
 }
 
-func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (*leadership.SandboxPod, error) {
+func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (*leadership.WorkspacePod, error) {
 	defer c.store.Created(manifest.name)
 	if err := c.store.PrepareSlot(manifest.name); err != nil {
 		return nil, err
 	}
-	created, err := c.client.CreateSandbox(ctx, manifest.object)
+	created, err := c.client.CreateWorkspace(ctx, manifest.object)
 	var rejected *leadership.APIError
 	if errors.As(err, &rejected) && slices.Contains([]int{400, 403, 422}, rejected.Status) {
 		if cleanupErr := c.store.Retire(manifest.name, ""); cleanupErr != nil {
@@ -522,14 +518,14 @@ func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (
 
 func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 	name := c.workspaceName(call)
-	profile, ok := c.profile(call.Principal, call.Profile)
+	pool, ok := c.pool(call.Principal, call.Pool)
 	if !ok {
-		return nil, &Refusal{Status: 403, Message: "Profile is unavailable for this credential."}
+		return nil, &Refusal{Status: 403, Message: "Pool is unavailable for this credential."}
 	}
 	if raw, exists := call.Body["privileged"]; exists {
 		var expected *bool
-		if json.Unmarshal(raw, &expected) != nil || expected == nil || *expected != profile.docker {
-			return nil, &Refusal{Status: 409, Message: "Sandbox profile privilege changed. Select the profile again in Paseo."}
+		if json.Unmarshal(raw, &expected) != nil || expected == nil || *expected != pool.docker {
+			return nil, &Refusal{Status: 409, Message: "Pool privilege changed. Select the pool again in Paseo."}
 		}
 	}
 	var credential string
@@ -538,22 +534,22 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			return nil, &Refusal{Status: 400, Message: "Invalid provider revision."}
 		}
 	}
-	desired, err := profile.build(name, call.Principal, call.Body, nil)
-	if err != nil {
-		message := "Invalid shared-worktree request. Check the profile's volume paths."
-		if strings.Contains(err.Error(), "Git layout") || strings.Contains(err.Error(), "submodule repositories") {
-			message = err.Error()
-		}
-		return nil, &Refusal{Status: 400, Message: message}
-	}
 	release, err := c.acquire(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	pod, err := c.find(ctx, call.Principal, name)
+	name, pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
+	}
+	desired, err := pool.build(name, call.Principal, call.Body, nil)
+	if err != nil {
+		message := "Invalid shared-worktree request. Check the pool's volume paths."
+		if strings.Contains(err.Error(), "Git layout") || strings.Contains(err.Error(), "submodule repositories") {
+			message = err.Error()
+		}
+		return nil, &Refusal{Status: 400, Message: message}
 	}
 	failure, replaced, err := c.retireDead(ctx, pod, name)
 	if err != nil {
@@ -603,14 +599,14 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 		identity := call.Identity
 		identity.Sandbox = name
-		if profile.warmCount > 0 && !(c.manual && call.enrolled) {
+		if pool.warmCount > 0 && !(c.manual && call.enrolled) {
 			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
-			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
+			pod, cold, outcome, err = c.warm.claim(ctx, call, pool, name, desired, credential)
 			if err != nil {
 				return nil, err
 			}
-			if profile.dynamicWarm && outcome != "" && desired.annotations[gitLayoutAnnotation] == "linked" {
+			if pool.dynamicWarm && outcome != "" && desired.annotations[gitLayoutAnnotation] == "linked" {
 				start["warmOutcome"] = outcome
 			}
 			if pod != nil {
@@ -625,9 +621,9 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 	}
 	if pod == nil {
-		selected := c.mounts.effective(call.Principal, call.Profile, profile.optional)
+		selected := c.mounts.effective(call.Principal, call.Pool, pool.optional)
 		if len(selected) > 0 {
-			desired, err = profile.build(name, call.Principal, call.Body, selected)
+			desired, err = pool.build(name, call.Principal, call.Body, selected)
 			if err != nil {
 				return nil, err
 			}
@@ -639,24 +635,24 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			c.transition(pod, "provision", "cold-created", "")
 		}
 		if errors.Is(err, leadership.ErrConflict) {
-			pod, err = c.client.GetSandbox(ctx, name)
+			pod, err = c.client.GetWorkspace(ctx, name)
 		}
 		if err != nil {
 			controllerEvent(call.Identity, "provision", "failed", "unavailable")
 			return nil, err
 		}
 		if pod == nil {
-			return nil, errors.New("sandbox disappeared after creation")
+			return nil, errors.New("workspace disappeared after creation")
 		}
 	}
 	if _, found := pod.Metadata.Annotations[gitLayoutAnnotation]; !found && c.writers.owns(pod, call.Principal) {
-		return nil, &Refusal{Status: 409, Message: "This sandbox was started before Git metadata protection (v0.8.10). Stop it and launch again."}
+		return nil, &Refusal{Status: 409, Message: "This workspace was started before Git metadata protection (v0.8.10). Stop it and launch again."}
 	}
 	if !c.matches(pod, call.Principal, desired) {
-		return nil, &Refusal{Status: 409, Message: "Remove the existing sandbox before changing its profile or workspace paths."}
+		return nil, &Refusal{Status: 409, Message: "Remove the existing workspace before changing its pool or workspace paths."}
 	}
 	if pod.Metadata.DeletionTimestamp == nil {
-		if err := c.store.Activate(pod.Metadata.Name, name, profile.mappings); err != nil {
+		if err := c.store.Activate(pod.Metadata.Name, name, pool.mappings); err != nil {
 			return nil, err
 		}
 		if c.manual && call.enrolled && coldCreated {
@@ -702,7 +698,7 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 		return err
 	}
 	defer func() { unlock() }()
-	pod, err := c.find(ctx, call.Principal, name)
+	name, pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return err
 	}
@@ -720,24 +716,25 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 	if failure := podFailure(pod); failure != nil {
 		message := c.crashes.loopMessage(name, pod.Metadata.UID)
 		if message == "" {
-			message = fmt.Sprintf("Sandbox pod failed: %s. Launch again to restart it.", failure.describe())
+			message = fmt.Sprintf("Workspace pod failed: %s. Launch again to restart it.", failure.describe())
 		}
 		return &Refusal{Status: 409, Message: message}
 	}
 	status := podStatus(pod)
 	if status == nil || !status.Ready || status.Deleting {
-		return &Refusal{Status: 409, Message: "Sandbox is not ready."}
+		return &Refusal{Status: 409, Message: "Sandbox is not ready."} // Legacy launcher retry signal.
+
 	}
-	profileName := pod.Metadata.Annotations[profileAnnotation]
-	if expected := r.Header.Values("X-Paseo-Sandbox-Profile"); len(expected) > 0 && (len(expected) != 1 || expected[0] != profileName) {
-		return &Refusal{Status: 409, Message: "Sandbox profile changed. Reopen the session in Paseo."}
+	poolName := pod.Metadata.Annotations[poolAnnotation]
+	if expected := r.Header.Values("X-Paseo-Sandbox-Profile"); len(expected) > 0 && (len(expected) != 1 || expected[0] != poolName) {
+		return &Refusal{Status: 409, Message: "Pool changed. Reopen the session in Paseo."}
 	}
-	profile, ok := c.profile(call.Principal, profileName)
+	pool, ok := c.pool(call.Principal, poolName)
 	if !ok {
-		return &Refusal{Status: 403, Message: "Profile access has been removed."}
+		return &Refusal{Status: 403, Message: "Pool access has been removed."}
 	}
-	if expected := r.Header.Values("X-Paseo-Sandbox-Privileged"); len(expected) > 0 && (len(expected) != 1 || expected[0] != fmt.Sprint(profile.docker)) {
-		return &Refusal{Status: 409, Message: "Sandbox profile privilege changed. Reopen the session in Paseo."}
+	if expected := r.Header.Values("X-Paseo-Sandbox-Privileged"); len(expected) > 0 && (len(expected) != 1 || expected[0] != fmt.Sprint(pool.docker)) {
+		return &Refusal{Status: 409, Message: "Pool privilege changed. Reopen the session in Paseo."}
 	}
 	if stale := c.stale(pod, call.Principal, name); stale != nil {
 		held, err := c.replacements.handoffFor(name)
@@ -745,10 +742,10 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 			return err
 		}
 		if held != nil || !c.staysAttached(*stale, pod) {
-			return &Refusal{Status: 409, Message: "Sandbox settings or release changed. Launch again to refresh the sandbox."}
+			return &Refusal{Status: 409, Message: "Pool settings or release changed. Launch again to refresh the workspace."}
 		}
 	}
-	if err := c.store.Activate(pod.Metadata.Name, name, profile.mappings); err != nil {
+	if err := c.store.Activate(pod.Metadata.Name, name, pool.mappings); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -770,13 +767,13 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer cancel()
 				if _, err := c.withLeadership(ctx, c.drainReplacements); err != nil {
-					c.logError(fmt.Errorf("sandbox replacement: %w", err))
+					c.logError(fmt.Errorf("workspace replacement: %w", err))
 				}
 			}()
 		}
 	}()
 	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
-		Workspace: name, Mappings: profile.mappings, KeepEnvironment: append(keptEnvironment(pod, profile.docker), profile.protectedEnv...), OnExit: func(result execstream.ExitClass) { exit = result }}
+		Workspace: name, Mappings: pool.mappings, KeepEnvironment: append(keptEnvironment(pod, pool.docker), pool.protectedEnv...), OnExit: func(result execstream.ExitClass) { exit = result }}
 	err = options.Serve(w, r)
 	var rejection *execstream.Rejection
 	if errors.As(err, &rejection) {
@@ -785,7 +782,7 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 	return err
 }
 
-func keptEnvironment(pod *leadership.SandboxPod, docker bool) []string {
+func keptEnvironment(pod *leadership.WorkspacePod, docker bool) []string {
 	env := []string{"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT"}
 	if docker {
 		env = append(env, "DOCKER_HOST", "DOCKER_CONTEXT")

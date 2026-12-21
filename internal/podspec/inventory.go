@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 func pvcSource(claim, subPath string) string { return "PVC " + claim + ":/" + subPath }
@@ -48,15 +48,15 @@ func repositoryPlaceholder(v Volume) string {
 	return strings.Join(parts, "/")
 }
 
-func mappingRow(label, name, source, destination, kind, sandbox, access, container string) Object {
+func mappingRow(label, name, source, destination, kind, instance, access, container string) Object {
 	return Object{"label": label, "name": name, "source": source, "destination": destination,
-		"access": access, "container": container, "mapping": true, "kind": kind, "group": "Workspace", "sandbox": sandbox}
+		"access": access, "container": container, "mapping": true, "kind": kind, "group": "Workspace", "sandbox": instance}
 }
 
 // RequiredMounts describes the same approved Pod shape to both old and new
 // Paseo clients. Use a placeholder workspace for fixed mounts and exclude its
-// generated worktree mount, whose inventory entry uses the actual profile path.
-func (p Profile) RequiredMounts() ([]Object, error) {
+// generated worktree mount, whose inventory entry uses the actual pool path.
+func (p Pool) RequiredMounts() ([]Object, error) {
 	worktree := p.Worktree
 	containers := "main"
 	if p.Privileged() {
@@ -70,10 +70,10 @@ func (p Profile) RequiredMounts() ([]Object, error) {
 			sourceSubPath = repo.SubPath + "/…"
 		}
 		base := repo.BasePath + "/…"
-		sandbox := repo.BasePath + "/" + repositoryPlaceholder(*repo)
-		rows = append(rows, mappingRow("Source checkout", "Source code", pvcSource(repo.ClaimName, sourceSubPath), base, "source", sandbox, "ro", "main"))
+		instance := repo.BasePath + "/" + repositoryPlaceholder(*repo)
+		rows = append(rows, mappingRow("Source checkout", "Source code", pvcSource(repo.ClaimName, sourceSubPath), base, "source", instance, "ro", "main"))
 		git := func(label, name, suffix, access string) Object {
-			return mappingRow(label, name, pvcSource(repo.ClaimName, sourceSubPath+"/"+suffix), base+"/"+suffix, "repository", sandbox+"/"+suffix, access, "main")
+			return mappingRow(label, name, pvcSource(repo.ClaimName, sourceSubPath+"/"+suffix), base+"/"+suffix, "repository", instance+"/"+suffix, access, "main")
 		}
 		rows = append(rows, git("Linked Git metadata", "Git metadata", ".git", "ro"),
 			git("Git objects", "Git objects", ".git/objects", "rw"), git("Git refs", "Git refs", ".git/refs", "rw"),
@@ -89,7 +89,7 @@ func (p Profile) RequiredMounts() ([]Object, error) {
 	if p.SSH != nil {
 		request["ssh"] = json.RawMessage(`["config","id_KEY","id_KEY.pub","known_hosts"]`)
 	}
-	pod, err := Build("sbx-00000000000000000000000000000000", "inventory", "inventory", placeholder, request, Object{"name": "inventory"}, nil, "")
+	pod, err := Build("workspace-00000000000000000000000000000000", "inventory", "inventory", placeholder, request, Object{"name": "inventory"}, nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func (p Profile) RequiredMounts() ([]Object, error) {
 	return merged, nil
 }
 
-func (p Profile) inventoryMount(container, mount, volume Object) Object {
+func (p Pool) inventoryMount(container, mount, volume Object) Object {
 	id := str(mount["name"])
 	target := str(mount["mountPath"])
 	claim := object(volume["persistentVolumeClaim"])
@@ -221,7 +221,7 @@ func harnessTitle(harness string) string {
 	return "Codex"
 }
 
-func (p Profile) harnessFor(target string) (string, string) {
+func (p Pool) harnessFor(target string) (string, string) {
 	if p.SessionPersistence == nil {
 		return "", ""
 	}
@@ -236,7 +236,7 @@ func (p Profile) harnessFor(target string) (string, string) {
 
 func sshDirectory(target string) bool { return slices.Contains(strings.Split(target, "/"), ".ssh") }
 
-func (p Profile) inventoryGroup(target string) string {
+func (p Pool) inventoryGroup(target string) string {
 	if group, _ := p.harnessFor(target); group != "" {
 		return group
 	}
@@ -246,7 +246,7 @@ func (p Profile) inventoryGroup(target string) string {
 	return "Other"
 }
 
-func (p Profile) inventoryFileName(target string) string {
+func (p Pool) inventoryFileName(target string) string {
 	file := path.Base(target)
 	if sshDirectory(target) {
 		switch {

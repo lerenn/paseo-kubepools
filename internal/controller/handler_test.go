@@ -37,27 +37,27 @@ func (s *stubLeader) EnterMutation(context.Context) (func(), bool) {
 func TestControllerLaunchAdmission(t *testing.T) {
 	operation := &stubOperations{}
 	leader := &stubLeader{accept: true}
-	handler, err := New(map[string]Principal{"paseo": {GatewayIdentity: "gateway.example.test", Profiles: []string{"standard"}}}, false, leader, operation)
+	handler, err := New(map[string]Principal{"paseo": {GatewayIdentity: "gateway.example.test", Pools: []string{"standard"}}}, false, leader, operation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tests := []struct {
-		name, api, dns, profile string
-		ready                   bool
-		want                    int
+		name, api, dns, pool string
+		ready                bool
+		want                 int
 	}{
-		{name: "verified gateway", api: "2", dns: "gateway.example.test", profile: "standard", ready: true, want: 200},
-		{name: "legacy unversioned", dns: "gateway.example.test", profile: "standard", ready: true, want: 200},
-		{name: "version refused", api: "1", dns: "gateway.example.test", profile: "standard", ready: true, want: 409},
-		{name: "wildcard refused", api: "2", dns: "*.example.test", profile: "standard", ready: true, want: 401},
-		{name: "profile refused", api: "2", dns: "gateway.example.test", profile: "other", ready: true, want: 403},
-		{name: "nonholder refused", api: "2", dns: "gateway.example.test", profile: "standard", want: 503},
+		{name: "verified gateway", api: "2", dns: "gateway.example.test", pool: "standard", ready: true, want: 200},
+		{name: "legacy unversioned", dns: "gateway.example.test", pool: "standard", ready: true, want: 200},
+		{name: "version refused", api: "1", dns: "gateway.example.test", pool: "standard", ready: true, want: 409},
+		{name: "wildcard refused", api: "2", dns: "*.example.test", pool: "standard", ready: true, want: 401},
+		{name: "pool refused", api: "2", dns: "gateway.example.test", pool: "other", ready: true, want: 403},
+		{name: "nonholder refused", api: "2", dns: "gateway.example.test", pool: "standard", want: 503},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			leader.accept = tc.ready
 			operation.called = Request{}
-			req := httptest.NewRequest(http.MethodPut, "/v1/sandboxes/team%2Fworkspace", strings.NewReader(`{"profile":"`+tc.profile+`"}`))
+			req := httptest.NewRequest(http.MethodPut, "/v1/sandboxes/team%2Fworkspace", strings.NewReader(`{"profile":"`+tc.pool+`"}`))
 			req.Header.Set("X-Paseo-Backend-Principal", "paseo")
 			if tc.api != "" {
 				req.Header.Set(apiHeader, tc.api)
@@ -70,7 +70,7 @@ func TestControllerLaunchAdmission(t *testing.T) {
 			}
 			if tc.want == 200 {
 				if operation.called.Principal != "paseo" || operation.called.Workspace != "team/workspace" ||
-					operation.called.Profile != "standard" || response.Header().Get(apiHeader) != "2" {
+					operation.called.Pool != "standard" || response.Header().Get(apiHeader) != "2" {
 					t.Fatalf("incorrect launch request %+v", operation.called)
 				}
 			} else if operation.called.Principal != "" {

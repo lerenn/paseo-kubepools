@@ -1,12 +1,12 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
-import type { EndpointType, SandboxProfile } from "../shared/contracts.js";
+import type { EndpointType, ExecutionPool } from "../shared/contracts.js";
 import type { Connection } from "../shared/settings.js";
 import { urlProblem } from "../shared/settings.js";
 import { ControllerError } from "./controller.js";
 
 export type CheckResult = { id: string; label: string; status: "ok" | "fail" | "unknown"; detail: string };
-type Api = { health(c: Connection): Promise<{ type: EndpointType }>; profiles(c: Connection): Promise<SandboxProfile[]> };
+type Api = { health(c: Connection): Promise<{ type: EndpointType }>; pools(c: Connection): Promise<ExecutionPool[]> };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : "The request failed.");
 
@@ -23,7 +23,7 @@ async function fileProblem(path: string): Promise<string | null> {
 }
 
 // Reads only. Each check says why a later one was skipped.
-export async function checkController(c: Connection, api: Api): Promise<{ checks: CheckResult[]; profiles: SandboxProfile[]; type?: EndpointType }> {
+export async function checkController(c: Connection, api: Api): Promise<{ checks: CheckResult[]; pools: ExecutionPool[]; type?: EndpointType }> {
   const checks: CheckResult[] = [];
   const add = (id: string, label: string, status: CheckResult["status"], detail: string) => checks.push({ id, label, status, detail });
   const skipped = "Skipped: fix the previous check first.";
@@ -38,7 +38,7 @@ export async function checkController(c: Connection, api: Api): Promise<{ checks
     add("ca", "CA file", caProblem ? "fail" : "ok", caProblem ?? "The daemon can read the CA file.");
   }
   let type: EndpointType | undefined;
-  let known: SandboxProfile[] = [];
+  let known: ExecutionPool[] = [];
   if (url || tokenProblem || caProblem) {
     add("reach", "Endpoint reachable", "unknown", skipped);
     add("auth", "Token accepted", "unknown", skipped);
@@ -47,15 +47,15 @@ export async function checkController(c: Connection, api: Api): Promise<{ checks
       type = (await api.health(c)).type;
       add("reach", "Endpoint reachable", "ok", "The Gateway answered over verified HTTPS.");
       try {
-        known = await api.profiles(c);
-        add("auth", "Token accepted", "ok", `Discovered ${known.length} authorized profile${known.length === 1 ? "" : "s"}. Launch readiness requires separate Kubernetes storage, RBAC and admission checks.`);
+        known = await api.pools(c);
+        add("auth", "Token accepted", "ok", `Discovered ${known.length} authorized pool${known.length === 1 ? "" : "s"}. Launch readiness requires separate Kubernetes storage, RBAC and admission checks.`);
       } catch (e) {
-        add("auth", "Token accepted", "fail", e instanceof ControllerError && e.status === 401 ? "The endpoint rejected the token." : "The endpoint did not return authorized profiles.");
+        add("auth", "Token accepted", "fail", e instanceof ControllerError && e.status === 401 ? "The endpoint rejected the token." : "The endpoint did not return authorized pools.");
       }
     } catch (e) {
       add("reach", "Endpoint reachable", "fail", message(e));
       add("auth", "Token accepted", "unknown", skipped);
     }
   }
-  return { checks, profiles: known, ...(type ? { type } : {}) };
+  return { checks, pools: known, ...(type ? { type } : {}) };
 }

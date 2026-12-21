@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { runSafeGit } from "./safe-git.js";
 
 // Before daemon-side setup runs repository code in a new worktree, prove that the worktree holds exactly
-// the content of `commit`. Sandboxes of the same repository can write its objects (and commit-graph), so
+// the content of `commit`. Workspaces of the same repository can write its objects (and commit-graph), so
 // nothing Git reads from the object store is trusted: the commit and every tree under it are read once,
 // re-hashed here and parsed here, and the worktree's files are then hashed directly and compared with
 // those verified tree entries. Blobs are never read from the object store at all. Replace refs are
@@ -55,7 +55,7 @@ async function readVerified(git: VerifyGit, ids: string[], algorithm: "sha1" | "
   await git(["cat-file", "--batch"], { input: ids.join("\n") + "\n", onData: feed });
   if (failures.length || current || ids.some((id) => !objects.has(id))) {
     throw new Error(`Objects of the workspace's base don't match their IDs (${failures.slice(0, 3).join("; ") || "incomplete read"}). ` +
-      "A sandbox may have tampered with the repository's objects; setup did not run.");
+      "A workspace may have tampered with the repository's objects; setup did not run.");
   }
   return objects;
 }
@@ -241,7 +241,7 @@ export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, 
 }
 
 // The worktree's base must be a commit its origin publishes: refs and objects in the shared repository
-// are writable by sandboxes, the remote isn't. The commit is fetched by ID into a throwaway repository,
+// are writable by workspaces, the remote isn't. The commit is fetched by ID into a throwaway repository,
 // without trees or blobs (one small object), with the daemon's credentials; a remote that doesn't have
 // it, or doesn't let it be fetched, fails. Its content is then proven by verifyCheckout's re-hashing.
 export async function pinToOrigin({ sourceCheckout, commit, timeoutMs = 120_000, allowProtocols, expectedOrigin }:
@@ -267,11 +267,11 @@ export async function pinToOrigin({ sourceCheckout, commit, timeoutMs = 120_000,
   }
 }
 
-// Stronger than pinToOrigin: anyone who can push (a sandbox holding a push-capable key, or a fork on
+// Stronger than pinToOrigin: anyone who can push (a workspace holding a push-capable key, or a fork on
 // GitHub) can make a commit fetchable from origin. Here the base must be in the history of one of
 // `branches` on origin (default: origin's default branch), whose protection is then the trust anchor.
 // The history comes from a daemon-private, commit-only mirror (no trees or blobs), fetched only from
-// origin and never mounted in sandboxes; "*" in `branches` accepts any commit origin serves.
+// origin and never mounted in workspaces; "*" in `branches` accepts any commit origin serves.
 const mirrorLocks = new Map<string, Promise<unknown>>();
 export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, home = homedir(), timeoutMs = 300_000, allowProtocols, expectedOrigin }:
   { sourceCheckout: string; commit: string; branches?: readonly string[]; home?: string; timeoutMs?: number; allowProtocols?: readonly string[]; expectedOrigin?: string }) {
@@ -321,7 +321,7 @@ export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, hom
       if (onBranch) return name;
     }
     throw new Error(`The workspace's base ${commit} isn't in the history of origin's ${names.join(", ")}, so setup did not run ` +
-      "(a sandbox can push other commits). Base the workspace on that branch, or add its branch to the setup's base branches.");
+      "(a workspace can push other commits). Base the workspace on that branch, or add its branch to the setup's base branches.");
   });
   mirrorLocks.set(mirror, run);
   try { return await run; } finally { if (mirrorLocks.get(mirror) === run) mirrorLocks.delete(mirror); }

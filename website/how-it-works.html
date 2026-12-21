@@ -1,15 +1,15 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>How it works · Paseo Kubernetes Sandbox</title>
+<title>How it works · KubePools</title>
 <meta name="description" content="Launch wraps, pod lifecycle and limits.">
 <meta name="theme-color" content="#101615">
 <link rel="icon" href="assets/favicon.png" type="image/png"><link rel="apple-touch-icon" href="assets/favicon.png">
 <link rel="stylesheet" href="style.css">
 </head><body>
 <a class="skip" href="#content">Skip to content</a>
-<header class="site"><div class="inner"><a class="brand" href="index.html"><img src="assets/favicon.png" width="28" height="28" alt="">Kubernetes Sandbox</a>
-<nav aria-label="Main navigation"><a href="index.html">Home</a><a href="getting-started.html">Getting started</a><a href="reference.html">Reference</a><a href="how-it-works.html" aria-current="page">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-kubernetes-sandboxes" aria-label="GitHub repository" title="GitHub repository"><svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav></div></header>
+<header class="site"><div class="inner"><a class="brand" href="index.html"><img src="assets/favicon.png" width="28" height="28" alt="">KubePools</a>
+<nav aria-label="Main navigation"><a href="index.html">Home</a><a href="getting-started.html">Getting started</a><a href="reference.html">Reference</a><a href="how-it-works.html" aria-current="page">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-kubepools" aria-label="GitHub repository" title="GitHub repository"><svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav></div></header>
 <div class="doc">
 <aside class="sidebar"><details class="toc-mobile" open><summary>On this page</summary><nav aria-label="On this page">
     <a href="#launch">Launch hooks</a>
@@ -18,20 +18,21 @@
     <a href="#cleanup">Cleanup</a>
   </nav></details></aside>
 <main id="content">
+<p class="preview"><strong>Unreleased preview.</strong> Pool settings and new workspace names apply to the next release. For installed versions, follow the <a href="https://github.com/lerenn/paseo-kubepools/releases">documentation for your tag</a>.</p>
     <h1>How it works</h1>
     <h2 id="launch">Launch hooks</h2>
-    <p>Assigned workspaces show a Kubernetes icon and profile name beside the host in the Paseo sidebar, even when the pod is stopped. If profile discovery is unavailable, the badge shows the saved profile ID. The Kubernetes Sandbox Workspaces tab lists sandbox-assigned workspaces, including pending and stopped ones, with their titles, worktree paths, profiles, status, and actions. Scroll it horizontally on narrow screens.</p>
+    <p>Assigned workspaces show a Kubernetes icon and pool name beside the host in the Paseo sidebar, even when the pod is stopped. If pool discovery is unavailable, the badge shows the saved pool ID. The KubePools Workspaces tab lists pool-assigned workspaces, including pending and stopped ones, with their titles, worktree paths, pools, status, and actions. Scroll it horizontally on narrow screens.</p>
     <p>The <strong>Pods</strong> tab shows the workspace name and setup state when the Gateway can link the pod to a workspace on this host. Standby pods are waiting to be claimed. Workspaces with setup pending or failed appear separately while they have no linked pod.</p>
-    <p>When an opted-in workspace opens an agent or terminal or runs a command, the plugin asks the Gateway to prepare its sandbox. The Gateway checks the token and routes the saved profile to its controller over mutual TLS. The controller checks the backend principal and profile grant before starting or reusing a pod.</p>
+    <p>When an opted-in workspace opens an agent or terminal or runs a command, the plugin asks the Gateway to prepare its workspace. The Gateway checks the token and routes the saved pool to its controller over mutual TLS. The controller checks the backend principal and pool grant before starting or reusing a pod.</p>
     <h2 id="streaming">Command and terminal streaming</h2>
     <p>The launcher sends input and terminal size changes through the Gateway over HTTP/2. The controller bridges the stream to Kubernetes exec and returns standard output, standard error and the command's exit status. Interactive terminals use a remote TTY and return its combined output.</p>
     <h2 id="storage">Shared storage</h2>
-    <p>The worktree mounts at the same path in the daemon and sandbox. Linked worktrees also mount their common Git metadata. The pod can write to that storage, so profiles should have separate storage roots for daemons that should have separate file access.</p>
+    <p>The worktree mounts at the same path in the daemon and workspace. Linked worktrees also mount their common Git metadata. The pod can write to that storage, so pools should have separate storage roots for daemons that should have separate file access.</p>
     <h2 id="cleanup">Cleanup</h2>
-    <p>Archiving, opting out or explicitly stopping a workspace requests deletion of its pod. Idle timeout defaults to two hours. Active commands and open terminals keep a sandbox alive. Deleting the Helm release removes the controller's pods through Service ownership. Shared storage persists across pod deletion. Changing an active profile requires confirming a stop first. Processes and temporary files are lost when that pod is removed.</p>
+    <p>Archiving, opting out or explicitly stopping a workspace requests deletion of its pod. Idle timeout defaults to two hours. Active commands and open terminals keep a workspace alive. Deleting the Helm release removes the controller's pods through Service ownership. Shared storage persists across pod deletion. Changing an active pool requires confirming a stop first. Processes and temporary files are lost when that pod is removed.</p>
   </main>
 </div>
-<footer class="site"><div class="inner">Kubernetes Sandbox for <a href="https://paseo.sh">Paseo</a>. Source on <a href="https://github.com/lerenn/paseo-kubernetes-sandboxes">GitHub</a>.</div></footer>
+<footer class="site"><div class="inner">KubePools for <a href="https://paseo.sh">Paseo</a>. Source on <a href="https://github.com/lerenn/paseo-kubepools">GitHub</a>.</div></footer>
 <script>
 (function(){var d=document.querySelector('.toc-mobile'),q=matchMedia('(max-width: 52rem)');function f(){d.open=!q.matches}f();q.addEventListener('change',f);
 var l=[].slice.call(document.querySelectorAll('.sidebar nav a')),m={};l.forEach(function(a){m[a.hash.slice(1)]=a});

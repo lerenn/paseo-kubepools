@@ -1,10 +1,10 @@
-# Example claim for worktree storage shared by the daemon and sandbox pods.
+# Example claim for worktree storage shared by the daemon and workspace pods.
 # Select a ReadWriteMany storage class for your cluster.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: paseo-worktrees
-  namespace: paseo-sandboxes
+  namespace: paseo-kubepools
 spec:
   accessModes: [ReadWriteMany]
   resources:

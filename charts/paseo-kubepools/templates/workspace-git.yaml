@@ -1,0 +1,17 @@
+{{- if eq (include "kubepools.installationRole" .) "backend" }}
+{{- /* The system Git config workspaces with SSH keys use (internal/podspec): https://<host>/ goes over SSH. */ -}}
+{{- range $name, $pool := include "kubepools.workspacePools" . | fromJson }}
+{{- with $pool.ssh }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .gitConfigMap }}
+  labels:
+    app.kubernetes.io/name: paseo-pool-controller
+    app.kubernetes.io/instance: {{ include "kubepools.controllerName" $ }}
+data:
+  gitconfig: |
+{{ include "kubepools.gitConfig" .hosts | indent 4 }}
+{{- end }}
+{{- end }}
+{{- end }}

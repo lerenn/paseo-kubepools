@@ -1,4 +1,4 @@
-// Package backend serves the Sandbox API between a Gateway and its controller.
+// Package backend serves the Workspace API between a Gateway and its controller.
 package controller
 
 import (
@@ -21,8 +21,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
 const (
@@ -34,7 +34,7 @@ const (
 type Principal struct {
 	GatewayIdentity string   `json:"gatewayIdentity"`
 	TokenSHA256     string   `json:"tokenSha256"`
-	Profiles        []string `json:"profiles"`
+	Pools           []string `json:"pools"`
 	MountEditors    []string `json:"mountEditors"`
 }
 
@@ -60,7 +60,7 @@ type Request struct {
 	enrolled  bool
 	Principal string
 	Workspace string
-	Profile   string
+	Pool      string
 	Body      map[string]json.RawMessage
 	Identity  lifecycle.Identity
 	PodPort   string
@@ -68,7 +68,7 @@ type Request struct {
 
 type Operations interface {
 	Pods(context.Context, Request) (any, error)
-	Profiles(context.Context, Request) (any, error)
+	Pools(context.Context, Request) (any, error)
 	Mounts(context.Context, Request) (any, error)
 	SetMounts(context.Context, Request) (any, error)
 	PublishPool(context.Context, Request) (any, error)
@@ -95,8 +95,8 @@ var (
 	gatewayIdentity = regexp.MustCompile(`^[a-z0-9-]+(?:\.[a-z0-9-]+)+$`)
 	tokenHash       = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	token           = regexp.MustCompile(`^Bearer ([A-Za-z0-9_-]{43,256})$`)
-	profileMounts   = regexp.MustCompile(`^/v1/profiles/([a-z0-9-]{1,63})/mounts$`)
-	sandboxPath     = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec|/port-forward/([1-9][0-9]{0,4}))?$`)
+	poolMounts      = regexp.MustCompile(`^/v1/profiles/([a-z0-9-]{1,63})/mounts$`)
+	instancePath    = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec|/port-forward/([1-9][0-9]{0,4}))?$`)
 )
 
 func New(principals map[string]Principal, allowDirect bool, leader Leader, operations Operations) (*Handler, error) {
@@ -106,7 +106,7 @@ func New(principals map[string]Principal, allowDirect bool, leader Leader, opera
 	h := &Handler{principals: make(map[string]credentials), allowDirect: allowDirect, leader: leader, operations: operations}
 	seen := make(map[string]bool)
 	for name, grant := range principals {
-		if !principalName.MatchString(name) || len(grant.Profiles) == 0 ||
+		if !principalName.MatchString(name) || len(grant.Pools) == 0 ||
 			(grant.GatewayIdentity != "" && !gatewayIdentity.MatchString(grant.GatewayIdentity)) ||
 			(grant.GatewayIdentity == "" && grant.TokenSHA256 == "") {
 			return nil, errors.New("invalid controller principal")
@@ -119,9 +119,9 @@ func New(principals map[string]Principal, allowDirect bool, leader Leader, opera
 			seen[grant.TokenSHA256] = true
 			digest, _ = hex.DecodeString(grant.TokenSHA256)
 		}
-		for _, profile := range grant.MountEditors {
-			if !slices.Contains(grant.Profiles, profile) {
-				return nil, errors.New("mount editor profile must also be granted to the principal")
+		for _, pool := range grant.MountEditors {
+			if !slices.Contains(grant.Pools, pool) {
+				return nil, errors.New("mount editor pool must also be granted to the principal")
 			}
 		}
 		h.principals[name] = credentials{Principal: grant, digest: digest}
@@ -209,15 +209,15 @@ func report(w http.ResponseWriter, err error) {
 	var kubeError *leadership.APIError
 	if errors.As(err, &kubeError) {
 		if kubeError.AuthorizationDenied {
-			reject(w, http.StatusForbidden, "The controller lacks Kubernetes permission to manage sandbox pods. Ask the cluster administrator to check its Role and RoleBinding.")
+			reject(w, http.StatusForbidden, "The controller lacks Kubernetes permission to manage workspace pods. Ask the cluster administrator to check its Role and RoleBinding.")
 			return
 		}
 		if kubeError.Status == 403 || kubeError.Status == 422 {
-			reject(w, kubeError.Status, "Kubernetes rejected the sandbox pod request. Ask the cluster administrator to check admission policy, the pod configuration and controller permissions.")
+			reject(w, kubeError.Status, "Kubernetes rejected the workspace pod request. Ask the cluster administrator to check admission policy, the pod configuration and controller permissions.")
 			return
 		}
 	}
-	reject(w, http.StatusServiceUnavailable, "Sandbox operation failed. Check controller permissions and cluster availability.")
+	reject(w, http.StatusServiceUnavailable, "Workspace operation failed. Check controller permissions and cluster availability.")
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +237,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if versions := r.Header.Values(apiHeader); len(versions) != 0 && (len(versions) != 1 || versions[0] != "2") {
 		sendJSON(w, http.StatusConflict, map[string]any{
-			"error": "The Gateway speaks sandbox API " + strings.Join(versions, ", ") +
+			"error": "The Gateway speaks workspace API " + strings.Join(versions, ", ") +
 				", but this controller supports 2. Upgrade the Gateway, every backend and the Paseo plugin to the same release.",
 			"sandboxApi": map[string][]int{"supported": {2}},
 		})
@@ -287,7 +287,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if exec {
 		if r.ProtoMajor != 2 {
-			reject(w, http.StatusHTTPVersionNotSupported, "Sandbox streaming requires HTTP/2.")
+			reject(w, http.StatusHTTPVersionNotSupported, "Workspace streaming requires HTTP/2.")
 			return
 		}
 		operation := h.operations.Exec
@@ -310,7 +310,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		_ = controller.SetReadDeadline(time.Time{})
 		if err != nil || json.Unmarshal(body, &request.Body) != nil || request.Body == nil {
-			message := "Invalid shared-worktree request. Check the profile's volume paths."
+			message := "Invalid shared-worktree request. Check the pool's volume paths."
 			if request.Workspace == "" {
 				message = "Invalid mount request."
 				if path == "/v1/warm-pool" {
@@ -328,13 +328,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if path == "/v1/warm-pool" || request.Workspace != "" {
 			if value := request.Body["profile"]; len(bytes.TrimSpace(value)) != 0 {
-				_ = json.Unmarshal(value, &request.Profile)
+				_ = json.Unmarshal(value, &request.Pool)
 			}
 		}
 	}
-	if request.Profile != "" || r.Method == http.MethodPut && (path == "/v1/warm-pool" || request.Workspace != "") {
-		if !slices.Contains(h.principals[principal].Profiles, request.Profile) {
-			message := "Profile is unavailable for this credential."
+	if request.Pool != "" || r.Method == http.MethodPut && (path == "/v1/warm-pool" || request.Workspace != "") {
+		if !slices.Contains(h.principals[principal].Pools, request.Pool) {
+			message := "Pool is unavailable for this credential."
 			if path == "/v1/warm-pool" {
 				message = "Warm pool is unavailable for this credential."
 			}
@@ -357,12 +357,12 @@ func (h *Handler) route(method, path string, request *Request) (operation, int, 
 	case method == http.MethodGet && path == "/v1/pods":
 		return h.operations.Pods, http.StatusOK, false
 	case method == http.MethodGet && path == "/v1/profiles":
-		return h.operations.Profiles, http.StatusOK, false
+		return h.operations.Pools, http.StatusOK, false
 	case method == http.MethodPut && path == "/v1/warm-pool":
 		return h.operations.PublishPool, http.StatusOK, false
 	}
-	if match := profileMounts.FindStringSubmatch(path); match != nil {
-		request.Profile = match[1]
+	if match := poolMounts.FindStringSubmatch(path); match != nil {
+		request.Pool = match[1]
 		switch method {
 		case http.MethodGet:
 			return h.operations.Mounts, http.StatusOK, false
@@ -370,7 +370,7 @@ func (h *Handler) route(method, path string, request *Request) (operation, int, 
 			return h.operations.SetMounts, http.StatusOK, false
 		}
 	}
-	if match := sandboxPath.FindStringSubmatch(path); match != nil {
+	if match := instancePath.FindStringSubmatch(path); match != nil {
 		workspace, err := url.PathUnescape(match[1])
 		if err != nil || len(match[1]) > 2400 || workspace == "" || !utf8.ValidString(workspace) || strings.ContainsRune(workspace, 0) || len(utf16.Encode([]rune(workspace))) > 200 {
 			return nil, 0, false

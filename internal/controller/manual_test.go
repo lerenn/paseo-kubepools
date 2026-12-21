@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 type parkingLeader struct{ stubLeader }
@@ -27,22 +27,25 @@ func (*parkingLeader) ExecStarted(string) func()     { return func() {} }
 
 type parkingAPI struct {
 	*leadership.KubeClient
-	pod              *leadership.SandboxPod
+	pod              *leadership.WorkspacePod
 	claims           map[string]*leadership.VolumeClaim
 	creates, deletes int
 	reject, pending  bool
 }
 
-func (a *parkingAPI) GetSandbox(context.Context, string) (*leadership.SandboxPod, error) {
+func (a *parkingAPI) GetWorkspace(_ context.Context, name string) (*leadership.WorkspacePod, error) {
+	if a.pod != nil && a.pod.Metadata.Name != name {
+		return nil, nil
+	}
 	return a.pod, nil
 }
-func (a *parkingAPI) ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error) {
+func (a *parkingAPI) ListWorkspacePods(context.Context, string) ([]leadership.WorkspacePod, error) {
 	return nil, nil
 }
 func (a *parkingAPI) GetVolumeClaim(_ context.Context, name string) (*leadership.VolumeClaim, error) {
 	return a.claims[name], nil
 }
-func (a *parkingAPI) CreateSandbox(_ context.Context, obj any) (*leadership.SandboxPod, error) {
+func (a *parkingAPI) CreateWorkspace(_ context.Context, obj any) (*leadership.WorkspacePod, error) {
 	a.creates++
 	if a.reject {
 		return nil, &leadership.APIError{Status: 422}
@@ -50,7 +53,7 @@ func (a *parkingAPI) CreateSandbox(_ context.Context, obj any) (*leadership.Sand
 	if a.pod != nil {
 		return nil, leadership.ErrConflict
 	}
-	var p leadership.SandboxPod
+	var p leadership.WorkspacePod
 	if err := json.Unmarshal(wireJSON(obj), &p); err != nil {
 		return nil, err
 	}
@@ -67,7 +70,7 @@ func (a *parkingAPI) CreateSandbox(_ context.Context, obj any) (*leadership.Sand
 	a.pod = &p
 	return &p, nil
 }
-func (a *parkingAPI) DeleteSandbox(_ context.Context, p *leadership.SandboxPod, rv bool) error {
+func (a *parkingAPI) DeleteWorkspace(_ context.Context, p *leadership.WorkspacePod, rv bool) error {
 	if !rv || p.Metadata.UID != a.pod.Metadata.UID || p.Metadata.ResourceVersion != a.pod.Metadata.ResourceVersion {
 		return leadership.ErrConflict
 	}
@@ -76,7 +79,7 @@ func (a *parkingAPI) DeleteSandbox(_ context.Context, p *leadership.SandboxPod, 
 	a.deletes++
 	return nil
 }
-func (a *parkingAPI) RemoveSandboxFinalizer(_ context.Context, p *leadership.SandboxPod, f string) error {
+func (a *parkingAPI) RemoveWorkspaceFinalizer(_ context.Context, p *leadership.WorkspacePod, f string) error {
 	if f != sessionstorage.Finalizer || a.pod != p {
 		return errors.New("incorrect retirement")
 	}
@@ -84,7 +87,7 @@ func (a *parkingAPI) RemoveSandboxFinalizer(_ context.Context, p *leadership.San
 	return nil
 }
 
-const parkingProfile = `{
+const parkingPool = `{
  "image":"sandbox:test","warmPoolCount":1,
  "worktree":{"claimName":"trees","basePath":"/workspace","subPath":"projects","pathDepth":1},
  "container":{"securityContext":{"runAsUser":1000,"runAsGroup":1000},
@@ -102,7 +105,7 @@ type manualFixture struct {
 	h          *Handler
 }
 
-func newManual(t *testing.T, profile string) *manualFixture {
+func newManual(t *testing.T, pool string) *manualFixture {
 	t.Helper()
 	root := t.TempDir()
 	if err := os.Chmod(root, os.ModeSetgid|0700); err != nil {
@@ -116,7 +119,7 @@ func newManual(t *testing.T, profile string) *manualFixture {
 		t.Fatal(err)
 	}
 	owner := leadership.Metadata{Name: "controller", UID: "service"}
-	profiles, _, err := loadProfiles(map[string]json.RawMessage{"tools": json.RawMessage(profile)}, owner, "")
+	pools, _, err := loadPools(map[string]json.RawMessage{"tools": json.RawMessage(pool)}, owner, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +131,7 @@ func newManual(t *testing.T, profile string) *manualFixture {
 		api.claims[claim] = q
 	}
 	leader := &parkingLeader{stubLeader{accept: true}}
-	c := &Controller{client: api, store: s, profiles: profiles, leader: leader, principals: map[string]Principal{"worker": {Profiles: []string{"tools"}, GatewayIdentity: "client.example.test"}}, activity: map[string]activityEntry{}, replacements: newReplacementQueue(s), crashes: newCrashTracker(time.Now)}
+	c := &Controller{client: api, store: s, pools: pools, leader: leader, principals: map[string]Principal{"worker": {Pools: []string{"tools"}, GatewayIdentity: "client.example.test"}}, activity: map[string]activityEntry{}, replacements: newReplacementQueue(s), crashes: newCrashTracker(time.Now)}
 	c.writers = writerManager{serviceName: owner.Name, serviceUID: owner.UID, client: api, slots: s, locks: &c.locks}
 	c.warm = &warmPool{client: api, controller: c}
 	h, err := New(c.principals, false, leader, c)
@@ -139,7 +142,7 @@ func newManual(t *testing.T, profile string) *manualFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := Request{enrolled: true, Principal: "worker", Profile: "tools", Workspace: "gw-" + strings.Repeat("b", 64), Body: map[string]json.RawMessage{"root": wireJSON("/workspace/demo"), "git": wireJSON(map[string]string{"layout": "none"})}}
+	call := Request{enrolled: true, Principal: "worker", Pool: "tools", Workspace: "gw-" + strings.Repeat("b", 64), Body: map[string]json.RawMessage{"root": wireJSON("/workspace/demo"), "git": wireJSON(map[string]string{"layout": "none"})}}
 	return &manualFixture{c, api, call, c.workspaceName(call), root, h}
 }
 
@@ -175,7 +178,7 @@ func (f *manualFixture) park(t *testing.T) {
 	}
 	f.retire(t, p)
 }
-func (f *manualFixture) retire(t *testing.T, p *leadership.SandboxPod) {
+func (f *manualFixture) retire(t *testing.T, p *leadership.WorkspacePod) {
 	t.Helper()
 	f.terminate(t, p)
 	if !f.status(t, "").CanRequeue {
@@ -183,7 +186,7 @@ func (f *manualFixture) retire(t *testing.T, p *leadership.SandboxPod) {
 	}
 }
 
-func (f *manualFixture) terminate(t *testing.T, p *leadership.SandboxPod) {
+func (f *manualFixture) terminate(t *testing.T, p *leadership.WorkspacePod) {
 	t.Helper()
 	if err := f.c.writers.retireCandidate(t.Context(), p); err != nil || f.api.pod == nil {
 		t.Fatal("premature retirement")
@@ -200,7 +203,7 @@ func (f *manualFixture) terminate(t *testing.T, p *leadership.SandboxPod) {
 func TestManualStorageCycle(t *testing.T) {
 	for _, name := range []string{"transient", "arbitrary-name"} {
 		t.Run(name, func(t *testing.T) {
-			f := newManual(t, strings.ReplaceAll(parkingProfile, "transient", name))
+			f := newManual(t, strings.ReplaceAll(parkingPool, "transient", name))
 			if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 				t.Fatal(err)
 			}
@@ -234,7 +237,7 @@ func TestManualStorageCycle(t *testing.T) {
 			if err := f.h.parking.Apply(t.Context(), "worker", f.name, parking.Operation{Action: "park", ID: "pause", ExpectedRevision: f.status(t, "").Revision}); err == nil {
 				t.Fatal("operation replay")
 			}
-			for _, p := range []*leadership.SandboxPod{before, f.api.pod} {
+			for _, p := range []*leadership.WorkspacePod{before, f.api.pod} {
 				kinds := map[string]string{}
 				for _, raw := range p.Spec.Volumes {
 					v, e := classify(raw)
@@ -254,7 +257,7 @@ func TestManualStorageCycle(t *testing.T) {
 func TestManualRestoreRefusals(t *testing.T) {
 	for _, cause := range []string{"changed-claim", "changed-volume", "create", "canceled"} {
 		t.Run(cause, func(t *testing.T) {
-			f := newManual(t, parkingProfile)
+			f := newManual(t, parkingPool)
 			if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 				t.Fatal(err)
 			}
@@ -293,6 +296,6 @@ func TestManualRestoreRefusals(t *testing.T) {
 		})
 	}
 }
-func (*parkingAPI) CreateEvent(context.Context, *leadership.SandboxPod, string, string, string, string) error {
+func (*parkingAPI) CreateEvent(context.Context, *leadership.WorkspacePod, string, string, string, string) error {
 	return nil
 }

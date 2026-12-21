@@ -2,13 +2,14 @@ package gateway
 
 import (
 	"encoding/json"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"net/http"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf16"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 var inventoryReservationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -41,7 +42,7 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 			route, ok := principal.Route(record.Alias)
 			if ok && route.Record == record {
 				workspaces[route.Backend] = append(workspaces[route.Backend], workspaceRoute{
-					id, strings.TrimPrefix(SandboxPath(key, route.Alias), "/v1/sandboxes/"), route,
+					id, strings.TrimPrefix(WorkspacePath(key, route.Alias), "/v1/sandboxes/"), route,
 				})
 			}
 		}
@@ -82,19 +83,20 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 		slots := make(map[string]workspaceRoute)
 		if result.instance != "" {
 			for _, workspace := range workspaces[result.backend] {
-				slot := podspec.SandboxName(workspace.route.Principal, workspace.backendWorkspace, result.instance)
-				slots[slot] = workspace
+				slot := podspec.WorkspaceName(workspace.route.Principal, workspace.backendWorkspace, result.instance)
+				_, legacy := workspaceid.Pair(slot)
+				slots[slot], slots[legacy] = workspace, workspace
 			}
 		}
 		for _, pod := range result.pods {
-			profile, _ := stringField(pod, "profile")
+			pool, _ := stringField(pod, "profile")
 			privileged, valid := boolField(pod, "privileged")
 			if !valid {
 				continue
 			}
 			allowed := routes[result.backend]
 			index := slices.IndexFunc(allowed, func(route Route) bool {
-				return route.Profile == profile && route.Privileged == privileged
+				return route.Pool == pool && route.Privileged == privileged
 			})
 			if index < 0 {
 				continue
@@ -108,7 +110,7 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 			slot, _ := stringField(pod, "workspaceSlot")
 			warm, known := boolField(pod, "warmPool")
 			if workspace, found := slots[slot]; found && known && !warm &&
-				workspace.route.Profile == profile && workspace.route.Privileged == privileged {
+				workspace.route.Pool == pool && workspace.route.Privileged == privileged {
 				row["profile"] = quoted(workspace.route.Alias)
 				row["workspaceId"] = quoted(workspace.id)
 			}

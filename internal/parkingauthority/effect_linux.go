@@ -6,7 +6,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 // A permit is scoped to one synchronous effect. Check again after blocking

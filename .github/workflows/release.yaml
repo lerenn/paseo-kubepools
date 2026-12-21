@@ -64,8 +64,8 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          helm package charts/paseo-sandboxes --destination "$RUNNER_TEMP"
-          output=$(helm push "$RUNNER_TEMP/paseo-sandbox-controller-${RELEASE_TAG#v}.tgz" "oci://$IMAGE/charts" 2>&1)
+          helm package charts/paseo-kubepools --destination "$RUNNER_TEMP"
+          output=$(helm push "$RUNNER_TEMP/paseo-kubepools-${RELEASE_TAG#v}.tgz" "oci://$IMAGE/charts" 2>&1)
           printf '%s\n' "$output"
           digest=$(printf '%s\n' "$output" | sed -n 's/^Digest: //p')
           test -n "$digest"
@@ -82,7 +82,7 @@ jobs:
             const fs = require('node:fs');
             const path = require('node:path');
             const tag = process.env.RELEASE_TAG;
-            const name = `paseo-sandbox-controller-${tag.slice(1)}.tgz`;
+            const name = `paseo-kubepools-${tag.slice(1)}.tgz`;
             const releaseId = process.env.DRAFT_ID ? Number(process.env.DRAFT_ID) :
               (await github.rest.repos.createRelease({
                 ...context.repo, tag_name: tag, name: tag, target_commitish: context.sha,

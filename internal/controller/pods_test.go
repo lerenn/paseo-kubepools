@@ -6,18 +6,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
-	makePod := func(name, principal, profile, owner string) leadership.SandboxPod {
-		var pod leadership.SandboxPod
+	makePod := func(name, principal, pool, owner string) leadership.WorkspacePod {
+		var pod leadership.WorkspacePod
 		pod.Metadata.Name = name
 		pod.Metadata.Namespace = "sandboxes"
 		pod.Metadata.Labels = map[string]string{
 			managedLabel: managedBy, instanceLabel: "instance", principalLabel: principal,
 		}
-		pod.Metadata.Annotations = map[string]string{profileAnnotation: profile}
+		pod.Metadata.Annotations = map[string]string{poolAnnotation: pool}
 		pod.Metadata.Owners = []leadership.Owner{{UID: owner}}
 		return pod
 	}
@@ -39,7 +39,7 @@ func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
 	claimed.Metadata.CreationTimestamp = &now
 	terminated := makePod("terminated", "paseo", "standard", "owner")
 	terminated.Status.Phase = "Failed"
-	client := &stubSandboxClient{items: []leadership.SandboxPod{
+	client := &stubSandboxClient{items: []leadership.WorkspacePod{
 		warm, claimed, terminating, terminated,
 		makePod("foreign-principal", "other", "standard", "owner"),
 		makePod("foreign-owner", "paseo", "standard", "other"),
@@ -47,8 +47,8 @@ func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
 	}}
 	controller := Controller{
 		writers:    writerManager{serviceName: "instance", serviceUID: "owner", client: client},
-		profiles:   map[string]controllerProfile{"standard": {}, "docker": {docker: true}},
-		principals: map[string]Principal{"paseo": {Profiles: []string{"standard"}}},
+		pools:      map[string]controllerPool{"standard": {}, "docker": {docker: true}},
+		principals: map[string]Principal{"paseo": {Pools: []string{"standard"}}},
 	}
 	value, err := controller.Pods(context.Background(), Request{Principal: "paseo"})
 	if err != nil {

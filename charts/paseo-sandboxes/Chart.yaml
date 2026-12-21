@@ -1,6 +1,0 @@
-apiVersion: v2
-name: paseo-sandbox-controller
-description: Controller for Paseo shared-worktree sandboxes
-type: application
-version: 0.9.32
-appVersion: "0.9.32"

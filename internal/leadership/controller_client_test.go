@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestClaimSandboxPreservesAnnotations(t *testing.T) {
+func TestClaimWorkspacePreservesAnnotations(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPatch || r.URL.Path != "/api/v1/namespaces/test/pods/warm" ||
 			r.Header.Get("Content-Type") != "application/merge-patch+json" || r.Header.Get("Authorization") != "Bearer projected-token" {
@@ -39,15 +39,15 @@ func TestClaimSandboxPreservesAnnotations(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &KubeClient{origin: server.URL, namespace: "test", tokenFile: tokenPath, http: server.Client()}
-	pod := &SandboxPod{}
+	pod := &WorkspacePod{}
 	pod.Metadata.Metadata = Metadata{Name: "warm", UID: "uid-1", ResourceVersion: "rv-1"}
-	got, err := client.ClaimSandbox(context.Background(), pod, map[string]string{"paseo.dev/assignment": "workspace"}, nil)
+	got, err := client.ClaimWorkspace(context.Background(), pod, map[string]string{"paseo.dev/assignment": "workspace"}, nil)
 	if err != nil || got.Metadata.Annotations["paseo.dev/git-layout"] != "linked" {
 		t.Fatalf("claim = %+v, %v", got, err)
 	}
 }
 
-func TestListSandboxPodsRetriesOversizedContinuationPage(t *testing.T) {
+func TestListWorkspacePodsRetriesOversizedContinuationPage(t *testing.T) {
 	oversized := []byte(`{"items":[{"metadata":{"annotations":{"large":"` +
 		strings.Repeat("x", maxAPIResponseBytes) + `"}}}]}`)
 	type request struct{ limit, cursor string }
@@ -78,7 +78,7 @@ func TestListSandboxPodsRetriesOversizedContinuationPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &KubeClient{origin: server.URL, namespace: "test", tokenFile: tokenPath, http: server.Client()}
-	pods, err := client.ListSandboxPods(context.Background(), "profile=standard")
+	pods, err := client.ListWorkspacePods(context.Background(), "profile=standard")
 	if err != nil {
 		t.Fatal(err)
 	}

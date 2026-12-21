@@ -85,7 +85,7 @@ test("a reserved checkout prepares and retires nested submodule worktrees withou
       warmSetup: async () => ({ key: "fixture", origin, destinations: new Map() }),
       verifyOrigin: async () => "main",
     });
-    const reservation = await store.prepare("project", main, "main", { connectionId: "lab", profile: "docker" });
+    const reservation = await store.prepare("project", main, "main", { connectionId: "demo", profile: "docker" });
     assert.ok(reservation);
     assert.deepEqual(reservation.submodules?.map(({ module }) => module), ["sub", "sub/modules/nest"]);
     await store.retire(reservation.id);

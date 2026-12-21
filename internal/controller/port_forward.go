@@ -24,18 +24,18 @@ func (c *Controller) PortForward(w http.ResponseWriter, r *http.Request, call Re
 	}
 	unlock = sync.OnceFunc(unlock)
 	defer unlock()
-	pod, err := c.find(setup, call.Principal, name)
+	name, pod, err := c.find(setup, call.Principal, name)
 	if err != nil {
 		return err
 	}
 	if status := podStatus(pod); status == nil || !status.Ready || status.Deleting {
-		return &Refusal{Status: http.StatusConflict, Message: "Sandbox is not ready."}
+		return &Refusal{Status: http.StatusConflict, Message: "Workspace is not ready."}
 	}
-	profileName := pod.Metadata.Annotations[profileAnnotation]
-	profile, ok := c.profile(call.Principal, profileName)
-	if !ok || r.Header.Get("X-Paseo-Sandbox-Profile") != profileName ||
-		r.Header.Get("X-Paseo-Sandbox-Privileged") != fmt.Sprint(profile.docker) {
-		return &Refusal{Status: http.StatusForbidden, Message: "Sandbox profile access is unavailable."}
+	poolName := pod.Metadata.Annotations[poolAnnotation]
+	pool, ok := c.pool(call.Principal, poolName)
+	if !ok || r.Header.Get("X-Paseo-Sandbox-Profile") != poolName ||
+		r.Header.Get("X-Paseo-Sandbox-Privileged") != fmt.Sprint(pool.docker) {
+		return &Refusal{Status: http.StatusForbidden, Message: "Pool access is unavailable."}
 	}
 
 	conn, err := c.client.OpenPortForward(setup, pod.Metadata.Name)

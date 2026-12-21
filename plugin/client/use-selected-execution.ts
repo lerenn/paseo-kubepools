@@ -27,9 +27,9 @@ export function useSelectedExecution(hostId: string, selected: Selection | undef
 
   if (selected === "local") return { value: { id: "local", label: "Local" }, discover, data };
   if (!selected) return { value: null, discover, data };
-  const profile = data?.connectionId === selected.connectionId
-    ? data.profiles.find(({ id }) => id === selected.profile)
+  const pool = data?.connectionId === selected.connectionId
+    ? data.pools.find(({ id }) => id === selected.pool)
     : undefined;
-  const label = profile?.label ?? (selected.profile === "docker" ? "Pod (+ Docker)" : selected.profile === "standard" ? "Pod" : selected.profile);
-  return { value: { id: `profile:${selected.profile}`, label }, discover, data };
+  const label = pool?.label ?? (selected.pool === "docker" ? "Pod (+ Docker)" : selected.pool === "standard" ? "Pod" : selected.pool);
+  return { value: { id: `profile:${selected.pool}`, label }, discover, data };
 }

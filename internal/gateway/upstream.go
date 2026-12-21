@@ -11,15 +11,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/tlsfiles"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/tlsfiles"
 )
 
 const (
-	sandboxAPIHeader          = "X-Paseo-Sandbox-Api"
-	sandboxAPISupportedHeader = "X-Paseo-Sandbox-Api-Supported"
-	backendPrincipalHeader    = "X-Paseo-Backend-Principal"
-	initialSandboxAPI         = "2"
+	workspaceAPIHeader          = "X-Paseo-Sandbox-Api"
+	workspaceAPISupportedHeader = "X-Paseo-Sandbox-Api-Supported"
+	backendPrincipalHeader      = "X-Paseo-Backend-Principal"
+	initialWorkspaceAPI         = "2"
 )
 
 // Upstream owns the outbound mTLS configuration. Each call loads current
@@ -58,7 +58,7 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 		req.Header.Set("X-Paseo-Parking-Target", route.parkingTarget)
 	}
 	lifecycle.Forward(ctx, req.Header)
-	req.Header.Set(sandboxAPIHeader, initialSandboxAPI)
+	req.Header.Set(workspaceAPIHeader, initialWorkspaceAPI)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -67,7 +67,7 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 		req.GetBody = nil
 	}
 	if contentType == "application/octet-stream" || strings.HasPrefix(path, "/v1/parking/") {
-		req.Header.Set("X-Paseo-Sandbox-Profile", route.Profile)
+		req.Header.Set("X-Paseo-Sandbox-Profile", route.Pool)
 		if route.Privileged {
 			req.Header.Set("X-Paseo-Sandbox-Privileged", "true")
 		} else {
@@ -136,17 +136,17 @@ func (b *upstreamBody) Close() error {
 }
 
 func controllerSupportsAPI(response *http.Response) bool {
-	echoed := response.Header.Values(sandboxAPIHeader)
+	echoed := response.Header.Values(workspaceAPIHeader)
 	if response.StatusCode != http.StatusConflict && len(echoed) > 0 &&
-		(len(echoed) != 1 || echoed[0] != initialSandboxAPI) {
+		(len(echoed) != 1 || echoed[0] != initialWorkspaceAPI) {
 		return false
 	}
-	supported := response.Header.Values(sandboxAPISupportedHeader)
+	supported := response.Header.Values(workspaceAPISupportedHeader)
 	if len(supported) == 0 {
 		return true // Legacy peer, which uses level 2.
 	}
 	for _, part := range strings.Split(strings.Join(supported, ","), ",") {
-		if strings.TrimSpace(part) == initialSandboxAPI {
+		if strings.TrimSpace(part) == initialWorkspaceAPI {
 			return true
 		}
 	}

@@ -1,4 +1,4 @@
-// Package lifecycle writes bounded sandbox incident records to the component's
+// Package lifecycle writes bounded workspace incident records to the component's
 // existing log stream. Callers must never pass diagnostic messages as fields.
 package lifecycle
 
@@ -23,10 +23,10 @@ const (
 )
 
 var (
-	digest      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	reservation = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	uuid        = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	sandboxName = regexp.MustCompile(`^sbx-[0-9a-f]{24,48}$`)
+	digest       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reservation  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	uuid         = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	instanceName = regexp.MustCompile(`^(sbx|workspace)-[0-9a-f]{32}$`)
 )
 
 type Identity struct {
@@ -60,7 +60,7 @@ func (id Identity) Sanitized() Identity {
 	return Identity{
 		WorkspaceKey: valid(digest, id.WorkspaceKey), LaunchID: valid(uuid, id.LaunchID),
 		ReservationID: valid(reservation, id.ReservationID), PodUID: valid(uuid, id.PodUID),
-		ExecID: valid(reservation, id.ExecID), Sandbox: valid(sandboxName, id.Sandbox),
+		ExecID: valid(reservation, id.ExecID), Sandbox: valid(instanceName, id.Sandbox),
 	}
 }
 

@@ -8,7 +8,7 @@
 //   6. checks the same Claude and Codex session IDs are back at the harness paths, and that the
 //      replenished warm pod's private slot holds nothing from the workspace.
 // The repository and its linked worktrees are real Git metadata, laid out as the plugin prepares and
-// parks them, and every sandbox is checked to be unable to write the Git paths that would run code as
+// parks them, and every workspace is checked to be unable to write the Git paths that would run code as
 // the daemon, while commit, fetch and gc keep working.
 // E2E_FIXTURE_PREFIX isolates namespaces and shared paths when reusing a disposable kind cluster.
 // Usage: node e2e-warm-session.mjs <kubeconfig> <kind node container> <controller image>
@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { sandboxName } from "./sandbox-fixtures.mjs";
+import { workspaceName } from "./workspace-fixtures.mjs";
 
 const [kubeconfig, node, controllerImage] = process.argv.slice(2);
 const upgradedVersion = "999.0.0";
@@ -34,10 +34,10 @@ const runtime = process.env.CONTAINER_RUNTIME ?? "docker";
 const fixturePrefix = process.env.E2E_FIXTURE_PREFIX ?? "";
 assert.match(fixturePrefix, /^(?:[a-z][a-z0-9-]{0,18}[a-z0-9]|[a-z])?$/);
 const namespaceFor = (role) => fixturePrefix ? `${fixturePrefix}-${role}` : role;
-const backendService = (namespace) => `${fixturePrefix ? namespace.slice(fixturePrefix.length + 1) : namespace}-sandbox-controller`;
+const backendService = (namespace) => `${fixturePrefix ? namespace.slice(fixturePrefix.length + 1) : namespace}-pool-controller`;
 const fixtureStorage = fixturePrefix ? `/e2e/${fixturePrefix}` : "/e2e";
-const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
-// Debian with Git, ssh and bash, and a paseo user (UID 1000, home /home/paseo) as sandbox images have,
+const chart = fileURLToPath(new URL("../../charts/paseo-kubepools", import.meta.url));
+// Debian with Git, ssh and bash, and a paseo user (UID 1000, home /home/paseo) as workspace images have,
 // since ssh finds ~/.ssh through the user's passwd entry: .github/e2e/workspace.Dockerfile.
 const workspaceImage = process.env.E2E_WORKSPACE_IMAGE ?? "paseo-e2e-workspace:1";
 const dockerImage = process.env.E2E_DOCKER_IMAGE ?? "docker:28.5.2-dind";
@@ -95,7 +95,7 @@ function certificates(namespace, service) {
 }
 
 // A stand-in for the daemon's private /mcp/agents route: HTTPS with its own CA, answering 401 without
-// credentials, as Paseo does, and echoing the credentials otherwise. Every sandbox relays to it.
+// credentials, as Paseo does, and echoing the credentials otherwise. Every workspace relays to it.
 const mcp = { namespace: namespaceFor("mcp"), service: "mcp-mock" };
 function mcpUpstream() {
   const dir = join(work, "mcp");
@@ -156,7 +156,7 @@ function storage(namespace) {
 
 async function install(id, port) {
   const namespace = namespaceFor(id);
-  const service = `${id}-sandbox-controller`;
+  const service = `${id}-pool-controller`;
   kubectl("create", "namespace", namespace);
   if (id === "docker") kubectl("label", "namespace", namespace, "pod-security.kubernetes.io/enforce=privileged");
   storage(namespace);
@@ -173,21 +173,21 @@ async function install(id, port) {
       gatewayClientCASecretName: "client-ca",
       allowDirectMigration: true,
       sessionStorage: { claimName: "sessions", accessMode: "ReadWriteMany", claudeConfigDir: `${home}/.claude`, codexConfigDir: `${home}/.codex` },
-      // Sandbox-wide settings, shared by both backends; each profile adds only what differs.
-      sandbox: {
+      // Pool-wide settings, shared by both backends; each pool adds only what differs.
+      poolDefaults: {
         mcpRelay: { upstreamURL: relay.upstreamURL, caSecretName: "mcp-ca" },
         worktree: { claimName: "worktrees", basePath: worktrees, subPath: "worktrees", pathDepth: 2 },
         repository: { claimName: "repositories", basePath: "/home/paseo/src", subPath: "src" },
         warmPoolCount: 1,
         idleMinutes: 0,
         container: { securityContext: security },
-        // The daemon's home, with its SSH keys (sandbox.ssh is on by default; these hosts go over SSH).
+        // The daemon's home, with its SSH keys (poolDefaults.ssh is on by default; these hosts go over SSH).
         sharedHome: { claimName: "home", mounts: [{ subPath: ".e2e-marker", mountPath: "/home/paseo/.e2e-marker", access: "ro" }] },
         ssh: { hosts: [sshServer.host, sshServer.alias] },
       },
-      profile: {
+      pool: {
         id,
-        description: `E2E ${id} sandbox`,
+        description: `E2E ${id} workspace`,
         // A limit the crash-recovery step can exceed.
         container: { resources: { limits: { memory: "256Mi" } } },
         ...(id === "docker" && {
@@ -195,7 +195,7 @@ async function install(id, port) {
           podSpec: { securityContext: { supplementalGroups: [1000] } },
         }),
       },
-      principals: { e2e: { tokenSha256: createHash("sha256").update(token).digest("hex"), profiles: [id] } },
+      principals: { e2e: { tokenSha256: createHash("sha256").update(token).digest("hex"), pools: [id] } },
     },
   };
   run("helm", ["--kubeconfig", kubeconfig, "install", id, chart, "-n", namespace, "-f", "-"], { input: JSON.stringify(values) });
@@ -325,7 +325,7 @@ async function scenario(id, port) {
   }
 }
 
-// Real Git metadata at the paths the daemon and the sandboxes share, made as UID 1000 by a helper pod
+// Real Git metadata at the paths the daemon and the workspaces share, made as UID 1000 by a helper pod
 // that mounts the storage where the daemon would.
 const gitHelper = { namespace: namespaceFor("e2e-git"), name: "git" };
 const git = (script) => run("kubectl", ["--kubeconfig", kubeconfig, "-n", gitHelper.namespace, "exec", gitHelper.name, "--",
@@ -355,7 +355,7 @@ async function gitFixture() {
     echo source-checkout > marker
     printf 'README\\n' > .gitignore
     git add -A && git commit -qm init
-    # A remote the sandbox can fetch from, inside the read-only source checkout.
+    # A remote the workspace can fetch from, inside the read-only source checkout.
     git clone -q --bare . .remote.git && echo .remote.git >> .git/info/exclude
     git remote add origin ${gitDir.slice(0, -5)}/.remote.git && git fetch -q origin
     # What the plugin creates before a launch, so the kubelet never creates them as root.
@@ -370,7 +370,7 @@ function preparedCheckout(name) {
 }
 const unpark = (name) => git(`mv .git/paseo-sandbox-reserved/${name} .git/worktrees/${name}`);
 
-// From inside the sandbox: the Git directory is read-only except objects, refs, logs and the
+// From inside the workspace: the Git directory is read-only except objects, refs, logs and the
 // workspace's own admin directory, other worktrees' metadata never reaches the daemon's disk, and
 // ordinary Git work (commit, fetch, branch, status) still succeeds.
 async function gitChecks(id, port, root, name) {
@@ -392,19 +392,19 @@ async function gitChecks(id, port, root, name) {
     ln -s /tmp/x ${gitDir}/worktrees/${name}/logs/${planted} 2>/dev/null
     git config core.hooksPath /tmp 2>/dev/null && echo "config-writable"
     echo change >> README && git add -f README &&
-      git -c user.email=s@example.invalid -c user.name=s commit -qm sandbox && echo committed
+      git -c user.email=s@example.invalid -c user.name=s commit -qm workspace && echo committed
     git fetch -q origin && echo fetched
-    git branch "sandbox-$(date +%s%N)" && echo branched
+    git branch "work-$(date +%s%N)" && echo branched
     git status --porcelain >/dev/null && echo status-ok
     [ "$(git config --get gc.auto)" = 0 ] && [ "$(git config --get maintenance.auto)" = false ] && echo auto-gc-off`);
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok", "auto-gc-off"],
-    `${id}: the sandbox can't write the Git directory and can still commit, fetch and branch`);
+    `${id}: the workspace can't write the Git directory and can still commit, fetch and branch`);
   // Other worktrees' admin directories are a pod-local directory: nothing planted there reaches the daemon.
   // Reflogs are pod-local too: a symlink planted there never reaches the daemon's Git.
   assert.equal(git(`for p in .git/worktrees/${planted} .git/logs/${planted} .git/worktrees/${name}/logs/${planted}; do
     test -e "$p" -o -L "$p" && echo "present $p"; done; echo checked`), "checked");
-  console.log(`${id}: sandbox Git metadata protected; commit, fetch and branch work`);
+  console.log(`${id}: workspace Git metadata protected; commit, fetch and branch work`);
 }
 
 // An SSH Git server in the cluster, reachable under two names. The daemon's known_hosts lists only the
@@ -463,7 +463,7 @@ function sshFixture() {
   kubectl("-n", sshServer.namespace, "rollout", "status", "deployment/git-ssh", "--timeout=300s");
 }
 
-// From inside the sandbox: the daemon's key is mounted read-only, Git reaches an https:// remote of a
+// From inside the workspace: the daemon's key is mounted read-only, Git reaches an https:// remote of a
 // configured host over SSH with it, and a host missing from known_hosts is refused. The Docker sidecar
 // never sees the keys.
 async function sshChecks(id, port, root, dockerPod) {
@@ -494,7 +494,7 @@ async function steps(id, port, stops) {
   const ssh = ["id_ed25519", "id_ed25519.pub", "known_hosts"];
   const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations, ssh })
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
-  // How each launch started the sandbox, as the controller reports it to the daemon.
+  // How each launch started the workspace, as the controller reports it to the daemon.
   const starts = [];
   const workspaceKey = createHash("sha256").update("ws").digest("hex");
   let launchId = crypto.randomUUID();
@@ -527,9 +527,9 @@ async function steps(id, port, stops) {
   assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
   // A retried PUT after a client timeout carries no start, so look for the warm claim among the reports.
   assert.deepEqual(starts.filter((start) => start.warm), [{ warm: true }], "the launch reports the warm claim");
-  const service = `${id}-sandbox-controller`;
-  const sandbox = sandboxName("e2e", "ws", service);
-  assert.equal(claimed.metadata.labels["paseo.dev/assignment"], sandbox);
+  const service = `${id}-pool-controller`;
+  const workspace = workspaceName("e2e", "ws", service);
+  assert.equal(claimed.metadata.labels["paseo.dev/assignment"], workspace);
   assert.equal(claimed.metadata.annotations["paseo.dev/lifecycle-workspace"], workspaceKey);
   assert.equal(claimed.metadata.annotations["paseo.dev/lifecycle-launch"], launchId);
   const lifecycleLogs = () => kubectl("-n", namespace, "logs", `deployment/${service}`, "-c", "controller").split("\n")
@@ -564,8 +564,8 @@ async function steps(id, port, stops) {
     readlink ${home}/.claude/projects ${home}/.codex/sessions`);
   assert.equal(write.code, 0, write.stderr);
   assert.match(write.stdout, new RegExp(`^${first.id}$`, "m"));
-  assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/claude/projects$`, "m"));
-  assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/codex/sessions$`, "m"));
+  assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${workspace}/claude/projects$`, "m"));
+  assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${workspace}/codex/sessions$`, "m"));
   const canary = `private-lifecycle-command-${crypto.randomUUID()}`;
   const nonzero = await exec(port, "ws", first.root, `echo ${canary}; exit 17`, { LIFECYCLE_CANARY: canary });
   assert.equal(nonzero.code, 17, nonzero.stderr);
@@ -582,7 +582,7 @@ async function steps(id, port, stops) {
     assert.ok(!JSON.stringify(lifecycleLogs()).includes(canary), "correlated records omit command, environment and output");
     return true;
   });
-  // Every sandbox, Standard and Docker, reaches Paseo's MCP tools through its relay.
+  // Every workspace, Standard and Docker, reaches Paseo's MCP tools through its relay.
   assert.ok(claimed.spec.containers.some((c) => c.name === "mcp-relay"), `${id} pods carry the MCP relay`);
   const mcpCall = (auth, host = "127.0.0.1:6767") => exec(port, "ws", first.root, `bash -c 'exec 3<>/dev/tcp/127.0.0.1/6767
     printf "GET /mcp/agents HTTP/1.1\\r\\nHost: ${host}\\r\\n${auth}Connection: close\\r\\n\\r\\n" >&3; cat <&3'`);
@@ -598,7 +598,7 @@ async function steps(id, port, stops) {
   if (privileged) {
     const sidecar = kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "cat", `${first.root}/README`);
     assert.equal(sidecar.trim(), first.id, "the Docker sidecar sees the workspace's exact mount");
-    const shape = JSON.parse(readFileSync(new URL("../../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
+    const shape = JSON.parse(readFileSync(new URL("../../charts/paseo-kubepools/files/docker-sidecar.json", import.meta.url), "utf8"));
     kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "docker",
       "-H", `unix://${shape.socket.mountPath}/${shape.socketFile}`, "info", "--format", "{{.ServerVersion}}");
   }
@@ -628,7 +628,7 @@ async function steps(id, port, stops) {
   assert.equal(byReservation(first.id)[0].metadata.uid, warm.metadata.uid, "the assigned pod is untouched");
 
   // 4b. A release rolls the assigned warm pod through the session finalizer.
-  const rolled = await sandboxRevisionRoll(id, port, namespace, launch, starts, first.root, sandbox, warm.metadata.uid,
+  const rolled = await workspaceRevisionRoll(id, port, namespace, launch, starts, first.root, workspace, warm.metadata.uid,
     claudeFile, codexFile, claudeSession, codexSession);
   const replenishedNow = await eventually(`${id} warm standby rebuilt for new controller revision`, () => {
     const pod = byReservation(second.id)[0];
@@ -641,12 +641,12 @@ async function steps(id, port, stops) {
   const coldLaunch = launchId;
   await call(port, "DELETE", "/v1/sandboxes/ws");
   await eventually(`${id} stopped pod retired`, () =>
-    !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller").some((pod) => pod.metadata.uid === rolled.metadata.uid));
+    !pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller").some((pod) => pod.metadata.uid === rolled.metadata.uid));
   current = [{ ...second, claimed: false }];
   await publish(current);
   await eventually(`${id} relaunch ready`, async () => (await launch(first.root)).sandbox?.ready);
-  // Cold pods are named after the workspace's sandbox.
-  const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+  // Cold pods are named after the workspace's generated key.
+  const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
   assert.ok(ready(replacement), "the relaunch starts a Ready cold pod for the workspace");
   const [cold] = forPod(replacement.metadata.uid, "provision", "cold-created");
   assert.ok(cold && cold.workspaceKey === workspaceKey && cold.launchId === coldLaunch);
@@ -667,7 +667,7 @@ async function steps(id, port, stops) {
 
   // The cold pod mounts the admin directory from worktrees/, where the claim left it.
   await gitChecks(`${id} cold`, port, first.root, first.id);
-  await sshChecks(`${id} cold`, port, first.root, privileged && sandbox);
+  await sshChecks(`${id} cold`, port, first.root, privileged && workspace);
 
   // 6. The same session IDs resume at the harness paths in the replacement pod.
   const resume = await exec(port, "ws", first.root, `set -e
@@ -683,7 +683,7 @@ async function steps(id, port, stops) {
   // no other workspace's sessions are reachable from a pod before its claim.
   const probe = kubectl("-n", namespace, "exec", replenishedNow.metadata.name, "-c", "main", "--", "sh", "-c", `
     ls -A /var/run/paseo-sessions 2>&1
-    for path in /var/run/paseo-sessions/${sandbox} /sessions/workspaces/${sandbox} /sessions/slots/${replacement.metadata.name} /sessions/data; do
+    for path in /var/run/paseo-sessions/${workspace} /sessions/workspaces/${workspace} /sessions/slots/${replacement.metadata.name} /sessions/data; do
       [ -e "$path" ] && echo "reachable $path"
     done
     # grep exits 1 when nothing matches; the final echo keeps the probe's exit status 0.
@@ -692,7 +692,7 @@ async function steps(id, port, stops) {
   assert.match(probe, /Permission denied/);
   assert.doesNotMatch(probe, /^(reachable|found) /m, "the unclaimed warm pod reaches no workspace session data");
   assert.equal(onNode(`ls -A ${fixtureStorage}/${namespace}/sessions/data/slots/${replenishedNow.metadata.name}`).stdout, "");
-  assert.match(onNode(`ls ${fixtureStorage}/${namespace}/sessions/data/bindings`).stdout, new RegExp(`^${sandbox}$`, "m"));
+  assert.match(onNode(`ls ${fixtureStorage}/${namespace}/sessions/data/bindings`).stdout, new RegExp(`^${workspace}$`, "m"));
 
   // 7. Longhorn regression: the share manager resets the claim root to 0777 on every start.
   // The controller must still start, and the same sessions must still resume.
@@ -710,17 +710,17 @@ async function steps(id, port, stops) {
     forPod(replacement.metadata.uid, "exec", "end")
       .some((event) => event.launchId === coldLaunch && event.workspaceKey === workspaceKey));
   assert.match(afterRestart.stdout, new RegExp(`"id":"${codexSession}"`));
-  assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json")).metadata.uid,
+  assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json")).metadata.uid,
     replacement.metadata.uid, "a controller restart keeps the workspace pod");
 
   if (id === "standard") {
     await crashRecovery(id, port, namespace, launch, starts, first.root);
-    await profileChange(id, port, namespace, launch, starts, first.root);
+    await poolChange(id, port, namespace, launch, starts, first.root);
   }
 
-  await activeExecReplacement(id, port, namespace, launch, starts, first.root, sandbox,
+  await activeExecReplacement(id, port, namespace, launch, starts, first.root, workspace,
     claudeFile, codexFile, claudeSession, codexSession);
-  if (!privileged) await serializedReplacement(id, port, namespace, launch, first.root, sandbox);
+  if (!privileged) await serializedReplacement(id, port, namespace, launch, first.root, workspace);
 
   await call(port, "DELETE", "/v1/sandboxes/ws");
   await submoduleChecks(id, port, privileged);
@@ -729,7 +729,7 @@ async function steps(id, port, stops) {
 
 // A superproject whose submodules (one nested) are shared repositories in its .git/modules, and a
 // workspace worktree whose submodules are linked worktrees of them, as a daemon-side worktree setup
-// such as `asdev worktree adopt` creates before the first sandbox. Built once, used by both backends.
+// such as `asdev worktree adopt` creates before the first launch. Built once, used by both backends.
 const superRoot = "/home/paseo/src/super";
 const superGitDir = `${superRoot}/.git`;
 const submoduleCount = Number(process.env.E2E_SUBMODULES ?? 50);
@@ -786,9 +786,9 @@ async function submoduleChecks(id, port, privileged) {
   const nest = `${root}/s0/nest`;
   const result = await exec(port, "sub", nest, `set -u
     git status --porcelain >/dev/null && echo status-ok
-    echo x > file && git add file && git -c user.email=s@e.invalid -c user.name=s commit -qm sandbox && echo committed
+    echo x > file && git add file && git -c user.email=s@e.invalid -c user.name=s commit -qm workspace && echo committed
     git fetch -q ${superRoot}/s0/nest HEAD && echo fetched
-    git branch "sandbox-$(date +%s%N)" && echo branched
+    git branch "work-$(date +%s%N)" && echo branched
     for path in ${superGitDir}/modules/s0/config ${superGitDir}/modules/s0/hooks/post-checkout ${superGitDir}/modules/s0/info/attributes \
         ${superGitDir}/modules/s0/modules/nest/config ${superGitDir}/modules/s0/modules/nest/hooks/pre-commit \
         ${superGitDir}/modules/s0/modules/nest/worktrees/nest/commondir ${superGitDir}/modules/s0/modules/nest/worktrees/nest/gitdir \
@@ -802,15 +802,15 @@ async function submoduleChecks(id, port, privileged) {
     `${id}: agents work in a nested submodule, whose repository config and hooks stay read-only`);
   await call(port, "DELETE", "/v1/sandboxes/sub");
   await call(port, "DELETE", "/v1/sandboxes/plain");
-  console.log(`${id}: submodules work in the sandbox; ${submodules.length} submodules started in ${subMs} ms, none in ${plainMs} ms`);
+  console.log(`${id}: submodules work in the workspace; ${submodules.length} submodules started in ${subMs} ms, none in ${plainMs} ms`);
 }
 
 // 8. Crash recovery: an OOM-killed or evicted workspace pod is replaced on the next launch, which says
 // why; a replacement that dies again soon is kept and launches fail with the reason until a stop.
 async function crashRecovery(id, port, namespace, launch, starts, root) {
-  const service = `${id}-sandbox-controller`;
-  const sandbox = sandboxName("e2e", "ws", service);
-  const current = () => JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+  const service = `${id}-pool-controller`;
+  const workspace = workspaceName("e2e", "ws", service);
+  const current = () => JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
   const events = (reason) => JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", `reason=${reason}`, "-o", "json")).items;
   const oom = async (label) => {
     const before = current();
@@ -830,7 +830,7 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
     let unexpected;
     await eventually(`${label}: main OOM-killed`, () => {
       try { if (killed()) return true; } catch (error) { unexpected = error; return true; }
-      const result = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "exec", sandbox, "-c", "main", "--", "sh", "-c",
+      const result = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "exec", workspace, "-c", "main", "--", "sh", "-c",
         "head -c 1G /dev/zero | tail"], { allowFailure: true });
       last = result.stderr.trim().split("\n").at(-1) ?? "";
       if (killed()) return true;
@@ -846,7 +846,7 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
   // How long the dead pod takes to retire (session hand-off and finalizer), from its OOM kill.
   const killedAt = Date.now();
   const gone = (async () => {
-    await eventually(`${id} dead pod retired`, () => !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
+    await eventually(`${id} dead pod retired`, () => !pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller")
       .some((pod) => pod.metadata.uid === dead.metadata.uid));
     return Date.now() - killedAt;
   })();
@@ -883,20 +883,20 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
       await launch(root);
       return false;
     } catch (error) {
-      return /409 The sandbox crashed again/.test(error.message) && oomText.test(error.message);
+      return /409 The workspace crashed again/.test(error.message) && oomText.test(error.message);
     }
   }, 60_000);
   assert.equal(current().metadata.uid, again.metadata.uid, "the crash-looping pod is kept for inspection");
 
   // Stopping clears the guard; the next launch starts fresh.
   await call(port, "DELETE", "/v1/sandboxes/ws");
-  await eventually(`${id} crashed pod retired`, () => !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
+  await eventually(`${id} crashed pod retired`, () => !pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller")
     .some((pod) => pod.metadata.uid === again.metadata.uid));
   const fresh = await eventually(`${id} launch after stop`, async () => (await launch(root)).sandbox?.ready && current());
 
   // Eviction: the kubelet marks the pod Failed/Evicted (simulated through the status subresource).
   starts.length = 0;
-  kubectl("-n", namespace, "patch", "pod", sandbox, "--subresource=status", "--type=merge", "-p",
+  kubectl("-n", namespace, "patch", "pod", workspace, "--subresource=status", "--type=merge", "-p",
     JSON.stringify({ status: { phase: "Failed", reason: "Evicted", message: "The node was low on resource: memory." } }));
   await eventually(`${id} relaunch after eviction`, async () => {
     const { sandbox: status } = await launch(root);
@@ -906,17 +906,17 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
   console.log(`${id}: OOM-killed pod ${dead.metadata.uid} replaced by ${relaunched.metadata.uid}; crash loop held; evicted pod replaced.`);
 }
 
-// 9. A profile change (as GitOps would make it): the controller restarts with the new settings, and the
+// 9. A pool change (as GitOps would make it): the controller restarts with the new settings, and the
 // next launch replaces the workspace's pod built from the old ones, saying why, instead of refusing it.
-async function profileChange(id, port, namespace, launch, starts, root) {
-  const service = `${id}-sandbox-controller`;
-  const sandbox = sandboxName("e2e", "ws", service);
-  const current = () => JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+async function poolChange(id, port, namespace, launch, starts, root) {
+  const service = `${id}-pool-controller`;
+  const workspace = workspaceName("e2e", "ws", service);
+  const current = () => JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
   const before = current();
   const configMap = JSON.parse(kubectl("-n", namespace, "get", "configmap", service, "-o", "json"));
   const config = JSON.parse(configMap.data["config.json"]);
-  const profile = config.profiles[id];
-  profile.container = { ...profile.container, resources: { ...profile.container?.resources, limits: { memory: "320Mi" } } };
+  const pool = config.pools[id];
+  pool.container = { ...pool.container, resources: { ...pool.container?.resources, limits: { memory: "320Mi" } } };
   configMap.data["config.json"] = JSON.stringify(config);
   apply(configMap);
   kubectl("-n", namespace, "rollout", "restart", `deployment/${service}`);
@@ -925,7 +925,7 @@ async function profileChange(id, port, namespace, launch, starts, root) {
   starts.length = 0;
   // Every launch answers while the old pod retires and the new one starts: never a 409.
   const refusals = [];
-  const replaced = await eventually(`${id} relaunch after a profile change`, async () => {
+  const replaced = await eventually(`${id} relaunch after a pool change`, async () => {
     const { sandbox: status } = await launch(root).catch((error) => {
       if (/: 409 /.test(error.message)) refusals.push(error.message);
       throw error;
@@ -941,10 +941,10 @@ async function profileChange(id, port, namespace, launch, starts, root) {
       .some(({ involvedObject, message }) => involvedObject.uid === before.metadata.uid && /Reason: profile-changed\./.test(message)));
   const after = await exec(port, "ws", root, "echo ok");
   assert.equal(after.stdout.trim(), "ok");
-  console.log(`${id}: a profile change replaced ${before.metadata.uid} with ${replaced.metadata.uid} at the next launch.`);
+  console.log(`${id}: a pool change replaced ${before.metadata.uid} with ${replaced.metadata.uid} at the next launch.`);
 }
 
-async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sandbox, oldUid,
+async function workspaceRevisionRoll(id, port, namespace, launch, starts, root, workspace, oldUid,
   claudeFile, codexFile, claudeSession, codexSession) {
   const upgradedChart = join(work, `${id}-upgraded-chart`);
   cpSync(chart, upgradedChart, { recursive: true });
@@ -975,7 +975,7 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
     const successor = await eventually(`${id} successor controller holds the Lease and is Ready`, () =>
       controllers().find((pod) => ready(pod) && pod.metadata.uid !== oldController.metadata.uid), 90_000);
     await forward(namespace, successorPort, successor.metadata.name);
-    const stale = () => pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
+    const stale = () => pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller")
       .find(({ metadata }) => metadata.uid === oldUid);
     assert.equal(stale()?.metadata.deletionTimestamp, undefined, "the active workspace remains on its original UID");
     assert.ok(stale(), "the successor leaves the former leader's active workspace running");
@@ -991,7 +991,7 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
     }, 60_000);
     const drain = JSON.parse(kubectl("-n", namespace, "get", "lease", `paseo-drain-${oldController.metadata.uid}`, "-o", "json"));
     assert.equal(drain.spec.holderIdentity, oldController.metadata.uid);
-    assert.ok(JSON.parse(drain.metadata.annotations["paseo.dev/active-workspaces"]).includes(sandbox),
+    assert.ok(JSON.parse(drain.metadata.annotations["paseo.dev/active-workspaces"]).includes(workspace),
       "the old leader still registers the claimed warm workspace under its stable identity");
     await assert.rejects(launch(root, successorPort), /503.*previous controller/i);
     assert.ok(stale() && !stale().metadata.deletionTimestamp);
@@ -1008,10 +1008,10 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
   console.log(`${id}: the old controller finished its exec after the successor admitted a new workspace.`);
 
   await eventually(`${id} claimed warm pod retired by release sweep`, () =>
-    !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller").some(({ metadata }) => metadata.uid === oldUid));
-  const replacement = await eventually(`${id} cold launch on new sandbox revision`, async () => {
+    !pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller").some(({ metadata }) => metadata.uid === oldUid));
+  const replacement = await eventually(`${id} cold launch on new workspace revision`, async () => {
     const result = await launch(root);
-    const pod = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+    const pod = JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
     return result.sandbox?.ready && !result.sandbox.deleting && ready(pod) && pod.metadata.uid !== oldUid ? pod : false;
   });
   assert.equal(replacement.metadata.annotations["paseo.dev/sandbox-pod-revision"],
@@ -1028,9 +1028,9 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
   return replacement;
 }
 
-async function activeExecReplacement(id, port, namespace, launch, starts, root, sandbox,
+async function activeExecReplacement(id, port, namespace, launch, starts, root, workspace,
   claudeFile, codexFile, claudeSession, codexSession) {
-  const before = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+  const before = JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
   const marker = `rollout-release-${before.metadata.uid}`;
   let markStarted;
   const started = new Promise((resolve) => { markStarted = resolve; });
@@ -1039,12 +1039,12 @@ async function activeExecReplacement(id, port, namespace, launch, starts, root, 
       onStdout: (stdout) => { if (stdout.includes("active-command-started")) markStarted(); },
     });
   await Promise.race([started, command.then(() => assert.fail("the active exec never started"))]);
-  kubectl("-n", namespace, "annotate", "pod", sandbox, "paseo.dev/sandbox-pod-revision=active-exec-fixture", "--overwrite");
+  kubectl("-n", namespace, "annotate", "pod", workspace, "paseo.dev/sandbox-pod-revision=active-exec-fixture", "--overwrite");
 
   const status = await call(port, "GET", "/v1/sandboxes/ws");
   assert.equal(status.sandbox?.ready, true);
   assert.equal((await launch(root)).sandbox?.ready, true);
-  assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json")).metadata.uid,
+  assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json")).metadata.uid,
     before.metadata.uid, `${id}: status and launch keep an active stale pod`);
   const unblocked = await exec(port, "ws", root, `touch ${marker}`);
   assert.equal(unblocked.code, 0, unblocked.stderr);
@@ -1053,11 +1053,11 @@ async function activeExecReplacement(id, port, namespace, launch, starts, root, 
   assert.match(completed.stdout, /active-command-finished/);
 
   await eventually(`${id} stale pod retires after exec closes`, () =>
-    !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller").some(({ metadata }) => metadata.uid === before.metadata.uid));
+    !pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller").some(({ metadata }) => metadata.uid === before.metadata.uid));
   starts.length = 0;
   const replacement = await eventually(`${id} replacement starts after exec closes`, async () => {
     const result = await launch(root);
-    const pod = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+    const pod = JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
     return result.sandbox?.ready && ready(pod) && pod.metadata.uid !== before.metadata.uid ? { result, pod } : false;
   });
   assert.deepEqual(starts.filter(({ replaced }) => replaced).map(({ replaced }) => replaced.reason), ["SandboxUpdated"]);
@@ -1072,12 +1072,12 @@ async function activeExecReplacement(id, port, namespace, launch, starts, root, 
 
 // Keep the first Pod object around with a fixture finalizer after its normal writer finalizer
 // completes, then request the second roll while the first UID is still visible to Kubernetes.
-async function serializedReplacement(id, port, namespace, launch, root, sandbox) {
-  const service = `${id}-sandbox-controller`;
+async function serializedReplacement(id, port, namespace, launch, root, workspace) {
+  const service = `${id}-pool-controller`;
   const prepared = preparedCheckout(randomBytes(16).toString("hex"));
   unpark(prepared.id);
   const secondRoot = prepared.root;
-  const second = sandboxName("e2e", "ws-serialized", service);
+  const second = workspaceName("e2e", "ws-serialized", service);
   const launchSecond = () => call(port, "PUT", "/v1/sandboxes/ws-serialized", {
     profile: id, privileged: false, root: secondRoot, gitDir,
     git: { layout: "linked", admin: secondRoot.split("/").at(-1) },
@@ -1088,26 +1088,26 @@ async function serializedReplacement(id, port, namespace, launch, root, sandbox)
   const fixtureFinalizer = "e2e.paseo.dev/hold-retirement";
   await eventually("second workspace ready", async () => (await launchSecond()).sandbox?.ready);
   const oldSecond = pod(second).metadata.uid;
-  const first = pod(sandbox);
-  kubectl("-n", namespace, "patch", "pod", sandbox, "--type=merge", "-p",
+  const first = pod(workspace);
+  kubectl("-n", namespace, "patch", "pod", workspace, "--type=merge", "-p",
     JSON.stringify({ metadata: { finalizers: [...first.metadata.finalizers, fixtureFinalizer] } }));
   try {
-    annotate(sandbox);
+    annotate(workspace);
     await eventually("first writer unbound while its UID still exists", async () => {
       await launch(root);
-      const { metadata } = pod(sandbox);
+      const { metadata } = pod(workspace);
       return metadata.uid === first.metadata.uid && metadata.deletionTimestamp &&
         metadata.finalizers.length === 1 && metadata.finalizers[0] === fixtureFinalizer;
     });
     annotate(second);
     const waiting = await launchSecond();
     assert.equal(waiting.pending, "replacement");
-    assert.equal(waiting.sandbox?.ready, false, "busy launches cannot reuse a stale sandbox");
+    assert.equal(waiting.sandbox?.ready, false, "busy launches cannot reuse a stale workspace");
     assert.equal(pod(second).metadata.uid, oldSecond);
     assert.equal(pod(second).metadata.deletionTimestamp, undefined, "only one stale UID retires at a time");
   } finally {
-    const finalizers = pod(sandbox).metadata.finalizers.filter((value) => value !== fixtureFinalizer);
-    kubectl("-n", namespace, "patch", "pod", sandbox, "--type=merge", "-p", JSON.stringify({ metadata: { finalizers } }));
+    const finalizers = pod(workspace).metadata.finalizers.filter((value) => value !== fixtureFinalizer);
+    kubectl("-n", namespace, "patch", "pod", workspace, "--type=merge", "-p", JSON.stringify({ metadata: { finalizers } }));
   }
   await eventually("queued workspace refreshed after first UID disappears", async () => {
     const { sandbox: state } = await launchSecond();

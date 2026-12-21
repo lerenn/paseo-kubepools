@@ -30,7 +30,7 @@ func TestStrictParkingInput(t *testing.T) {
 }
 
 func TestSnapshotRequiresExactFields(t *testing.T) {
-	s := Snapshot{Principal: "one", Sandbox: "work", Profile: "small", Revision: strings.Repeat("b", 64), State: "parking",
+	s := Snapshot{Principal: "one", Sandbox: "work", Pool: "small", Revision: strings.Repeat("b", 64), State: "parking",
 		Operation: &Operation{Action: "park", ID: "one", ExpectedRevision: strings.Repeat("a", 64)}}
 	valid, _ := json.Marshal(s)
 	for _, tc := range []struct{ from, to string }{

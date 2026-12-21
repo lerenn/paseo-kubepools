@@ -16,15 +16,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/execstream"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 const sampleAPI = `{
  "port":9443,"audience":"tasks","serviceAccount":"member","path":"/v1/tasks","stream":"attach",
  "sizeHeader":"X-Input-Size","maxSize":9000000000,"maxBodyBytes":16384,
- "profiles":{"tools":{"namePrefix":"task-","ownerLabel":"example.org/parent",
+ "pools":{"tools":{"namePrefix":"task-","ownerLabel":"example.org/parent",
  "ttlSecondsAfterFinished":120,
  "container":{"name":"renderer","image":"example.org/tool@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
  "command":["/render"],"args":["wait","${id}"],"securityContext":{"privileged":false,"allowPrivilegeEscalation":false}},
@@ -41,7 +41,7 @@ type jobFixture struct {
 	cfg                                                      workloadConfig
 	parent                                                   leadership.PodIdentity
 	job                                                      *leadership.TemporaryJob
-	worker                                                   *leadership.SandboxPod
+	worker                                                   *leadership.WorkspacePod
 	creates, removes                                         int
 	ambiguous, failDelete, failList, badToken, pendingWorker bool
 	listed                                                   chan struct{}
@@ -96,7 +96,7 @@ func (j *jobFixture) CreateTemporaryJob(_ context.Context, raw any) (*leadership
 		return nil, errors.New("response lost")
 	}
 	if !j.pendingWorker {
-		w := new(leadership.SandboxPod)
+		w := new(leadership.WorkspacePod)
 		w.Metadata.Name = "worker"
 		w.Metadata.UID = "worker-instance"
 		w.Metadata.Labels = spec.Spec.Template.Metadata.Labels
@@ -107,7 +107,7 @@ func (j *jobFixture) CreateTemporaryJob(_ context.Context, raw any) (*leadership
 	}
 	return j.job, nil
 }
-func (j *jobFixture) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
+func (j *jobFixture) ListWorkspacePods(_ context.Context, selector string) ([]leadership.WorkspacePod, error) {
 	if strings.HasPrefix(selector, "batch.kubernetes.io/controller-uid=") {
 		j.listOnce.Do(func() { close(j.listed) })
 	}
@@ -118,7 +118,7 @@ func (j *jobFixture) ListSandboxPods(_ context.Context, selector string) ([]lead
 		return nil, errors.New("incomplete inventory")
 	}
 	if j.worker != nil {
-		return []leadership.SandboxPod{*j.worker}, nil
+		return []leadership.WorkspacePod{*j.worker}, nil
 	}
 	return nil, nil
 }
@@ -166,12 +166,12 @@ func (p *testPipe) Send(ch byte, b []byte) error {
 
 func newJobs(t *testing.T) (*manualFixture, *jobFixture, *workloadAPI) {
 	t.Helper()
-	f := newManual(t, parkingProfile)
+	f := newManual(t, parkingPool)
 	if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 		t.Fatal(err)
 	}
 	j := &jobFixture{parkingAPI: f.api, t: t, parent: leadership.PodIdentity{Name: f.name, UID: f.api.pod.Metadata.UID}, listed: make(chan struct{})}
-	if json.Unmarshal([]byte(sampleAPI), &j.cfg) != nil || j.cfg.validate(f.c.profiles) != nil {
+	if json.Unmarshal([]byte(sampleAPI), &j.cfg) != nil || j.cfg.validate(f.c.pools) != nil {
 		t.Fatal("valid template rejected")
 	}
 	f.c.client = j
@@ -344,7 +344,7 @@ func TestTemporaryStreamHTTP1(t *testing.T) {
 	}
 	pipe := newPipe()
 	f.c.opener = func(_ context.Context, cmd execstream.PodCommand) (execstream.Socket, error) {
-		if cmd.Container != "renderer" || !slices.Equal(cmd.Args, j.cfg.Profiles["tools"].StreamCommand) {
+		if cmd.Container != "renderer" || !slices.Equal(cmd.Args, j.cfg.Pools["tools"].StreamCommand) {
 			return nil, errors.New("bad stream target")
 		}
 		return pipe, nil
@@ -398,8 +398,8 @@ func (r *recordInput) Send(ch byte, b []byte) error {
 }
 func TestTemporaryVolumesAndInit(t *testing.T) {
 	t.Run("deferred deletion", func(t *testing.T) {
-		profile := strings.Replace(parkingProfile, `"emptyDir":{}`, `"ephemeral":{"volumeClaimTemplate":{"spec":{"accessModes":["ReadWriteOnce"]}}}`, 1)
-		f := newManual(t, profile)
+		pool := strings.Replace(parkingPool, `"emptyDir":{}`, `"ephemeral":{"volumeClaimTemplate":{"spec":{"accessModes":["ReadWriteOnce"]}}}`, 1)
+		f := newManual(t, pool)
 		if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +418,7 @@ func TestTemporaryVolumesAndInit(t *testing.T) {
 		}
 	})
 	t.Run("restartable init", func(t *testing.T) {
-		p := strings.Replace(parkingProfile, `"podSpec":{`, `"podSpec":{"initContainers":[{"name":"side","image":"side:test","restartPolicy":"Always"}],`, 1)
+		p := strings.Replace(parkingPool, `"podSpec":{`, `"podSpec":{"initContainers":[{"name":"side","image":"side:test","restartPolicy":"Always"}],`, 1)
 		f := newManual(t, p)
 		if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 			t.Fatal(err)
@@ -477,10 +477,10 @@ func TestTemporaryTemplate(t *testing.T) {
 		t.Fatal("unexpected job")
 	}
 	cfg := j.cfg
-	tmpl := cfg.Profiles["tools"]
+	tmpl := cfg.Pools["tools"]
 	tmpl.Volumes = []map[string]any{{"name": "v", "persistentVolumeClaim": map[string]any{"claimName": "data"}}}
-	cfg.Profiles["tools"] = tmpl
-	if cfg.validate(a.c.profiles) == nil {
+	cfg.Pools["tools"] = tmpl
+	if cfg.validate(a.c.pools) == nil {
 		t.Fatal("persistent worker")
 	}
 }

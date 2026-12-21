@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const fixtureProfile = `{
+const fixturePool = `{
   "image":"sandbox:test",
   "label":"My Pod",
   "description":"careful & ready",
@@ -44,27 +44,27 @@ func parseRequest(t *testing.T, data string) map[string]json.RawMessage {
 }
 
 func TestGoPodMatchesLegacyBuilder(t *testing.T) {
-	docker := strings.TrimSpace(fixtureProfile)
+	docker := strings.TrimSpace(fixturePool)
 	docker = strings.TrimSuffix(docker, "}") + `,
 	"docker":{"enabled":true,"image":"docker:dind","socketGroup":1000,"storageDriver":"overlay2","sizeLimit":"20Gi","resources":{"requests":{"cpu":"100m"}}}}`
-	approved := strings.TrimSuffix(strings.TrimSpace(fixtureProfile), "}") + `,
+	approved := strings.TrimSuffix(strings.TrimSpace(fixturePool), "}") + `,
 	"optionalMounts":{"docs":{"claimName":"documents","subPath":"manuals","mountPath":"/home/paseo/mounts/manuals"}}}`
 	const linked = `{"root":"/home/paseo/worktrees/one","gitDir":"/home/paseo/src/org/repo/.git","git":{
 		"layout":"linked","parked":true,"admin":"ad","submodules":[
 			{"module":"Module","admin":"a"},{"module":"module","admin":"b"},{"module":"m_d/nested.repo","admin":"gitdir"}]},"ssh":["known_hosts","id_test.pub","config","id_test"]}`
 	cases := []struct {
-		name, id, profile, request, revision string
-		optional                             []Mount
+		name, id, pool, request, revision string
+		optional                          []Mount
 	}{
-		{name: "standard without Git", id: "standard", profile: fixtureProfile, request: `{"root":"/home/paseo/worktrees/one","git":{"layout":"none"}}`},
-		{name: "Docker with parked linked worktree", id: "docker", profile: docker, request: linked, revision: strings.Repeat("a", 64)},
-		{name: "standard with optional mount", id: "standard", profile: approved, request: linked,
+		{name: "standard without Git", id: "standard", pool: fixturePool, request: `{"root":"/home/paseo/worktrees/one","git":{"layout":"none"}}`},
+		{name: "Docker with parked linked worktree", id: "docker", pool: docker, request: linked, revision: strings.Repeat("a", 64)},
+		{name: "standard with optional mount", id: "standard", pool: approved, request: linked,
 			optional: []Mount{{ClaimName: "documents", MountPath: "/home/paseo/mounts/manuals", SubPath: "manuals", Access: "ro"}}},
-		{name: "standalone Git", id: "standard", profile: fixtureProfile, request: `{"root":"/home/paseo/worktrees/one","git":{"layout":"standalone"}}`},
+		{name: "standalone Git", id: "standard", pool: fixturePool, request: `{"root":"/home/paseo/worktrees/one","git":{"layout":"standalone"}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := DecodeProfile(tc.id, json.RawMessage(tc.profile))
+			p, err := DecodePool(tc.id, json.RawMessage(tc.pool))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,6 +77,12 @@ func TestGoPodMatchesLegacyBuilder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Compare with the preserved historical builder output, including its
+			// original managed-by label. Only this label changes for the same key.
+			if got.Metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-pool-controller" {
+				t.Fatal("wrong workspace manager")
+			}
+			got.Metadata.Labels["app.kubernetes.io/managed-by"] = "paseo-sandbox-controller"
 			goJSON, err := json.Marshal(got)
 			if err != nil {
 				t.Fatal(err)
@@ -100,21 +106,21 @@ func TestGoPodMatchesLegacyBuilder(t *testing.T) {
 func TestCodexMCPOAuthUsesReadOnlyMirror(t *testing.T) {
 	const mirror = ".paseo-sandbox/credentials/.codex/.credentials.json"
 	const raw = ".codex/.credentials.json"
-	profile := strings.ReplaceAll(fixtureProfile, ".codex/auth.json", raw)
-	if _, err := DecodeProfile("standard", json.RawMessage(profile)); err != nil {
+	pool := strings.ReplaceAll(fixturePool, ".codex/auth.json", raw)
+	if _, err := DecodePool("standard", json.RawMessage(pool)); err != nil {
 		t.Fatalf("read-only mirror rejected: %v", err)
 	}
 	for _, unsafe := range []string{
-		strings.Replace(profile, mirror, raw, 1),
-		strings.Replace(profile, `"access":"ro"`, `"access":"rw"`, 1),
+		strings.Replace(pool, mirror, raw, 1),
+		strings.Replace(pool, `"access":"ro"`, `"access":"rw"`, 1),
 	} {
-		if _, err := DecodeProfile("standard", json.RawMessage(unsafe)); err == nil {
+		if _, err := DecodePool("standard", json.RawMessage(unsafe)); err == nil {
 			t.Fatal("unsafe Codex MCP OAuth mount accepted")
 		}
 	}
 }
 
-func TestUnsafeProfileMountsCannotBuild(t *testing.T) {
+func TestUnsafePoolMountsCannotBuild(t *testing.T) {
 	for _, tc := range []struct{ old, new string }{
 		{`".paseo-sandbox/credentials/.codex/auth.json"`, `".codex/auth.json"`},
 		{`"access":"ro"`, `"access":"rw"`},
@@ -123,11 +129,11 @@ func TestUnsafeProfileMountsCannotBuild(t *testing.T) {
 		{`"subPath":"trees"`, `"subPath":"../trees"`},
 		{`"upstreamURL":"https://paseo.example.test/mcp/agents"`, `"upstreamURL":"https://paseo.example.test/other"`},
 	} {
-		if _, err := DecodeProfile("standard", json.RawMessage(strings.Replace(fixtureProfile, tc.old, tc.new, 1))); err == nil {
-			t.Errorf("unsafe profile accepted: %s", tc.new)
+		if _, err := DecodePool("standard", json.RawMessage(strings.Replace(fixturePool, tc.old, tc.new, 1))); err == nil {
+			t.Errorf("unsafe pool accepted: %s", tc.new)
 		}
 	}
-	p, err := DecodeProfile("standard", json.RawMessage(fixtureProfile))
+	p, err := DecodePool("standard", json.RawMessage(fixturePool))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,10 +151,10 @@ func TestUnsafeProfileMountsCannotBuild(t *testing.T) {
 }
 
 func TestRequiredMountsMatchLegacyBuilder(t *testing.T) {
-	docker := strings.TrimSuffix(strings.TrimSpace(fixtureProfile), "}") + `,"docker":{"enabled":true,"image":"docker:dind"}}`
-	for _, tc := range []struct{ id, profile string }{{"standard", fixtureProfile}, {"docker", docker}} {
+	docker := strings.TrimSuffix(strings.TrimSpace(fixturePool), "}") + `,"docker":{"enabled":true,"image":"docker:dind"}}`
+	for _, tc := range []struct{ id, pool string }{{"standard", fixturePool}, {"docker", docker}} {
 		t.Run(tc.id, func(t *testing.T) {
-			p, err := DecodeProfile(tc.id, json.RawMessage(tc.profile))
+			p, err := DecodePool(tc.id, json.RawMessage(tc.pool))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,16 +181,16 @@ func TestRequiredMountsMatchLegacyBuilder(t *testing.T) {
 
 func TestFirecrackerDevicesStayInSidecar(t *testing.T) {
 	image := "registry.example/firecracker@sha256:" + strings.Repeat("a", 64)
-	raw := json.RawMessage(strings.TrimSuffix(fixtureProfile, "}") +
+	raw := json.RawMessage(strings.TrimSuffix(fixturePool, "}") +
 		`,"docker":{"enabled":true,"image":"docker:dind","socketGroup":1000},"firecrackerImage":"` + image + `"}`)
-	if _, err := DecodeProfile("standard", raw); err == nil {
-		t.Fatal("Unprivileged profile accepted a Firecracker image")
+	if _, err := DecodePool("standard", raw); err == nil {
+		t.Fatal("Unprivileged pool accepted a Firecracker image")
 	}
-	profile, err := DecodeProfile("docker", raw)
+	pool, err := DecodePool("docker", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pod, err := Build(fixturePodName, "daemon", "docker", profile,
+	pod, err := Build(fixturePodName, "daemon", "docker", pool,
 		parseRequest(t, `{"root":"/home/paseo/worktrees/one","git":{"layout":"none"}}`), fixtureOwner, nil, "")
 	if err != nil {
 		t.Fatal(err)

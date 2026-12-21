@@ -19,10 +19,10 @@ export function withWorkspaceExecution(
   return { ...config, workspaces };
 }
 
-export function executionProfiles(
-  profiles: readonly { id: string; label: string; description?: string; privileged: boolean; clusterDisplayName?: string }[],
+export function executionPools(
+  pools: readonly { id: string; label: string; description?: string; privileged: boolean; clusterDisplayName?: string }[],
 ) {
-  return profiles.map(({ id, label, description, privileged, clusterDisplayName }) => {
+  return pools.map(({ id, label, description, privileged, clusterDisplayName }) => {
     const cluster = clusterDisplayName
       ? `Runs on ${clusterDisplayName} Kubernetes cluster`
       : "Runs on a Kubernetes cluster";
@@ -30,7 +30,7 @@ export function executionProfiles(
       id,
       label: id === "docker" ? label.replace(/\s*\(privileged\)$/i, "") : label,
       privileged,
-      // The profile's own description says what it offers; the cluster line says where it runs.
+      // The pool's own description says what it offers; the cluster line says where it runs.
       description: description ? `${description} · ${cluster}` : cluster,
     };
   });

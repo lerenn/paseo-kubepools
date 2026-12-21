@@ -59,7 +59,7 @@ export type Reservation = {
   released?: boolean;
 };
 
-// Every Git call is hardened: these repositories are writable by sandboxes (see safe-git.ts).
+// Every Git call is hardened: these repositories are writable by workspaces (see safe-git.ts).
 function git(cwd: string, ...args: string[]) {
   return runSafeGit(cwd, args, { timeoutMs: 10 * 60_000 });
 }
@@ -763,7 +763,7 @@ export function createReservationStore(worktreesBase: string, options: {
       try {
         // Records still loading after a restart: refuse rather than miss a pending update.
         if (await Promise.race([loading.then(() => "loaded" as const), expired]) === "timeout") {
-          throw new CheckoutWaitTimeout("Kubernetes Sandbox is still loading prepared workspaces. Retry in a moment.");
+          throw new CheckoutWaitTimeout("KubePools is still loading prepared workspaces. Retry in a moment.");
         }
         const paths = await pathsOf(cwd);
         const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending && contains(entry, paths));
@@ -795,7 +795,7 @@ export function createReservationStore(worktreesBase: string, options: {
         }
         const run = updates.get(r.id) ?? startUpdate(r);
         if (await Promise.race([run.then(() => "done" as const), expired]) === "timeout" || Date.now() > deadline) {
-          throw new CheckoutWaitTimeout("Kubernetes Sandbox is still moving this workspace to its base commit. Retry in a moment.");
+          throw new CheckoutWaitTimeout("KubePools is still moving this workspace to its base commit. Retry in a moment.");
         }
         if (r.pendingError) {
           throw new WorkspaceNotReady(`This workspace could not be moved to its base commit (${r.pendingError}). ` +
@@ -851,7 +851,7 @@ export function createReservationStore(worktreesBase: string, options: {
 
     async prepare(projectId: string, repo: string, ref: string, pool: PoolKey | null) {
       if (await realpath(repo) !== repo) {
-        console.error(`Kubernetes Sandbox does not prepare checkouts for ${repo}: register the project by its real path (${await realpath(repo).catch(() => "unresolved")}).`);
+        console.error(`KubePools does not prepare checkouts for ${repo}: register the project by its real path (${await realpath(repo).catch(() => "unresolved")}).`);
         return;
       }
       if (await git(repo, "rev-parse", "--show-toplevel") !== repo) return;

@@ -5,7 +5,7 @@ package parkingauthority
 import (
 	"bytes"
 	"context"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 	"os"
 	"path/filepath"
 	"testing"

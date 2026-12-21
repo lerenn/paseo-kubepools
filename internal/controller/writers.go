@@ -3,12 +3,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 const (
@@ -17,13 +18,15 @@ const (
 	principalLabel  = "paseo.dev/principal"
 	assignmentLabel = "paseo.dev/assignment"
 	poolLabel       = "paseo.dev/pool"
-	managedBy       = "paseo-sandbox-controller"
+	managedBy       = "paseo-pool-controller"
+	legacyManager   = "paseo-sandbox-controller"
+	managedSelector = managedLabel + " in (" + managedBy + "," + legacyManager + ")"
 )
 
-type sandboxClient interface {
-	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
-	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
-	RemoveSandboxFinalizer(context.Context, *leadership.SandboxPod, string) error
+type instanceClient interface {
+	GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error)
+	ListWorkspacePods(context.Context, string) ([]leadership.WorkspacePod, error)
+	RemoveWorkspaceFinalizer(context.Context, *leadership.WorkspacePod, string) error
 }
 
 type sessionSlots interface {
@@ -43,6 +46,7 @@ type workspaceLocks struct {
 }
 
 func (l *workspaceLocks) acquire(ctx context.Context, workspace string) (func(), error) {
+	workspace, _ = workspaceid.Pair(workspace)
 	l.mu.Lock()
 	if l.entries == nil {
 		l.entries = make(map[string]*workspaceLock)
@@ -76,19 +80,19 @@ func (l *workspaceLocks) acquire(ctx context.Context, workspace string) (func(),
 }
 
 type writerManager struct {
-	retirementAllowed       func(context.Context, *leadership.SandboxPod) bool
+	retirementAllowed       func(context.Context, *leadership.WorkspacePod) bool
 	serviceName, serviceUID string
-	client                  sandboxClient
+	client                  instanceClient
 	slots                   sessionSlots
 	fence                   *writerFence
 	locks                   *workspaceLocks
 	draining                func(string) bool
-	transition              func(*leadership.SandboxPod, string, string, string) bool
+	transition              func(*leadership.WorkspacePod, string, string, string) bool
 }
 
-func (m *writerManager) owns(pod *leadership.SandboxPod, principal string) bool {
+func (m *writerManager) owns(pod *leadership.WorkspacePod, principal string) bool {
 	labels := pod.Metadata.Labels
-	if m.serviceUID == "" || labels[managedLabel] != managedBy || labels[instanceLabel] != m.serviceName ||
+	if m.serviceUID == "" || (labels[managedLabel] != managedBy && labels[managedLabel] != legacyManager) || labels[instanceLabel] != m.serviceName ||
 		labels[principalLabel] != principal {
 		return false
 	}
@@ -100,7 +104,7 @@ func (m *writerManager) owns(pod *leadership.SandboxPod, principal string) bool 
 	return false
 }
 
-func slotWorkspace(pod *leadership.SandboxPod) string {
+func slotWorkspace(pod *leadership.WorkspacePod) string {
 	labels := pod.Metadata.Labels
 	if name, ok := labels[assignmentLabel]; ok {
 		return name
@@ -111,7 +115,7 @@ func slotWorkspace(pod *leadership.SandboxPod) string {
 	return pod.Metadata.Name
 }
 
-func canRetireStorage(pod *leadership.SandboxPod) bool {
+func canRetireStorage(pod *leadership.WorkspacePod) bool {
 	if pod.Metadata.DeletionTimestamp == nil {
 		return false
 	}
@@ -123,7 +127,7 @@ func canRetireStorage(pod *leadership.SandboxPod) bool {
 	return false
 }
 
-func stuckTerminatingSeconds(pod *leadership.SandboxPod, now time.Time) *int {
+func stuckTerminatingSeconds(pod *leadership.WorkspacePod, now time.Time) *int {
 	if pod.Metadata.DeletionTimestamp == nil || pod.SessionWriterStopped() || slotWorkspace(pod) == "" {
 		return nil
 	}
@@ -140,10 +144,11 @@ func stuckTerminatingSeconds(pod *leadership.SandboxPod, now time.Time) *int {
 }
 
 func (m *writerManager) busy(workspace string) bool {
-	return m.draining != nil && m.draining(workspace)
+	current, old := workspaceid.Pair(workspace)
+	return m.draining != nil && (m.draining(current) || m.draining(old))
 }
 
-func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadership.SandboxPod) error {
+func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadership.WorkspacePod) error {
 	workspace := slotWorkspace(candidate)
 	key := workspace
 	if key == "" {
@@ -157,7 +162,7 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 		return err
 	}
 	defer release()
-	current, err := m.client.GetSandbox(ctx, candidate.Metadata.Name)
+	current, err := m.client.GetWorkspace(ctx, candidate.Metadata.Name)
 	if err != nil || current == nil {
 		return err
 	}
@@ -177,7 +182,7 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 			return err
 		}
 		verified := current.Metadata.ResourceVersion
-		current, err = m.client.GetSandbox(ctx, candidate.Metadata.Name)
+		current, err = m.client.GetWorkspace(ctx, candidate.Metadata.Name)
 		if err != nil || current == nil {
 			return err
 		}
@@ -194,7 +199,7 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 		}
 		return err
 	}
-	err = m.client.RemoveSandboxFinalizer(ctx, current, sessionstorage.Finalizer)
+	err = m.client.RemoveWorkspaceFinalizer(ctx, current, sessionstorage.Finalizer)
 	if m.transition != nil {
 		if err == nil {
 			m.transition(current, "cleanup", "completed", "")
@@ -214,7 +219,7 @@ func (m *writerManager) collectOrphan(ctx context.Context, name string) error {
 		return err
 	}
 	defer release()
-	pod, err := m.client.GetSandbox(ctx, name)
+	pod, err := m.client.GetWorkspace(ctx, name)
 	if err != nil || pod != nil {
 		return err
 	}
@@ -227,8 +232,8 @@ func (m *writerManager) collectOrphan(ctx context.Context, name string) error {
 // retireWriters must run inside a leader mutation permit. Pod absence alone
 // never releases an assigned writer. Only slots without a binding can be GC'd.
 func (m *writerManager) retireWriters(ctx context.Context, advanceReplacements func() error) error {
-	selector := strings.Join([]string{managedLabel + "=" + managedBy, instanceLabel + "=" + m.serviceName}, ",")
-	pods, err := m.client.ListSandboxPods(ctx, selector)
+	selector := strings.Join([]string{managedSelector, instanceLabel + "=" + m.serviceName}, ",")
+	pods, err := m.client.ListWorkspacePods(ctx, selector)
 	if err != nil {
 		return err
 	}

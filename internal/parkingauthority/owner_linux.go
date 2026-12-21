@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"sync/atomic"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 // The service composition is local to the standalone authority. It is never a request field.

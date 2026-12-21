@@ -13,11 +13,11 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
     namedExports: { Icon: "icon", TextInput: "input", WorkspaceRowBadge: "badge" },
   });
   const values = settingsSchema.parse({
-    connections: [{ id: "lab", name: "Lab", gateway: true, controllerUrl: "https://gateway", tokenFile: "/token" }],
-    workspaces: [{ id: "test", connectionId: "lab", profile: "standard", privileged: false }],
+    connections: [{ id: "demo", name: "Demo", gateway: true, controllerUrl: "https://gateway", tokenFile: "/token" }],
+    workspaces: [{ id: "test", connectionId: "demo", pool: "standard", privileged: false }],
   });
   let progress: WorkspaceProgress = { sandbox: "running" };
-  const discover = async () => ({ profiles: [{ id: "standard", label: "Pod", privileged: false }] });
+  const discover = async () => ({ pools: [{ id: "standard", label: "Pod", privileged: false }] });
   const getProgress = async () => progress;
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
     useSettings: () => ({ status: "ready", revision: "r", values }),
@@ -28,14 +28,14 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
       return getProgress;
     },
   } });
-  const { SandboxWorkspaceBadge } = await import("../client/workspace-badge.js");
+  const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
   const client = new QueryClient();
-  const key = ["sandbox-launch", "lab", "test", "r", "lab", "standard", false];
+  const key = ["sandbox-launch", "demo", "test", "r", "demo", "standard", false];
   client.setQueryData(key, progress);
   let view!: ReactTestRenderer;
   await act(async () => {
     view = create(createElement(QueryClientProvider, { client },
-      createElement(SandboxWorkspaceBadge as ElementType, { host: { id: "lab" }, workspaceId: "test" })));
+      createElement(PoolWorkspaceBadge as ElementType, { host: { id: "demo" }, workspaceId: "test" })));
   });
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
   const label = () => view.root.findByType("badge" as ElementType).props.label;
@@ -47,42 +47,42 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
       await new Promise((resolve) => setTimeout(resolve, 5));
     });
   };
-  const transient = { sandbox: "unknown", sandboxLookupError: "transient" } as const;
+  const transient = { sandbox: "unknown", instanceLookupError: "transient" } as const;
 
   await refetch(transient);
-  assert.equal(label(), "Pod · Sandbox reconnecting…");
+  assert.equal(label(), "Pod · Workspace reconnecting…");
   assert.doesNotMatch(view.root.findByType("badge" as ElementType).props.accessibilityLabel, /ready/i);
   await refetch(transient);
-  assert.equal(label(), "Pod · Sandbox status unavailable");
+  assert.equal(label(), "Pod · Workspace status unavailable");
   await refetch(transient);
-  assert.equal(label(), "Pod · Sandbox status unavailable");
+  assert.equal(label(), "Pod · Workspace status unavailable");
 
   await refetch({ sandbox: "running" });
   assert.equal(label(), "Pod");
   await refetch(transient);
-  assert.equal(label(), "Pod · Sandbox reconnecting…");
+  assert.equal(label(), "Pod · Workspace reconnecting…");
   await act(async () => {
     client.setQueryData(key, { ...transient, reconnectUntil: Date.now() + 50 });
   });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 75));
   });
-  assert.equal(label(), "Pod · Sandbox status unavailable");
+  assert.equal(label(), "Pod · Workspace status unavailable");
 
-  await refetch({ sandbox: "unknown", sandboxLookupError: "controller-draining" });
+  await refetch({ sandbox: "unknown", instanceLookupError: "controller-draining" });
   assert.equal(label(), "Pod · Waiting for previous controller");
-  await refetch({ sandbox: "unknown", sandboxLookupError: "unauthorized" });
-  assert.equal(label(), "Pod · Sandbox access denied");
+  await refetch({ sandbox: "unknown", instanceLookupError: "unauthorized" });
+  assert.equal(label(), "Pod · Workspace access denied");
   await refetch({ sandbox: "unknown" });
-  assert.equal(label(), "Pod · Sandbox status unavailable");
+  assert.equal(label(), "Pod · Workspace status unavailable");
   await refetch({ ...transient, setup: { state: "failed", startedAt: "2026-12-07" } });
   assert.equal(label(), "Pod · Setup failed");
 
-  for (const [sandbox, suffix] of [
-    ["starting", "Provisioning sandbox…"], ["failed", "Sandbox failed"],
-    ["stopping", "Sandbox stopping"], ["stuck", "Sandbox stuck stopping"],
+  for (const [workspace, suffix] of [
+    ["starting", "Provisioning workspace…"], ["failed", "Workspace failed"],
+    ["stopping", "Workspace stopping"], ["stuck", "Workspace stuck stopping"],
   ] as const) {
-    await refetch({ sandbox });
+    await refetch({ sandbox: workspace });
     assert.equal(label(), `Pod · ${suffix}`);
   }
 });

@@ -7,22 +7,24 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 // Enrollment is limited to cold Pods created under this leader. The durable
 // parking record allows an explicit return after a leadership change.
 type localParking struct{ c *Controller }
 type coldLaunch struct {
-	Principal, Sandbox, Profile, ServiceUID, PodUID, Shape string
-	Session                                                uint64
-	Temporary                                              []string
-	Request                                                map[string]json.RawMessage
-	Labels                                                 map[string]string
-	Claims                                                 map[string]claimPin
+	Principal, Sandbox        string
+	Pool                      string `json:"Profile"`
+	ServiceUID, PodUID, Shape string
+	Session                   uint64
+	Temporary                 []string
+	Request                   map[string]json.RawMessage
+	Labels                    map[string]string
+	Claims                    map[string]claimPin
 }
 
 type parkingRecord struct {
@@ -79,7 +81,7 @@ func (c *Controller) parked(name string) bool {
 
 // Removing the session finalizer also unlocks reuse of the physical name.
 // Each container must have positive termination evidence before this point.
-func (c *Controller) retirementAllowed(ctx context.Context, p *leadership.SandboxPod) bool {
+func (c *Controller) retirementAllowed(ctx context.Context, p *leadership.WorkspacePod) bool {
 	name := p.Metadata.Name
 	r, n, err := c.parkingRecord(name)
 	if err != nil {
@@ -106,11 +108,11 @@ func (c *Controller) live(ctx context.Context, name string) bool {
 	return ctx.Err() == nil && c.leader != nil && c.leader.Accepting() && !c.writers.busy(name) && c.activityFor(name).active == 0
 }
 
-func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leadership.SandboxPod) {
-	name := c.workspaceName(call)
+func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leadership.WorkspacePod) {
+	name := pod.Metadata.Name
 	c.fresh.Delete(name)
-	r := coldLaunch{Principal: call.Principal, Sandbox: name, Profile: call.Profile, PodUID: pod.Metadata.UID, ServiceUID: c.writers.serviceUID, Request: make(map[string]json.RawMessage), Labels: launchAnnotations(call.Identity)}
-	profile, ok := c.profile(r.Principal, r.Profile)
+	r := coldLaunch{Principal: call.Principal, Sandbox: name, Pool: call.Pool, PodUID: pod.Metadata.UID, ServiceUID: c.writers.serviceUID, Request: make(map[string]json.RawMessage), Labels: launchAnnotations(call.Identity)}
+	pool, ok := c.pool(r.Principal, r.Pool)
 	if !ok || !r.matches(c, pod) {
 		return
 	}
@@ -126,7 +128,7 @@ func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leaders
 	if err != nil || r.Session == 0 {
 		return
 	}
-	m, shape, err := r.render(c, profile)
+	m, shape, err := r.render(c, pool)
 	if err != nil || !r.layout(c, pod, m) {
 		return
 	}
@@ -151,8 +153,8 @@ func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leaders
 	c.fresh.Store(name, r)
 }
 
-func (r coldLaunch) matches(c *Controller, p *leadership.SandboxPod) bool {
-	if p == nil || p.Metadata.Name != r.Sandbox || r.PodUID == "" || p.Metadata.UID != r.PodUID || p.Metadata.ResourceVersion == "" || p.Metadata.DeletionTimestamp != nil || !c.writers.owns(p, r.Principal) || r.ServiceUID != c.writers.serviceUID || p.Metadata.Labels[poolLabel] != "" || p.Metadata.Labels[assignmentLabel] != "" || !slices.Contains(p.Metadata.Finalizers, sessionstorage.Finalizer) || p.Metadata.Annotations[profileAnnotation] != r.Profile {
+func (r coldLaunch) matches(c *Controller, p *leadership.WorkspacePod) bool {
+	if p == nil || p.Metadata.Name != r.Sandbox || r.PodUID == "" || p.Metadata.UID != r.PodUID || p.Metadata.ResourceVersion == "" || p.Metadata.DeletionTimestamp != nil || !c.writers.owns(p, r.Principal) || r.ServiceUID != c.writers.serviceUID || p.Metadata.Labels[poolLabel] != "" || p.Metadata.Labels[assignmentLabel] != "" || !slices.Contains(p.Metadata.Finalizers, sessionstorage.Finalizer) || p.Metadata.Annotations[poolAnnotation] != r.Pool {
 		return false
 	}
 	return slices.ContainsFunc(p.Metadata.Owners, func(o leadership.Owner) bool {
@@ -160,8 +162,8 @@ func (r coldLaunch) matches(c *Controller, p *leadership.SandboxPod) bool {
 	})
 }
 
-func (r coldLaunch) render(c *Controller, profile controllerProfile) (podManifest, string, error) {
-	desired, err := profile.build(r.Sandbox, r.Principal, r.Request, c.mounts.effective(r.Principal, r.Profile, profile.optional))
+func (r coldLaunch) render(c *Controller, pool controllerPool) (podManifest, string, error) {
+	desired, err := pool.build(r.Sandbox, r.Principal, r.Request, c.mounts.effective(r.Principal, r.Pool, pool.optional))
 	if err != nil {
 		return desired, "", err
 	}

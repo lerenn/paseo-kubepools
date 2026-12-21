@@ -2,15 +2,16 @@ package controller
 
 import (
 	"context"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 type podInventoryRow struct {
 	Name          string     `json:"name"`
 	Namespace     string     `json:"namespace"`
-	Profile       string     `json:"profile"`
+	Pool          string     `json:"profile"`
 	Privileged    bool       `json:"privileged"`
 	ReservationID string     `json:"reservationId,omitempty"`
 	WorkspaceSlot string     `json:"workspaceSlot,omitempty"`
@@ -22,30 +23,40 @@ type podInventoryRow struct {
 }
 
 func (c *Controller) Pods(ctx context.Context, call Request) (any, error) {
-	selector := managedLabel + "=" + managedBy + "," + instanceLabel + "=" + c.writers.serviceName + "," + principalLabel + "=" + call.Principal
-	pods, err := c.writers.client.ListSandboxPods(ctx, selector)
+	selector := managedSelector + "," + instanceLabel + "=" + c.writers.serviceName + "," + principalLabel + "=" + call.Principal
+	pods, err := c.writers.client.ListWorkspacePods(ctx, selector)
 	if err != nil {
 		return nil, err
+	}
+	slots := map[string]string{}
+	for current, prior := range c.keys {
+		slots[prior] = current
 	}
 	rows := make([]podInventoryRow, 0, len(pods))
 	for _, pod := range pods {
 		if !c.writers.owns(&pod, call.Principal) {
 			continue
 		}
-		name := pod.Metadata.Annotations[profileAnnotation]
-		if profile, ok := c.profile(call.Principal, name); ok {
-			rows = append(rows, inventoryRow(&pod, name, profile.docker))
+		name := pod.Metadata.Annotations[poolAnnotation]
+		if pool, ok := c.pool(call.Principal, name); ok {
+			row := inventoryRow(&pod, name, pool.docker)
+			key, _ := workspaceid.Pair(row.WorkspaceSlot)
+			// Only the correlation key follows the Gateway's current Service.
+			if slot, ok := slots[key]; ok {
+				row.WorkspaceSlot = slot
+			}
+			rows = append(rows, row)
 		}
 	}
 	return map[string]any{"pods": rows, "instance": c.writers.serviceName}, nil
 }
 
-func inventoryRow(pod *leadership.SandboxPod, profile string, privileged bool) podInventoryRow {
+func inventoryRow(pod *leadership.WorkspacePod, pool string, privileged bool) podInventoryRow {
 	status := podStatus(pod)
 	slot := slotWorkspace(pod)
 	row := podInventoryRow{
 		Name: pod.Metadata.Name, Namespace: pod.Metadata.Namespace,
-		Profile: profile, Privileged: privileged,
+		Pool: pool, Privileged: privileged,
 		WorkspaceSlot: slot,
 		WarmPool:      slot == "",
 		Phase:         status.Phase, Reason: limitMessage(inventoryReason(pod)),
@@ -69,7 +80,7 @@ func inventoryRow(pod *leadership.SandboxPod, profile string, privileged bool) p
 	return row
 }
 
-func inventoryReason(pod *leadership.SandboxPod) string {
+func inventoryReason(pod *leadership.WorkspacePod) string {
 	if pod.Status.Reason != "" {
 		return pod.Status.Reason
 	}

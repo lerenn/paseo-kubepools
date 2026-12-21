@@ -20,8 +20,8 @@ type orderedJSON []jsonField
 
 // MountSelectionKey and Mount.Revision preserve existing ConfigMap selections
 // across a controller upgrade. Enabled states refer to this exact mount.
-func MountSelectionKey(principal, profile string) string {
-	return hashString("[" + jsString(principal) + "," + jsString(profile) + "]")
+func MountSelectionKey(principal, pool string) string {
+	return hashString("[" + jsString(principal) + "," + jsString(pool) + "]")
 }
 
 func (m Mount) Revision(id string) string {
@@ -33,23 +33,27 @@ func (m Mount) Revision(id string) string {
 
 // Node's revisions hash JSON.stringify output. Preserve normal object-key
 // order from the configuration while spelling JSON scalars the same way.
-func profileRevisions(data []byte) (string, string, error) {
+func executionRevisions(data []byte) (string, string, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
-		return "", "", errors.New("profile must be an object")
+		return "", "", errors.New("pool must be an object")
 	}
 	fields, err := readFields(decoder)
 	if err != nil {
 		return "", "", err
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return "", "", errors.New("invalid profile JSON")
+		return "", "", errors.New("invalid pool JSON")
 	}
 	encode := func(skip ...string) string {
 		var kept orderedJSON
 		for _, field := range fields {
+			// Preserve the original wire key in revision hashes.
+			if field.key == "poolChange" {
+				field.key = "profileChange"
+			}
 			if !slices.Contains(skip, field.key) {
 				kept = append(kept, field)
 			}

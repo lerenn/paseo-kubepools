@@ -23,7 +23,7 @@ func Command(mappings []Mapping, workspace string, command []string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"sh", "-c", linkSessionState, "sbx-session-storage"}
+	args := []string{"sh", "-c", linkSessionState, "workspace-session-storage"}
 	for _, mapping := range mappings {
 		if !mapping.valid() {
 			return nil, errors.New("invalid session storage mapping")

@@ -19,13 +19,13 @@ const (
 )
 
 type Config struct {
-	Client                     Client
-	LeaseName, PodName, PodUID string
-	PrepareToLead              func() error
-	EnableDrainRecords         bool
-	ControllerDrainDeadline    time.Duration
-	Now                        func() time.Time
-	LogError                   func(error)
+	Client                                     Client
+	LeaseName, DeploymentName, PodName, PodUID string
+	PrepareToLead                              func() error
+	EnableDrainRecords                         bool
+	ControllerDrainDeadline                    time.Duration
+	Now                                        func() time.Time
+	LogError                                   func(error)
 }
 
 type Runtime struct {
@@ -444,7 +444,7 @@ func (r *Runtime) deployment(ctx context.Context, metadata Metadata) (string, in
 	}
 	deployment := controllerOwner(set.Metadata, "Deployment")
 	revision, err := strconv.ParseInt(set.Metadata.Annotations[revisionAnnotation], 10, 64)
-	if deployment == nil || err != nil || revision <= 0 {
+	if deployment == nil || (r.DeploymentName != "" && deployment.Name != r.DeploymentName) || err != nil || revision <= 0 {
 		return "", 0, nil
 	}
 	return deployment.UID, revision, nil

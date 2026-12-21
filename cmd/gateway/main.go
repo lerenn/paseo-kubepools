@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/lerenn/paseo-kubepools/internal/poolconfig"
 	"log"
 	"os"
 	"os/signal"
@@ -11,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/gateway"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/gateway"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 func main() {
@@ -33,6 +34,10 @@ func run(signals context.Context) error {
 		return err
 	}
 	var config gateway.Config
+	raw, err = poolconfig.Normalize(raw, true)
+	if err != nil {
+		return err
+	}
 	if err := json.Unmarshal(raw, &config); err != nil {
 		return err
 	}

@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { connectionSchema, profileId, settingsSchema } from "./settings.js";
+import { connectionSchema, poolId, settingsSchema } from "./settings.js";
 
 export const checkStatus = z.enum(["ok", "fail", "unknown"]);
 export const check = z.object({ id: z.string(), label: z.string(), status: checkStatus, detail: z.string() });
@@ -14,10 +14,10 @@ const quantities = z.object({
   "ephemeral-storage": z.string().optional(),
 });
 
-export const sandboxProfile = z.object({
+export const executionPool = z.object({
   id: z.string(),
   label: z.string(),
-  // SSH keys sandboxes mount from the shared home (sandbox.ssh), when enabled.
+  // SSH keys workspaces mount from the shared home (poolDefaults.ssh), when enabled.
   ssh: z.object({
     path: z.string().regex(/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/).refine((path) => !path.split("/").some((part) => part === "." || part === "..")),
     // Hosts, or host/owner prefixes (github.com/example-org), Git reaches over SSH.
@@ -38,19 +38,19 @@ export const sandboxProfile = z.object({
   controller: z.string().optional(),
   clusterDisplayName: z.string().trim().min(1).max(80).regex(/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u).optional().catch(undefined),
 });
-export type SandboxProfile = z.infer<typeof sandboxProfile>;
+export type ExecutionPool = z.infer<typeof executionPool>;
 
-// Connection check and the profiles authorized by the token.
+// Connection check and the pools authorized by the token.
 export const controllerCheck = defineRpc({
   name: "controller.check",
   input: connectionSchema,
-  output: z.object({ checks: z.array(check), profiles: z.array(sandboxProfile), type: endpointType.optional() }),
+  output: z.object({ checks: z.array(check), pools: z.array(executionPool), type: endpointType.optional() }),
 });
 
-const sandboxPod = z.object({
+const instancePod = z.object({
   name: z.string().min(1),
   namespace: z.string().min(1),
-  profile: z.string(),
+  pool: z.string(),
   controller: z.string(),
   reservationId: z.string().regex(/^[a-f0-9]{32}$/).optional().catch(undefined),
   warmPool: z.boolean(),
@@ -65,13 +65,13 @@ const podWorkspace = z.object({
   setup: podSetupState.optional(),
 });
 export const podInventory = z.object({
-  pods: z.array(sandboxPod.extend({ workspaceId: z.string().optional() })),
+  pods: z.array(instancePod.omit({ pool: true }).extend({ workspaceId: z.string().optional(), profile: z.string() }).transform(({profile, ...pod}) => ({...pod, pool: profile}))),
   unavailable: z.array(z.string()),
 });
 export const warmPreparation = z.object({
   reservationId: z.string().regex(/^[a-f0-9]{32}$/),
   connectionId: z.string(),
-  profile: z.string(),
+  pool: z.string(),
   status: z.enum(["checkout", "submodules", "waiting"]),
   startedAt: z.number().int().positive().optional(),
 });
@@ -81,25 +81,25 @@ export const podsList = defineRpc({
   name: "pods.list",
   input: z.object({}),
   output: z.object({
-    pods: z.array(sandboxPod.extend({
+    pods: z.array(instancePod.extend({
       connectionId: z.string(), connectionName: z.string(), workspace: podWorkspace.optional(),
     })),
     observedAt: z.number().int().positive().optional(),
     preparations: z.array(warmPreparation.extend({ connectionName: z.string() })).optional(),
     waiting: z.array(podWorkspace.extend({
-      id: z.string(), profile: z.string().optional(), setup: z.enum(["pending", "failed"]),
+      id: z.string(), pool: z.string().optional(), setup: z.enum(["pending", "failed"]),
     })),
     unavailable: z.array(z.string()),
   }),
 });
 
-export const sandboxState = z.enum(["running", "starting", "stopping", "stuck", "failed", "absent", "unknown"]);
-export type SandboxState = z.infer<typeof sandboxState>;
+export const instanceState = z.enum(["running", "starting", "stopping", "stuck", "failed", "absent", "unknown"]);
+export type InstanceState = z.infer<typeof instanceState>;
 export const checkoutState = z.enum(["moving", "failed"]);
 export const workspaceProgress = z.object({
   checkout: checkoutState.optional(),
-  sandbox: sandboxState,
-  sandboxLookupError: z.enum(["transient", "unauthorized", "controller-draining"]).optional(),
+  sandbox: instanceState,
+  instanceLookupError: z.enum(["transient", "unauthorized", "controller-draining"]).optional(),
   setup: z.lazy(() => workspaceSetup).optional(),
 });
 export type WorkspaceProgress = z.infer<typeof workspaceProgress>;
@@ -113,10 +113,10 @@ export const workspaceRow = workspaceProgress.extend({
   name: z.string(),
   title: z.string().optional(),
   directory: z.string(),
-  assignedProfile: z.string().optional(),
+  assignedPool: z.string().optional(),
   assignedPrivilege: z.boolean().optional(),
   assignedConnection: z.string().optional(),
-  createdWithProfile: z.boolean(),
+  createdWithPool: z.boolean(),
 });
 export const workspacesList = defineRpc({
   name: "workspaces.list",
@@ -143,17 +143,17 @@ export const workspaceSetupRetry = defineRpc({
   input: z.object({ workspaceId: z.string().min(1).max(200) }),
   output: z.object({ setup: workspaceSetup }),
 });
-// The workspace's last sandbox restart after a pod failure (for 10 minutes), or a crash kept by the crash-loop guard.
+// The workspace's last workspace restart after a pod failure (for 10 minutes), or a crash kept by the crash-loop guard.
 // One call for every badge: the daemon's own record, never a controller request.
-export const sandboxRestarts = defineRpc({
+export const instanceRestarts = defineRpc({
   name: "sandbox.restarts",
   input: z.object({}),
   // kept: the pod crashed again soon after a restart and was kept; launches fail until it is stopped.
   output: z.object({ restarts: z.record(z.string(), z.object({ reason: z.string(), short: z.string(), at: z.string(), kept: z.boolean() })) }),
 });
 
-// Stops and removes a workspace's sandbox (it is recreated at the next launch).
-export const sandboxStop = defineRpc({
+// Stops and removes the workspace pod (it is recreated at the next launch).
+export const instanceStop = defineRpc({
   name: "sandbox.stop",
   input: z.object({ workspaceId: z.string().min(1).max(200), revision: z.string() }),
   output: z.object({}),
@@ -186,23 +186,23 @@ export const prepareCheckout = defineRpc({
   input: z.object({
     projectId: z.string().min(1).max(200),
     ref: z.string().max(512),
-    execution: z.union([z.literal("local"), z.object({ connectionId: z.string().max(200), profile: z.string().max(63) })]).optional(),
+    execution: z.union([z.literal("local"), z.object({ connectionId: z.string().max(200), pool: z.string().max(63) })]).optional(),
   }),
   output: z.object({}),
 });
 
 export const executionOptions = defineRpc({
   name: "execution.options",
-  input: z.object({ connectionId: profileId.optional() }),
+  input: z.object({ connectionId: poolId.optional() }),
   output: z.object({
     localAllowed: z.boolean(),
-    connectionId: profileId.optional(),
-    profiles: z.array(sandboxProfile.pick({ id: true, label: true, privileged: true }).extend({ description: z.string() })),
+    connectionId: poolId.optional(),
+    pools: z.array(executionPool.pick({ id: true, label: true, privileged: true }).extend({ description: z.string() })),
     error: z.string().optional(),
   }),
 });
 
-const mountTarget = z.object({ connectionId: profileId, profile: profileId });
+const mountTarget = z.object({ connectionId: poolId, pool: poolId });
 export const readWarmPool = defineRpc({
   name: "profile.warm-pool.read",
   input: mountTarget,
@@ -220,7 +220,7 @@ export const readWarmPool = defineRpc({
 
 const mountRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const mountAccess = z.enum(["ro", "rw"]);
-export const profileMounts = z.object({
+export const poolMounts = z.object({
   required: z.array(z.object({
     label: z.string(),
     source: z.string(),
@@ -229,7 +229,7 @@ export const profileMounts = z.object({
     access: mountAccess,
     mapping: z.boolean().optional(),
     link: z.boolean().optional(),
-    // Newer controllers: what the mount is, its group, and its path in the sandbox.
+    // Newer controllers: what the mount is, its group, and its path in the workspace.
     kind: z.enum(["worktree", "repository", "source", "home", "session", "volume", "slot", "internal"]).optional(),
     name: z.string().max(120).optional(),
     group: z.string().max(80).optional(),
@@ -239,7 +239,7 @@ export const profileMounts = z.object({
     daemon: z.string().optional(),
   })),
   optional: z.array(z.object({
-    id: profileId,
+    id: poolId,
     claimName: z.string(),
     subPath: z.string(),
     mountPath: z.string(),
@@ -252,28 +252,28 @@ export const profileMounts = z.object({
   warm: z.boolean(),
 });
 
-export type ProfileMounts = z.infer<typeof profileMounts>;
+export type PoolMounts = z.infer<typeof poolMounts>;
 
-export const readProfileMounts = defineRpc({
+export const readPoolMounts = defineRpc({
   name: "profile.mounts.read",
   input: mountTarget,
-  output: profileMounts,
+  output: poolMounts,
 });
 
-export const setProfileMount = defineRpc({
+export const setPoolMount = defineRpc({
   name: "profile.mounts.set",
-  input: mountTarget.extend({ id: profileId, enabled: z.boolean(), revision: mountRevision }),
-  output: profileMounts,
+  input: mountTarget.extend({ id: poolId, enabled: z.boolean(), revision: mountRevision }),
+  output: poolMounts,
 });
 
-// The sandbox API levels this plugin speaks to the Gateway, mirrored from internal/gateway/upstream.go.
+// The workspace API levels this plugin speaks to the Gateway, mirrored from internal/gateway/upstream.go.
 // Requests name the level they are written in; the Gateway echoes it. A missing header means a
 // Gateway from before v0.8.3, which speaks level 2.
-export const sandboxApiHeader = "x-paseo-sandbox-api";
-export const supportedSandboxApis: readonly number[] = [2];
-export const sandboxApi = Math.max(...supportedSandboxApis);
-export const sandboxApiSupportedHeader = "x-paseo-sandbox-api-supported";
-export const initialSandboxApi = Math.min(...supportedSandboxApis);
+export const workspaceApiHeader = "x-paseo-sandbox-api";
+export const supportedWorkspaceApis: readonly number[] = [2];
+export const workspaceApi = Math.max(...supportedWorkspaceApis);
+export const workspaceApiSupportedHeader = "x-paseo-sandbox-api-supported";
+export const initialWorkspaceApi = Math.min(...supportedWorkspaceApis);
 
 // The level to write the next request at, given the levels the Gateway advertised. A Gateway
 // without the supported header predates v0.8.3 and reads only level 2.
@@ -281,12 +281,12 @@ export function levelForPeer(advertised: string | string[] | undefined): number 
   if (Array.isArray(advertised)) return undefined;
   const peer = advertised === undefined ? [2]
     : advertised.split(",").map((part) => part.trim()).filter((part) => /^[1-9][0-9]{0,3}$/.test(part)).map(Number);
-  const shared = peer.filter((value) => supportedSandboxApis.includes(value));
+  const shared = peer.filter((value) => supportedWorkspaceApis.includes(value));
   return shared.length ? Math.max(...shared) : undefined;
 }
-export function compatibleSandboxApi(value: string | string[] | undefined): boolean {
+export function compatibleWorkspaceApi(value: string | string[] | undefined): boolean {
   if (value === undefined) return true;
-  return typeof value === "string" && /^[1-9][0-9]{0,3}$/.test(value) && supportedSandboxApis.includes(Number(value));
+  return typeof value === "string" && /^[1-9][0-9]{0,3}$/.test(value) && supportedWorkspaceApis.includes(Number(value));
 }
 
 // Controllers may append "(privileged)" to a label; views that mark privilege separately drop it.

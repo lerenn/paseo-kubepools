@@ -4,15 +4,15 @@ import (
 	"context"
 	"slices"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 type parkingView struct {
 	parking.Snapshot
 	record   parkingRecord
 	seq      int
-	pod      *leadership.SandboxPod
+	pod      *leadership.WorkspacePod
 	manifest podManifest
 }
 
@@ -29,12 +29,16 @@ func (l localParking) Lookup(ctx context.Context, principal, name, id string) (p
 func (l localParking) observe(ctx context.Context, principal, name, id string) (parkingView, error) {
 	c := l.c
 	var v parkingView
+	resolved, pod, err := c.resolveInstance(ctx, principal, name)
+	if err != nil || resolved != name || pod != nil && pod.Metadata.Name != name {
+		return v, errParkingUnavailable
+	}
 	r, n, err := c.parkingRecord(name)
 	if err != nil || n != 0 && r.Launch.Principal != principal {
 		return v, errParkingUnavailable
 	}
 	v.record, v.seq = r, n
-	v.Sandbox, v.Principal, v.Profile = name, principal, r.Launch.Profile
+	v.Sandbox, v.Principal, v.Pool = name, principal, r.Launch.Pool
 	v.Revision = revision([]any{n, r})
 	latest := len(r.History) - 1
 	if id != "" {
@@ -51,10 +55,6 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			}
 			return v, nil
 		}
-	}
-	pod, err := c.client.GetSandbox(ctx, name)
-	if err != nil {
-		return v, err
 	}
 	v.pod = pod
 	if n != 0 && r.State != "running" {
@@ -77,7 +77,7 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		if pod == nil || !c.writers.owns(pod, principal) {
 			return v, errParkingUnavailable
 		}
-		v.Profile = pod.Metadata.Annotations[profileAnnotation]
+		v.Pool = pod.Metadata.Annotations[poolAnnotation]
 		v.State = "running"
 		v.Revision = revision([]any{v.Revision, pod.Metadata.UID, pod.Metadata.ResourceVersion})
 		if id != "" && r.Launch.PodUID != pod.Metadata.UID {
@@ -103,7 +103,7 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			return v, nil
 		}
 		r.Launch = known.(coldLaunch)
-		if !r.Launch.matches(c, pod) || r.Launch.Principal != principal || r.Launch.Profile != v.Profile {
+		if !r.Launch.matches(c, pod) || r.Launch.Principal != principal || r.Launch.Pool != v.Pool {
 			return v, nil
 		}
 		inode, err := c.store.SessionInode(name, name)
@@ -111,14 +111,14 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			return v, nil
 		}
 	}
-	profile, ok := c.profile(principal, v.Profile)
+	pool, ok := c.pool(principal, v.Pool)
 	if !ok || !c.live(ctx, name) || c.replacements.has(name) {
 		return v, nil
 	}
 	if held, err := c.replacements.handoffFor(name); err != nil || held != nil {
 		return v, nil
 	}
-	desired, _, err := r.Launch.render(c, profile)
+	desired, _, err := r.Launch.render(c, pool)
 	if err != nil || pod != nil && !r.Launch.layout(c, pod, desired) {
 		return v, nil
 	}
@@ -195,7 +195,7 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 		}
 		// Normal graceful termination, conditional on both UID and resourceVersion.
 		// The existing writer finalizer completes session retirement asynchronously.
-		return c.client.DeleteSandbox(ctx, v.pod, true)
+		return c.client.DeleteWorkspace(ctx, v.pod, true)
 	case op.Action == "requeue" && v.CanRequeue:
 		return l.restore(ctx, &v, commit)
 	default:
@@ -220,7 +220,7 @@ func (l localParking) restore(ctx context.Context, v *parkingView, commit func(s
 	if inode, err := c.store.SessionInode(name, ""); err != nil || inode != r.Session {
 		return errParkingUnavailable
 	}
-	if current, err := c.client.GetSandbox(ctx, name); err != nil || current != nil {
+	if current, err := c.client.GetWorkspace(ctx, name); err != nil || current != nil {
 		return errParkingUnavailable
 	}
 	if _, err := r.claims(ctx, c, v.manifest, false); err != nil {
@@ -229,7 +229,7 @@ func (l localParking) restore(ctx context.Context, v *parkingView, commit func(s
 	if !r.temporaryGone(ctx, c) || !c.jobsGone(ctx, v.record.Jobs) || !c.live(ctx, name) {
 		return errParkingUnavailable
 	}
-	created, err := c.client.CreateSandbox(ctx, desired.object)
+	created, err := c.client.CreateWorkspace(ctx, desired.object)
 	if err != nil || created == nil || created.Metadata.UID == r.PodUID {
 		return errParkingUnavailable
 	}

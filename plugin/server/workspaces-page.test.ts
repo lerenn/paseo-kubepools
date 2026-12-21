@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { controllerCheck, podsList, portForwards, workspacesList, type workspaceRow } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
 
-test("Workspaces shows sandbox assignments regardless of pod state", async (t) => {
+test("Workspaces shows workspace assignments regardless of pod state", async (t) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   t.mock.module("react-native", { namedExports: {
     Text: "text", View: "view", Pressable: "button", StyleSheet: { create: (styles: unknown) => styles },
@@ -15,27 +15,27 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
     ExternalLink: "link", Icon: "icon", Loading: "loading", ScrollView: "scroll",
     Select: "select", SettingsSelect: "select", SettingsSwitch: "switch", TextInput: "input",
   } });
-  const daemon = { id: "ppm", name: "PPM daemon", directory: "/ppm", sandbox: "absent" as const, createdWithProfile: false };
-  const assigned = { assignedConnection: "lab", assignedProfile: "standard", createdWithProfile: true };
+  const daemon = { id: "ppm", name: "PPM daemon", directory: "/ppm", sandbox: "absent" as const, createdWithPool: false };
+  const assigned = { assignedConnection: "demo", assignedPool: "standard", createdWithPool: true };
   const startedAt = "2026-12-07T10:00:00Z";
   const setup = { state: "pending" as const, startedAt };
   let workspaces: Array<typeof workspaceRow._output> = [
     daemon,
-    { ...assigned, id: "pending", name: "Pending sandbox", directory: "/pending/" + "long-directory-".repeat(12), sandbox: "starting" },
-    { ...assigned, id: "stopped", name: "Stopped sandbox", directory: "/stopped", sandbox: "absent" },
+    { ...assigned, id: "pending", name: "Pending workspace", directory: "/pending/" + "long-directory-".repeat(12), sandbox: "starting" },
+    { ...assigned, id: "stopped", name: "Stopped workspace", directory: "/stopped", sandbox: "absent" },
     { ...assigned, id: "checkout", name: "Checkout workspace", directory: "/checkout", sandbox: "running", checkout: "moving" },
     { ...assigned, id: "setup", name: "Setup workspace", directory: "/setup", sandbox: "running", setup },
     { ...assigned, id: "provisioning", name: "Provisioning workspace", directory: "/provisioning", sandbox: "absent", setup: { ...setup, provisioning: true } },
     { ...assigned, id: "failed", name: "Failed workspace", directory: "/failed", sandbox: "failed", setup: { startedAt, state: "failed", provisioning: true } },
     { ...assigned, id: "ready", name: "Ready workspace", directory: "/ready", sandbox: "running" },
     { ...assigned, id: "markdown", name: "Generated title", title: "In PR [Paseo Playbooks PR #432](https://github.com/lerenn/pa", directory: "/markdown", sandbox: "running" },
-    { ...assigned, id: "stuck", name: "Stuck sandbox", directory: "/stuck", sandbox: "stuck" },
+    { ...assigned, id: "stuck", name: "Stuck workspace", directory: "/stuck", sandbox: "stuck" },
   ];
   const values = settingsSchema.parse({
-    connections: [{ id: "lab", name: "Lab", gateway: true, controllerUrl: "https://gateway", tokenFile: "/token" }],
+    connections: [{ id: "demo", name: "Demo", gateway: true, controllerUrl: "https://gateway", tokenFile: "/token" }],
   });
-  const pod = { name: "sandbox-" + "a".repeat(56), namespace: "sandbox-namespace", profile: "standard",
-    controller: "backend", connectionId: "lab", connectionName: "Lab", warmPool: false, state: "ready", phase: "Running" };
+  const pod = { name: "workspace-" + "a".repeat(32), namespace: "pool-namespace", pool: "standard",
+    controller: "backend", connectionId: "demo", connectionName: "Demo", warmPool: false, state: "ready", phase: "Running" };
   const inventory = { pods: [pod], waiting: [], unavailable: [] };
   const forwardRequests: unknown[] = [];
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
@@ -51,16 +51,16 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
       if (rpc === workspacesList) return { workspaces };
       if (rpc === podsList) return inventory;
       assert.equal(rpc, controllerCheck);
-      return { checks: [{ id: "auth", status: "ok" }], profiles: [{ id: "standard", label: "Standard", privileged: false }] };
+      return { checks: [{ id: "auth", status: "ok" }], pools: [{ id: "standard", label: "Standard", privileged: false }] };
     },
   } });
-  const { SandboxScreen } = await import("../client/screen.js");
+  const { KubePoolsScreen } = await import("../client/screen.js");
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
   const client = new QueryClient();
-  const podsKey = ["paseo-sandboxes.pods", "lab", "r"];
+  const podsKey = ["paseo-kubepools.pods", "demo", "r"];
   client.setQueryData(podsKey, inventory);
   const screen = (compact: boolean) => createElement(QueryClientProvider, { client },
-    createElement(SandboxScreen as ElementType, { theme, host: { id: "lab" }, layout: { compact } }));
+    createElement(KubePoolsScreen as ElementType, { theme, host: { id: "demo" }, layout: { compact } }));
   let view!: ReactTestRenderer;
   await act(async () => {
     view = create(screen(true));
@@ -83,21 +83,21 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
   }
 
   const display = () => JSON.stringify(view.toJSON());
-  assert.match(display(), /Pending sandbox.*?Provisioning sandbox/);
+  assert.match(display(), /Pending workspace.*?Provisioning workspace/);
   assert.match(display(), /Checkout workspace.*?Updating checkout/);
   assert.match(display(), /Setup workspace.*?Setting up/);
-  assert.match(display(), /Provisioning workspace.*?Provisioning sandbox/);
-  assert.match(display(), /Failed workspace.*?Sandbox provisioning failed.*?Retry provisioning/);
-  assert.match(display(), /Ready workspace.*?Sandbox ready/);
+  assert.match(display(), /Provisioning workspace.*?Provisioning workspace/);
+  assert.match(display(), /Failed workspace.*?Workspace provisioning failed.*?Retry provisioning/);
+  assert.match(display(), /Ready workspace.*?Workspace ready/);
   assert.match(display(), /In PR Paseo Playbooks PR #432/);
   assert.doesNotMatch(display(), /github\.com\/lerenn\/pa/);
-  assert.match(display(), /Stopped sandbox.*No sandbox.*Change profile for Stopped sandbox/);
-  assert.match(display(), /Stop sandbox for Pending sandbox/);
+  assert.match(display(), /Stopped workspace.*No running workspace.*Change pool for Stopped workspace/);
+  assert.match(display(), /Stop workspace for Pending workspace/);
   assert.match(display(), /Stuck stopping, ask an administrator/);
-  assert.doesNotMatch(display(), /PPM daemon|Enable sandbox|Stop sandbox for Stuck sandbox/);
+  assert.doesNotMatch(display(), /PPM daemon|Enable workspace|Stop workspace for Stuck workspace/);
 
   await checkWidths(() => {
-    const list = view.root.findByProps({ accessibilityLabel: "Sandbox workspaces" });
+    const list = view.root.findByProps({ accessibilityLabel: "Workspaces in pools" });
     assert.equal(list.parent?.props.horizontal, undefined);
     const path = list.findAllByProps({ selectable: true }).find((cell) =>
       cell.children.includes(workspaces[1]!.directory));
@@ -106,7 +106,7 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
     assert.equal(path.props.numberOfLines, 1);
     assert.equal(path.parent?.props.style.minWidth, 0);
     assert.equal(path.parent?.parent?.props.style[0].flexWrap, "wrap");
-    assert.doesNotMatch(display(), /Sandboxed chat/);
+    assert.doesNotMatch(display(), /Workspace chat/);
   });
 
   const forwardButton = view.root.findAllByType("button" as ElementType)
@@ -128,9 +128,9 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
     button.findAllByType("text" as ElementType).some((label) => label.children.includes("Refresh status")));
   assert.ok(refresh);
   await act(async () => refresh.props.onPress());
-  assert.match(display(), /No sandbox workspaces on this host/);
+  assert.match(display(), /No pool workspaces on this host/);
   assert.doesNotMatch(display(), /PPM daemon|role":"table"/);
-  await checkWidths(() => assert.match(display(), /No sandbox workspaces on this host/));
+  await checkWidths(() => assert.match(display(), /No pool workspaces on this host/));
 
   const podsTab = view.root.findAllByProps({ accessibilityRole: "tab", accessibilityLabel: "Pods" })[0]!;
   await act(async () => podsTab.props.onPress());
@@ -143,11 +143,11 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
 
   await act(async () => { client.setQueryData(podsKey, { ...inventory, pods: [] }); });
   await checkWidths(() => {
-    assert.match(display(), /No sandbox pods/);
+    assert.match(display(), /No workspace pods/);
     assert.equal(view.root.findAllByProps({ role: "table" }).length, 0);
   });
-  const profilesTab = view.root.findAllByProps({ accessibilityRole: "tab", accessibilityLabel: "Profiles" })[0]!;
-  await act(async () => profilesTab.props.onPress());
+  const poolsTab = view.root.findAllByProps({ accessibilityRole: "tab", accessibilityLabel: "Pools" })[0]!;
+  await act(async () => poolsTab.props.onPress());
   await checkWidths(() => {
     const defaultButton = view.root.findAllByType("button" as ElementType).find(({ props }) =>
       props.accessibilityLabel?.startsWith("Default for new workspaces,"));

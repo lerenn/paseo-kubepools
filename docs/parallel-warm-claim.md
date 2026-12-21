@@ -45,7 +45,7 @@ Every process the plugin starts for a workspace passes through `agent.open.befor
 
 ### Can anything run against the old tree?
 
-**No agent, terminal or command, sandboxed or local.** Paseo starts every one of them through a plugin request hook: `agent.open.before` (agents, including history and resume), `terminal.create.before` (terminals and workspace scripts), and `command.run.before` (setup, teardown and other worktree commands). The hook awaits the update before it returns, whatever the workspace's route, Local included. A launch that arrives before the update finishes either waits or fails. It is never started, so no process ever has the old tree as its working directory. In particular, Paseo's native setup only runs after the gate, against the new tree.
+**No agent, terminal or command, pool-backed or local.** Paseo starts every one of them through a plugin request hook: `agent.open.before` (agents, including history and resume), `terminal.create.before` (terminals and workspace scripts), and `command.run.before` (setup, teardown and other worktree commands). The hook awaits the update before it returns, whatever the workspace's route, Local included. A launch that arrives before the update finishes either waits or fails. It is never started, so no process ever has the old tree as its working directory. In particular, Paseo's native setup only runs after the gate, against the new tree.
 
 **What can still see or touch the old tree is the daemon itself, outside the hooks:**
 - **Reads:** the file explorer, Git status and diff views, and branch and ahead/behind badges. These show the old tree for at most the update time, then refresh.

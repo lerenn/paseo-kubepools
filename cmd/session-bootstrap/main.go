@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strconv"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionbootstrap"
+	"github.com/lerenn/paseo-kubepools/internal/sessionbootstrap"
 )
 
 func main() {

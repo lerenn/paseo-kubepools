@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 func secureFixture(t *testing.T) (*fixture, *tls.Config) {

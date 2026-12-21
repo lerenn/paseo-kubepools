@@ -1,12 +1,12 @@
 // Checks the chart's session-claim admission policy on a disposable cluster.
 // Usage: node examples/session-admission/test.mjs <admin kubeconfig>
-// Pod requests are server-side dry-runs, except one sandbox pod that is created to test
+// Pod requests are server-side dry-runs, except one workspace pod that is created to test
 // ephemeral containers and finalizer removal, then removed.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { buildPod } from "../../.github/scripts/sandbox-fixtures.mjs";
+import { buildPod } from "../../.github/scripts/workspace-fixtures.mjs";
 
 const [kubeconfig] = process.argv.slice(2);
 if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
@@ -30,7 +30,7 @@ function run(command, args, { input, denied } = {}) {
 const kubectl = (args, options) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=10s", ...args], options);
 
 const values = run("scripts/helm-installation", ["config/installation-values.example.yaml", "standard"]);
-const rendered = run("helm", ["template", release, "charts/paseo-sandboxes", "-n", namespace, "-f", "-"], { input: values });
+const rendered = run("helm", ["template", release, "charts/paseo-kubepools", "-n", namespace, "-f", "-"], { input: values });
 const objects = rendered.split(/^---$/m).map((doc) => doc.trim()).filter(Boolean)
   .map((doc) => JSON.parse(run("yq", ["-o=json", "."], { input: doc }))).filter(Boolean);
 const find = (kind) => objects.filter((object) => object.kind === kind);
@@ -40,9 +40,9 @@ const [deployment] = find("Deployment");
 const [job] = find("Job");
 const config = JSON.parse(find("ConfigMap").find((map) => map.data?.["config.json"]).data["config.json"]);
 const controller = deployment.metadata.name;
-const [profileName] = Object.keys(config.profiles);
-const profile = config.profiles[profileName];
-const claim = profile.sessionPersistence.claimName;
+const [poolName] = Object.keys(config.pools);
+const pool = config.pools[poolName];
+const claim = pool.sessionPersistence.claimName;
 assert.ok(policy && binding && job, "Every backend renders the session-claim policy, binding and bootstrap Job.");
 
 const users = {
@@ -59,7 +59,7 @@ for (const [name, user] of Object.entries(users)) {
 }
 kubectl(["apply", "-f", "-"], { input: JSON.stringify({ apiVersion: "v1", kind: "List", items: [policy, binding] }) });
 
-const denied = /Only Paseo sandbox pods|ephemeral containers/;
+const denied = /Only Paseo workspace pods|ephemeral containers/;
 const dryRun = (pod, user, options) =>
   kubectl(["--as", user, "-n", namespace, "create", "--dry-run=server", "-o", "json", "-f", "-"],
     { input: JSON.stringify(pod), ...options });
@@ -74,9 +74,9 @@ async function eventually(check) {
 }
 
 // Pod shapes as the controller, the ReplicaSet controller and the Job controller create them.
-const sandboxName = "sbx-" + "a".repeat(32);
-const sandbox = (git = { layout: "none" }, gitDir) => buildPod(sandboxName, "daemon", profileName, profile,
-  { root: profile.worktree.basePath + "/example", gitDir, git },
+const workspaceName = "workspace-" + "a".repeat(32);
+const workspacePod = (git = { layout: "none" }, gitDir) => buildPod(workspaceName, "daemon", poolName, pool,
+  { root: pool.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const fromTemplate = (template, name, owner) => ({
   apiVersion: "v1", kind: "Pod",
@@ -90,22 +90,29 @@ const bootstrapPod = () => fromTemplate(job.spec.template, job.metadata.name + "
 const sessionMount = (pod, container = 0) => pod.spec.containers[container].volumeMounts.find((m) => m.name === "session-storage");
 
 // The three allowed shapes, and nothing else that references the claim.
-await eventually(() => dryRun(sandbox(), users.intruder, { denied }));
+await eventually(() => dryRun(workspacePod(), users.intruder, { denied }));
 dryRun(controllerPod(), users.intruder, { denied });
 dryRun(bootstrapPod(), users.intruder, { denied });
-await eventually(() => dryRun(sandbox(), users.controller));
+await eventually(() => dryRun(workspacePod(), users.controller));
+const previous = workspacePod();
+previous.metadata.name = "sbx-" + "b".repeat(32);
+sessionMount(previous).subPath = "data/slots/" + previous.metadata.name;
+dryRun(previous, users.controller);
+const assignedAtCreation = workspacePod();
+assignedAtCreation.metadata.labels["paseo.dev/assignment"] = previous.metadata.name;
+dryRun(assignedAtCreation, users.controller, { denied });
 dryRun(controllerPod(), users.replicaSet);
 dryRun(bootstrapPod(), users.job);
-// Every sandbox, Standard included, mounts the Git metadata that would run code as the daemon read-only.
-const gitDir = profile.repository.basePath + "/example/.git";
-const linked = () => sandbox({ layout: "linked", admin: "example" }, gitDir);
+// Every workspace, Standard included, mounts the Git metadata that would run code as the daemon read-only.
+const gitDir = pool.repository.basePath + "/example/.git";
+const linked = () => workspacePod({ layout: "linked", admin: "example" }, gitDir);
 dryRun(linked(), users.controller);
-dryRun(sandbox({ layout: "linked", admin: "example", parked: true }, gitDir), users.controller);
-dryRun(sandbox({ layout: "standalone" }), users.controller);
+dryRun(workspacePod({ layout: "linked", admin: "example", parked: true }, gitDir), users.controller);
+dryRun(workspacePod({ layout: "standalone" }), users.controller);
 const gitDenied = /mount the workspace's Git directory read-only/;
 const mainMounts = (p) => p.spec.containers[0].volumeMounts;
 const at = (p, path) => mainMounts(p).find((m) => m.mountPath === path);
-const workspaceRoot = profile.worktree.basePath + "/example";
+const workspaceRoot = pool.worktree.basePath + "/example";
 for (const [make, change] of [
   [linked, (p) => { delete at(p, gitDir).readOnly; }],
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/refs")), 1); }],
@@ -113,16 +120,16 @@ for (const [make, change] of [
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/worktrees")), 1); }],
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/logs")), 1); }],
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/worktrees/example/logs")), 1); }],
-  [() => sandbox({ layout: "standalone" }), (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, workspaceRoot + "/.git/logs")), 1); }],
+  [() => workspacePod({ layout: "standalone" }), (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, workspaceRoot + "/.git/logs")), 1); }],
   [linked, (p) => { delete at(p, gitDir + "/worktrees/example/commondir").readOnly; }],
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/worktrees/example/gitdir")), 1); }],
   [linked, (p) => { delete at(p, workspaceRoot + "/.git").readOnly; }],
   [linked, (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "none"; }],
   [linked, (p) => { delete p.metadata.annotations["paseo.dev/git-layout"]; }],
   [linked, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/other"; }],
-  [() => sandbox({ layout: "standalone" }), (p) => { delete at(p, workspaceRoot + "/.git").readOnly; }],
-  [() => sandbox({ layout: "standalone" }), (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, workspaceRoot + "/.git")), 1); }],
-  [() => sandbox(), (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "standalone"; }],
+  [() => workspacePod({ layout: "standalone" }), (p) => { delete at(p, workspaceRoot + "/.git").readOnly; }],
+  [() => workspacePod({ layout: "standalone" }), (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, workspaceRoot + "/.git")), 1); }],
+  [() => workspacePod(), (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "standalone"; }],
 ]) {
   const pod = make();
   change(pod);
@@ -132,18 +139,18 @@ for (const [make, change] of [
 // Submodule repositories get the main repository's treatment, seven mounts each.
 {
   const submodules = [{ module: "sub", admin: "example" }, { module: "sub/modules/nest", admin: "example" }];
-  const withSubmodules = () => sandbox({ layout: "linked", admin: "example", submodules }, gitDir);
+  const withSubmodules = () => workspacePod({ layout: "linked", admin: "example", submodules }, gitDir);
   dryRun(withSubmodules(), users.controller);
   const layoutVariants = [
     { module: ".audio library (+)", admin: "worktree preview" },
     { module: ".audio library (+)/modules/nested (+)", admin: "gitdir" },
     { module: "test helper", admin: "logs" },
   ];
-  dryRun(sandbox({ layout: "linked", admin: "example", submodules: layoutVariants }, gitDir), users.controller);
+  dryRun(workspacePod({ layout: "linked", admin: "example", submodules: layoutVariants }, gitDir), users.controller);
   const manyCount = Number(process.env.SUBMODULES ?? 128);
   const many = Array.from({ length: manyCount }, (_, i) => ({ module: i < manyCount / 2 ? `m${i}` : `m${i - Math.floor(manyCount / 2)}/modules/n${i}`, admin: "example" }));
   const started = Date.now();
-  dryRun(sandbox({ layout: "linked", admin: "example", submodules: many }, gitDir), users.controller);
+  dryRun(workspacePod({ layout: "linked", admin: "example", submodules: many }, gitDir), users.controller);
   console.log(`128 submodules admitted by the session-claim policy in ${Date.now() - started} ms`);
   const subMount = (p, suffix) => p.spec.containers[0].volumeMounts.find((m) => m.mountPath === `${gitDir}/modules/${suffix}`);
   for (const change of [
@@ -181,8 +188,8 @@ for (const [make, change] of [
 }
 // This backend has no shared home, so SSH is off: the generated Git config volume is denied.
 {
-  const withGitConfig = sandbox();
-  withGitConfig.spec.volumes.push({ name: "sandbox-git", configMap: { name: `${controller}-sandbox-git` } });
+  const withGitConfig = workspacePod();
+  withGitConfig.spec.volumes.push({ name: "sandbox-git", configMap: { name: `${controller}-workspace-git` } });
   withGitConfig.spec.containers[0].volumeMounts.push({ name: "sandbox-git", mountPath: "/etc/paseo/gitconfig", subPath: "gitconfig", readOnly: true });
   dryRun(withGitConfig, users.controller, { denied: /SSH key files and the generated Git config/ });
 }
@@ -210,7 +217,7 @@ dryRun(cloner, users.intruder, { denied: /ephemeral volumes/ });
 for (const change of [
   (p) => { delete sessionMount(p).subPath; },
   (p) => { sessionMount(p).subPath = "data"; },
-  (p) => { sessionMount(p).subPath = "data/slots/sbx-" + "b".repeat(32); },
+  (p) => { sessionMount(p).subPath = "data/slots/workspace-" + "b".repeat(32); },
   (p) => { delete sessionMount(p).subPath; sessionMount(p).subPathExpr = "data/slots/$(POD)"; },
   (p) => { sessionMount(p).mountPath = "/claim"; },
   (p) => { p.spec.containers[0].volumeMounts.push({ name: "session-storage", mountPath: "/root-view" }); },
@@ -218,18 +225,18 @@ for (const change of [
   (p) => { p.spec.volumes.find((v) => v.name === "session-storage").name = "renamed";
     sessionMount(p).name = "renamed"; },
   (p) => { p.spec.containers.push({ name: "sidecar", image: "registry.example.invalid/app:1",
-    volumeMounts: [{ name: "session-storage", mountPath: "/s", subPath: "data/slots/" + sandboxName }] }); },
+    volumeMounts: [{ name: "session-storage", mountPath: "/s", subPath: "data/slots/" + workspaceName }] }); },
   (p) => { p.spec.initContainers = [{ name: "init", image: "registry.example.invalid/app:1",
     volumeMounts: [{ name: "session-storage", mountPath: "/s" }] }]; },
   (p) => { p.metadata.finalizers = []; },
   (p) => { p.spec.containers[0].securityContext.runAsUser = 10001; },
   (p) => { p.spec.containers[0].securityContext.runAsGroup = 0; },
   (p) => { p.spec.containers[0].securityContext.privileged = true; },
-  (p) => { p.metadata.name = "not-a-sandbox"; },
+  (p) => { p.metadata.name = "not-a-workspace"; },
 ]) {
-  const pod = sandbox();
+  const pod = workspacePod();
   change(pod);
-  dryRun(pod, users.controller, { denied: /Only Paseo sandbox pods|Invalid value|must be unique|Forbidden/ });
+  dryRun(pod, users.controller, { denied: /Only Paseo workspace pods|Invalid value|must be unique|Forbidden/ });
 }
 for (const change of [
   (p) => { delete sessionMount(p).subPath; },
@@ -274,22 +281,22 @@ for (const change of [
   dryRun(pod, users.job, { denied });
 }
 
-// A real sandbox pod: debug containers cannot reach the claim, and the controller can
+// A real workspace pod: debug containers cannot reach the claim, and the controller can
 // still remove its finalizer while the spec stays frozen.
-const live = sandbox();
+const live = workspacePod();
 live.metadata.ownerReferences = [];
 kubectl(["--as", users.controller, "-n", namespace, "create", "-f", "-"], { input: JSON.stringify(live) });
-kubectl(["-n", namespace, "patch", "pod", sandboxName, "--subresource=ephemeralcontainers", "--type=strategic",
+kubectl(["-n", namespace, "patch", "pod", workspaceName, "--subresource=ephemeralcontainers", "--type=strategic",
   "--dry-run=server", "-p", JSON.stringify({ spec: { ephemeralContainers: [{ name: "debug", image: "busybox",
     volumeMounts: [{ name: "session-storage", mountPath: "/everything" }] }] } })], { denied: /ephemeral containers/ });
-kubectl(["-n", namespace, "patch", "pod", sandboxName, "--subresource=ephemeralcontainers", "--type=strategic",
+kubectl(["-n", namespace, "patch", "pod", workspaceName, "--subresource=ephemeralcontainers", "--type=strategic",
   "--dry-run=server", "-p", JSON.stringify({ spec: { ephemeralContainers: [{ name: "debug", image: "busybox" }] } })],
   { denied: /ephemeral containers/ });
-kubectl(["--as", users.controller, "-n", namespace, "patch", "pod", sandboxName, "--type=json", "--dry-run=server",
+kubectl(["--as", users.controller, "-n", namespace, "patch", "pod", workspaceName, "--type=json", "--dry-run=server",
   "-p", JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
-kubectl(["-n", namespace, "patch", "pod", sandboxName, "--type=json",
+kubectl(["-n", namespace, "patch", "pod", workspaceName, "--type=json",
   "-p", JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
-kubectl(["-n", namespace, "delete", "pod", sandboxName, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
+kubectl(["-n", namespace, "delete", "pod", workspaceName, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
 kubectl(["delete", "-f", "-"], { input: JSON.stringify({ apiVersion: "v1", kind: "List", items: [binding, policy] }) });
 kubectl(["delete", "namespace", namespace, "--wait=false"]);
-console.log("Session-claim admission allowed only the sandbox, controller and bootstrap shapes, and denied ephemeral containers.");
+console.log("Session-claim admission allowed only the workspace, controller and bootstrap shapes, and denied ephemeral containers.");

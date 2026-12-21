@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 type writerFence struct {
@@ -72,14 +72,14 @@ func newWriterFence(endpoint, tokenFile, caFile string) (*writerFence, error) {
 	}, nil
 }
 
-func (f *writerFence) eligible(pod *leadership.SandboxPod) bool {
+func (f *writerFence) eligible(pod *leadership.WorkspacePod) bool {
 	return f != nil &&
 		pod.Metadata.DeletionTimestamp != nil && pod.Spec.NodeName != "" &&
 		(pod.Status.Phase == "Failed" || pod.Status.Phase == "Succeeded") &&
 		slices.Contains(pod.Metadata.Finalizers, sessionstorage.Finalizer)
 }
 
-func (f *writerFence) stopped(ctx context.Context, pod *leadership.SandboxPod) (bool, error) {
+func (f *writerFence) stopped(ctx context.Context, pod *leadership.WorkspacePod) (bool, error) {
 	identity := writerIdentity{
 		Namespace: pod.Metadata.Namespace,
 		Name:      pod.Metadata.Name,

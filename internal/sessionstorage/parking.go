@@ -3,6 +3,7 @@ package sessionstorage
 import (
 	"bytes"
 	"errors"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,7 +15,7 @@ import (
 // Use a separate immutable entry per transition. An exclusive link arbitrates
 // concurrent writers even if both controllers read the same old head.
 func (s *Store) Parking(name string) ([]byte, int, error) {
-	if !identity.MatchString(name) {
+	if !workspaceid.Valid(name) {
 		return nil, 0, errors.New("invalid parking target")
 	}
 	dir := filepath.Join(s.root, "parking-"+name)
@@ -47,7 +48,7 @@ func (s *Store) Parking(name string) ([]byte, int, error) {
 }
 
 func (s *Store) AppendParking(name string, previous int, raw []byte) error {
-	if !identity.MatchString(name) || previous < 0 || len(raw) == 0 || len(raw) > 1<<20 {
+	if !workspaceid.Valid(name) || previous < 0 || len(raw) == 0 || len(raw) > 1<<20 {
 		return errors.New("invalid parking record")
 	}
 	dir := filepath.Join(s.root, "parking-"+name)
@@ -84,7 +85,7 @@ func (s *Store) AppendParking(name string, previous int, raw []byte) error {
 // SessionInode follows the same directory through Retire and Activate. Never
 // initialize an empty replacement when the parked directory is missing.
 func (s *Store) SessionInode(name, pod string) (uint64, error) {
-	if !identity.MatchString(name) || pod != "" && !identity.MatchString(pod) {
+	if !workspaceid.Valid(name) || pod != "" && !workspaceid.Valid(pod) {
 		return 0, ErrBound
 	}
 	current, err := s.BoundPod(name)

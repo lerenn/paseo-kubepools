@@ -3,14 +3,14 @@ import type { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ExternalLink, Icon, Loading, ScrollView, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useRpc, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { controllerCheck, portForwards, prepareSettingsSave, sandboxStop, workspaceSetupRetry, workspacesList, type SandboxProfile } from "../shared/contracts.js";
+import { controllerCheck, portForwards, prepareSettingsSave, instanceStop, workspaceSetupRetry, workspacesList, type ExecutionPool } from "../shared/contracts.js";
 import { WorktreeSetupCard, launchLabel } from "./worktree-setup.js";
 import {
-  isConfigured, needsGatewayMigration, namedConnectionSchema, sandboxSettings, settingsSchema, standardConnectionId,
+  isConfigured, needsGatewayMigration, namedConnectionSchema, poolSettings, settingsSchema, standardConnectionId,
   type Configuration, type NamedConnection,
 } from "../shared/settings.js";
-import { executionProfiles } from "../shared/execution.js";
-import { ProfilePage } from "./profile-details.js";
+import { executionPools } from "../shared/execution.js";
+import { PoolPage } from "./pool-details.js";
 import { PodsPage } from "./pods.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
@@ -19,7 +19,7 @@ const controllerIcon = "Server";
 const TABS = [
   { id: "workspaces", label: "Workspaces", icon: "FolderGit2" },
   { id: "pods", label: "Pods", icon: "Box" },
-  { id: "profiles", label: "Profiles", icon: "Layers" },
+  { id: "pools", label: "Pools", icon: "Layers" },
   { id: "connection", label: "Gateway", icon: controllerIcon },
 ] as const;
 
@@ -31,7 +31,7 @@ const connectionFields = [
   {
     key: "controllerUrl",
     label: "Gateway HTTPS URL",
-    placeholder: "https://sandbox.example.internal",
+    placeholder: "https://gateway.example.internal",
     help: "Ask your administrator for the private Gateway HTTPS endpoint. The Paseo daemon must be able to reach it over HTTP/2. After entering the URL and file paths, select Check connection, then Save Gateway.",
   },
   {
@@ -55,27 +55,27 @@ const statusLabels = {
   // An administrator must confirm the old pod's writer is gone; see the stuck-Terminating runbook.
   stuck: "Stuck stopping, ask an administrator",
   failed: "Failed",
-  absent: "No sandbox",
+  absent: "No running workspace",
   unknown: "Unavailable",
 } as const;
 
 type ControllerCheck = z.infer<typeof controllerCheck.output>;
 
-function profileAvailability(connection: NamedConnection, result: ControllerCheck | null | undefined) {
+function poolAvailability(connection: NamedConnection, result: ControllerCheck | null | undefined) {
   if (!isConfigured(connection)) return "Set the HTTPS URL and token file in Gateway.";
-  if (result === undefined) return "Checking for authorized profiles…";
-  if (result === null) return "Profile discovery failed.";
+  if (result === undefined) return "Checking for authorized pools…";
+  if (result === null) return "Pool discovery failed.";
   const reach = result.checks.find(({ id }) => id === "reach");
   const auth = result.checks.find(({ id }) => id === "auth");
   if (reach?.status === "fail") return "Endpoint unreachable.";
   if (auth?.status === "fail") return auth.detail;
   if (auth?.status !== "ok") return "Check the endpoint and credential files in Gateway.";
-  return result.profiles.length === 0 ? "No profiles authorized for this token." : null;
+  return result.pools.length === 0 ? "No pools authorized for this token." : null;
 }
 
 function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
   config: Configuration;
-  rows: { connection: NamedConnection; profile: SandboxProfile }[];
+  rows: { connection: NamedConnection; pool: ExecutionPool }[];
   theme: PluginScreenProps["theme"];
   disabled: boolean;
   onChange(value: Configuration["defaultExecution"]): void;
@@ -83,19 +83,19 @@ function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
   const [open, setOpen] = useState(false);
   const choices: { key: string; label: string; value: Configuration["defaultExecution"] }[] = [
     { key: "none", label: "No default", value: null },
-    ...(!config.requireSandboxProfile ? [{ key: "local", label: "Local", value: "local" as const }] : []),
-    ...rows.map(({ connection, profile }) => ({
-      key: `${connection.id}:${profile.id}`,
-      label: executionProfiles([profile])[0].label,
-      value: { connectionId: connection.id, profile: profile.id, privileged: profile.privileged },
+    ...(!config.requirePool ? [{ key: "local", label: "Local", value: "local" as const }] : []),
+    ...rows.map(({ connection, pool }) => ({
+      key: `${connection.id}:${pool.id}`,
+      label: executionPools([pool])[0].label,
+      value: { connectionId: connection.id, pool: pool.id, privileged: pool.privileged },
     })),
   ];
   const current = config.defaultExecution;
   const selected = choices.find(({ value }) => value === current ||
     (value && value !== "local" && current && current !== "local" &&
-      value.connectionId === current.connectionId && value.profile === current.profile &&
+      value.connectionId === current.connectionId && value.pool === current.pool &&
       value.privileged === current.privileged));
-  const label = selected?.label ?? `${current === "local" ? "Local" : current?.profile} (unavailable)`;
+  const label = selected?.label ?? `${current === "local" ? "Local" : current?.pool} (unavailable)`;
 
   return (
     <View style={{ gap: 6, minWidth: 0 }}>
@@ -134,11 +134,11 @@ function blankConnection(id: string, name = ""): NamedConnection {
   return { id, name, gateway: true, controllerUrl: "", tokenFile: "", caFile: "" };
 }
 
-export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
-  const settings = useSettings(sandboxSettings);
+export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
+  const settings = useSettings(poolSettings);
   const check = useRpc(controllerCheck);
   const list = useRpc(workspacesList);
-  const stop = useRpc(sandboxStop);
+  const stop = useRpc(instanceStop);
   const forward = useRpc(portForwards);
   const retrySetup = useRpc(workspaceSetupRetry);
   const prepareSave = useRpc(prepareSettingsSave);
@@ -150,7 +150,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
     checks: Map<string, ControllerCheck | null>;
   } | null>(null);
   const [rows, setRows] = useState<Awaited<ReturnType<typeof list>>["workspaces"] | null>(null);
-  const [selection, setSelection] = useState<{ workspace: string; connectionId: string; profile?: string } | null>(null);
+  const [selection, setSelection] = useState<{ workspace: string; connectionId: string; pool?: string } | null>(null);
   const [confirmation, setConfirmation] = useState<{ id: string; revision: string } | null>(null);
   const [portEditor, setPortEditor] = useState<{
     workspaceId: string;
@@ -201,7 +201,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
           if (current) setRows(workspaces);
         }, () => {
           if (current) setRows((previous) => previous?.map((row) => ({
-            ...row, sandbox: "unknown", sandboxLookupError: undefined, setup: undefined, checkout: undefined,
+            ...row, sandbox: "unknown", instanceLookupError: undefined, setup: undefined, checkout: undefined,
           })) ?? null);
         }).finally(() => { if (current) poll(); });
       }, 5_000);
@@ -237,30 +237,30 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   const migrating = needsGatewayMigration(config);
   const gateway = migrating ? undefined : config.connections[0];
   const validated = editor && namedConnectionSchema.safeParse(editor.connection);
-  const sandboxRows = tab === "workspaces" ? rows?.flatMap((row) => {
+  const workspaceRows = tab === "workspaces" ? rows?.flatMap((row) => {
     const connection = config.connections.find(({ id }) => id === row.assignedConnection);
     return connection ? [{ row, connection }] : [];
   }) : undefined;
-  const available = config.connections.filter(({ id }) => checks?.get(id)?.profiles.length);
+  const available = config.connections.filter(({ id }) => checks?.get(id)?.pools.length);
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 21 };
   const pad = layout.compact ? 16 : 28;
 
-  function choose(workspace: string, connectionId: string, profile?: string) {
-    const standard = checks?.get(connectionId)?.profiles.find(({ id, privileged }) => id === "standard" && !privileged);
-    setSelection({ workspace, connectionId, profile: profile ?? standard?.id });
+  function choose(workspace: string, connectionId: string, pool?: string) {
+    const standard = checks?.get(connectionId)?.pools.find(({ id, privileged }) => id === "standard" && !privileged);
+    setSelection({ workspace, connectionId, pool: pool ?? standard?.id });
   }
 
-  const profileSources = tab === "profiles" ? config.connections.map((connection) => {
+  const poolSources = tab === "pools" ? config.connections.map((connection) => {
     const result = checks?.get(connection.id);
-    return { connection, result, status: profileAvailability(connection, result) };
+    return { connection, result, status: poolAvailability(connection, result) };
   }) : [];
-  const profileRows = profileSources.flatMap(({ connection, result, status }) =>
-    status ? [] : (result?.profiles ?? []).map((profile) => ({ connection, profile })),
+  const poolRows = poolSources.flatMap(({ connection, result, status }) =>
+    status ? [] : (result?.pools ?? []).map((pool) => ({ connection, pool })),
   );
 
-  const profileControlsDisabled = busy || settings.status !== "ready";
-  const defaultPicker = tab === "profiles" && <DefaultExecutionPicker config={config} rows={profileRows} theme={theme}
-    disabled={profileControlsDisabled}
+  const poolControlsDisabled = busy || settings.status !== "ready";
+  const defaultPicker = tab === "pools" && <DefaultExecutionPicker config={config} rows={poolRows} theme={theme}
+    disabled={poolControlsDisabled}
     onChange={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))} />;
 
   return (
@@ -271,7 +271,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             <Icon name="Boxes" size={26} color={theme.colors.accentForeground} />
           </View>
           <View style={{ flex: 1, gap: 2 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: layout.compact ? 20 : 24, fontWeight: "700" }}>Kubernetes Sandboxes</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: layout.compact ? 20 : 24, fontWeight: "700" }}>KubePools</Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>Run a workspace's agents, terminals and commands in a Kubernetes pod.</Text>
           </View>
           <ExternalLink href={setupGuide}>Setup guide</ExternalLink>
@@ -306,7 +306,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             disabled={busy || settings.status !== "ready"}
             onSave={(worktreeSetup) => action(() => save({ ...config, worktreeSetup }))} />}
           {migrating && <Text accessibilityRole="alert" style={text}>
-            Saved workspace assignments are waiting for Gateway migration. Ask your administrator to confirm that the Gateway is ready and old sandboxes have stopped, then open Gateway to migrate.
+            Saved workspace assignments are waiting for Gateway migration. Ask your administrator to confirm that the Gateway is ready and old workspaces have stopped, then open Gateway to migrate.
           </Text>}
           {tab === "connection" && <Card theme={theme} icon={controllerIcon} title="Gateway" description="Use the Gateway URL and one credential provided by your administrator.">
             {gateway && <Text style={text}>{gateway.controllerUrl}</Text>}
@@ -345,7 +345,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                         workspaces: migrating ? config.workspaces.map((workspace) => ({
                           ...workspace,
                           connectionId: connection.id,
-                          privileged: workspace.profile ? workspace.privileged ?? (workspace.profile === "docker") : workspace.privileged,
+                          privileged: workspace.pool ? workspace.privileged ?? (workspace.pool === "docker") : workspace.privileged,
                         })) : config.workspaces,
                       });
                       setEditor(null);
@@ -368,16 +368,16 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             )}
           </Card>}
 
-          {tab === "profiles" && (
-            <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
-              disabled={profileControlsDisabled} defaultPicker={defaultPicker}
+          {tab === "pools" && (
+            <PoolPage theme={theme} rows={poolRows} config={config} revision={revision}
+              disabled={poolControlsDisabled} defaultPicker={defaultPicker}
               onRefresh={() => setDiscoveryRun((run) => run + 1)}>
-              <SettingsSwitch label="Require a sandbox profile"
-                hint="Require an authorized profile for workspace agent sessions, terminals and setup commands. Existing sessions and unassigned workspace history and teardown stay available."
-                value={config.requireSandboxProfile} disabled={busy || migrating || settings.status !== "ready"}
-                onValueChange={(required) => void action(() => save({ ...config, requireSandboxProfile: required }))} />
-              {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
-              {profileSources.map(({ connection, status }) => status && (
+              <SettingsSwitch label="Require a pool"
+                hint="Require an authorized pool for workspace agent sessions, terminals and setup commands. Existing sessions and unassigned workspace history and teardown stay available."
+                value={config.requirePool} disabled={busy || migrating || settings.status !== "ready"}
+                onValueChange={(required) => void action(() => save({ ...config, requirePool: required }))} />
+              {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available pools.</Text>}
+              {poolSources.map(({ connection, status }) => status && (
                 <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
                   <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
                     {connection.name} <Text style={text}>{connection.id}</Text>
@@ -385,19 +385,19 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                   <Text style={text}>{status}</Text>
                 </View>
               ))}
-            </ProfilePage>
+            </PoolPage>
           )}
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces"
             headerActions={<Button theme={theme} label="Refresh status" icon="RefreshCw" quiet disabled={busy || settings.status !== "ready"}
               onPress={() => void action(async () => setRows((await list({})).workspaces))} />}>
-            {sandboxRows?.length === 0 && <Text style={text}>No sandbox workspaces on this host.</Text>}
-            {!available.length && sandboxRows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one profile.</Text> : null}
-            {sandboxRows && sandboxRows.length > 0 &&
-              <View accessibilityLabel="Sandbox workspaces" style={[workspaceList.frame, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
-                {sandboxRows.map(({ row, connection }, index) => {
-                  const chosen = checks?.get(connection.id)?.profiles.find(({ id, privileged }) =>
-                    id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
+            {workspaceRows?.length === 0 && <Text style={text}>No pool workspaces on this host.</Text>}
+            {!available.length && workspaceRows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one pool.</Text> : null}
+            {workspaceRows && workspaceRows.length > 0 &&
+              <View accessibilityLabel="Workspaces in pools" style={[workspaceList.frame, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
+                {workspaceRows.map(({ row, connection }, index) => {
+                  const chosen = checks?.get(connection.id)?.pools.find(({ id, privileged }) =>
+                    id === row.assignedPool && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;
@@ -405,16 +405,16 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                   // Generated titles can be truncated in the middle of a Markdown link.
                   const title = rawTitle.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]*(?:\)|$)/g, "$1");
                   const rowActionLabel = (label: string) => `${label} for ${title}`;
-                  const hasSandbox = row.sandbox !== "absent";
+                  const hasInstance = row.sandbox !== "absent";
                   const phase = launchLabel(row);
                   const status = row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox];
                   const statusColor = row.sandbox === "stuck" || status.includes("failed") || status.includes("denied")
                     ? theme.colors.statusDanger
-                    : phase === "Sandbox ready" ? theme.colors.statusSuccess
+                    : phase === "Workspace ready" ? theme.colors.statusSuccess
                     : row.sandbox === "starting" || row.sandbox === "stopping" || row.setup?.state === "pending" || row.checkout === "moving"
                       ? theme.colors.statusWarning : theme.colors.foregroundMuted;
-                  const choices = choosing ? checks?.get(choosing.connectionId)?.profiles ?? [] : [];
-                  const selected = choices.find(({ id }) => id === choosing?.profile);
+                  const choices = choosing ? checks?.get(choosing.connectionId)?.pools ?? [] : [];
+                  const selected = choices.find(({ id }) => id === choosing?.pool);
                   return (
                     <View key={row.id} style={[workspaceList.item, index > 0 && table.divider, { borderColor: theme.colors.border }]}>
                       <View style={[workspaceList.main, layout.compact && workspaceList.compact]}>
@@ -429,13 +429,13 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                             <Text style={[workspaceList.statusText, { color: theme.colors.foreground }]}>{status}</Text>
                           </View>
                           <Text style={[workspaceList.path, { color: chosen?.privileged ? theme.colors.statusWarning : theme.colors.foregroundMuted }]}>
-                            {chosen?.label ?? row.assignedProfile ?? "Choose a profile"}
+                            {chosen?.label ?? row.assignedPool ?? "Choose a pool"}
                           </Text>
                         </View>
                         <View style={[workspaceList.wrap, !layout.compact && workspaceList.actions]}>
-                          {!hasSandbox && !choosing && (
-                            <Button theme={theme} label="Change profile" icon="Layers" quiet
-                              accessibilityLabel={rowActionLabel("Change profile")}
+                          {!hasInstance && !choosing && (
+                            <Button theme={theme} label="Change pool" icon="Layers" quiet
+                              accessibilityLabel={rowActionLabel("Change pool")}
                               disabled={busy || !available.length}
                               onPress={() => {
                                 setConfirmation(null);
@@ -450,16 +450,16 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                                 setPortEditor({ workspaceId: row.id, input, forwards });
                               }, row.id)} />
                           )}
-                          {hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
-                            <Button theme={theme} label="Stop sandbox" icon="Square" quiet accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(connection)}
+                          {hasInstance && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
+                            <Button theme={theme} label="Stop workspace" icon="Square" quiet accessibilityLabel={rowActionLabel("Stop workspace")} disabled={busy || !isConfigured(connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
                           )}
-                          {!hasSandbox && !choosing && !config.requireSandboxProfile && (
-                            <Button theme={theme} label="Disable sandbox" icon="Ban" quiet accessibilityLabel={rowActionLabel("Disable sandbox")} disabled={busy}
+                          {!hasInstance && !choosing && !config.requirePool && (
+                            <Button theme={theme} label="Use local execution" icon="Ban" quiet accessibilityLabel={rowActionLabel("Use local execution")} disabled={busy}
                               onPress={() => void action(() => save({
                                 ...config,
                                 workspaces: config.workspaces.filter(({ id }) => id !== row.id),
-                                localWorkspaces: row.createdWithProfile ? [...config.localWorkspaces, row.id] : config.localWorkspaces,
+                                localWorkspaces: row.createdWithPool ? [...config.localWorkspaces, row.id] : config.localWorkspaces,
                               }), row.id)} />
                           )}
                         </View>
@@ -502,10 +502,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                       )}
                       {confirming && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
-                          <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
+                          <Text style={text}>Stopping removes the workspace pod. Your Paseo workspace stays available. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                             <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setConfirmation(null)} />
-                            <Button theme={theme} label="Stop and delete sandbox" accessibilityLabel={rowActionLabel("Stop and delete sandbox")} danger disabled={busy}
+                            <Button theme={theme} label="Stop and remove pod" accessibilityLabel={rowActionLabel("Stop and remove pod")} danger disabled={busy}
                               onPress={() => void action(async () => {
                                 await stop({ workspaceId: row.id, revision: confirmation.revision });
                                 if (editingPorts) setPortEditor(null);
@@ -518,22 +518,22 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                       {choosing && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
                           <View accessibilityRole="radiogroup">
-                            {choices.map((profile) => (
-                              <Choice key={profile.id} theme={theme} role="radio" label={profile.label} checked={profile.id === choosing.profile}
-                                description={profile.privileged ? "For trusted workspaces only." : undefined} disabled={busy}
-                                onChange={() => setSelection({ ...choosing, profile: profile.id })} />
+                            {choices.map((pool) => (
+                              <Choice key={pool.id} theme={theme} role="radio" label={pool.label} checked={pool.id === choosing.pool}
+                                description={pool.privileged ? "For trusted workspaces only." : undefined} disabled={busy}
+                                onChange={() => setSelection({ ...choosing, pool: pool.id })} />
                             ))}
                           </View>
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                             <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setSelection(null)} />
                             <Button theme={theme} label="Save workspace route" primary
                               accessibilityLabel={rowActionLabel("Save workspace route")}
-                              disabled={busy || !selected || hasSandbox}
+                              disabled={busy || !selected || hasInstance}
                               onPress={() => void action(async () => {
                                 if (!selected) return;
                                 await save({ ...config, localWorkspaces: config.localWorkspaces.filter((id) => id !== row.id), workspaces: [
                                   ...config.workspaces.filter((w) => w.id !== row.id),
-                                  { id: row.id, connectionId: choosing.connectionId, profile: selected.id, privileged: selected.privileged },
+                                  { id: row.id, connectionId: choosing.connectionId, pool: selected.id, privileged: selected.privileged },
                                 ] });
                                 setSelection(null);
                               }, row.id)} />

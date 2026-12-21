@@ -5,18 +5,18 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
-import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, ControllerError, GatewayUnavailable, SandboxCapacityUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, poolMounts, readPoolMounts, readWarmPool, setPoolMount, instanceRestarts, instanceStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type InstanceState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
+import { isConfigured, workspaceRoute, poolSettings, type Configuration } from "./shared/settings.js";
+import { call, ControllerError, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance, type InstanceStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
 import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { EnsureRetry, serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
 import { checkController } from "./server/check.js";
-import { SandboxRepositoryPending, wrapFor, type LaunchInput } from "./server/hooks.js";
+import { InstanceRepositoryPending, wrapFor, type LaunchInput } from "./server/hooks.js";
 
-import { executionChoice, executionKey, executionProfiles, withWorkspaceExecution } from "./shared/execution.js";
+import { executionChoice, executionKey, executionPools, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
 import { listPods } from "./server/pods.js";
 import { createWarmPlanner } from "./server/warm-pool.js";
@@ -32,31 +32,31 @@ import { prepareGitProtection } from "./server/git.js";
 import { verifyBaseOnOrigin, verifyCheckout } from "./server/verify-checkout.js";
 import { runSafeGit } from "./server/safe-git.js";
 
-function state(sandbox: SandboxStatus): SandboxState {
-  if (!sandbox) return "absent";
-  if (sandbox.deleting) return sandbox.stuckTerminatingSeconds === undefined ? "stopping" : "stuck";
-  if (sandbox.phase === "Failed" || sandbox.phase === "Succeeded") return "failed";
-  return sandbox.ready ? "running" : "starting";
+function state(instance: InstanceStatus): InstanceState {
+  if (!instance) return "absent";
+  if (instance.deleting) return instance.stuckTerminatingSeconds === undefined ? "stopping" : "stuck";
+  if (instance.phase === "Failed" || instance.phase === "Succeeded") return "failed";
+  return instance.ready ? "running" : "starting";
 }
 
-function sandboxLookupFailure(error: unknown): Pick<WorkspaceProgress, "sandbox" | "sandboxLookupError"> {
+function instanceLookupFailure(error: unknown): Pick<WorkspaceProgress, "sandbox" | "instanceLookupError"> {
   if (error instanceof GatewayUnavailable) {
-    return { sandbox: "unknown", sandboxLookupError: error.previousController ? "controller-draining" : "transient" };
+    return { sandbox: "unknown", instanceLookupError: error.previousController ? "controller-draining" : "transient" };
   }
   if (error instanceof ControllerError && (error.status === 401 || error.status === 403)) {
-    return { sandbox: "unknown", sandboxLookupError: "unauthorized" };
+    return { sandbox: "unknown", instanceLookupError: "unauthorized" };
   }
   return { sandbox: "unknown" };
 }
 
 export default function contribute(server: PluginServerContext) {
-  const settings = server.registerSettings(sandboxSettings);
+  const settings = server.registerSettings(poolSettings);
   async function configuration(): Promise<Configuration> {
     const result = await settings.read();
-    if (result.status !== "ready") throw new Error("Kubernetes Sandbox settings are invalid. Open Kubernetes Sandbox to fix them.");
+    if (result.status !== "ready") throw new Error("KubePools settings are invalid. Open KubePools to fix them.");
     return result.values;
   }
-  // Prepared checkouts are built into New workspace; warm pods of every profile mount one each.
+  // Prepared checkouts are built into New workspace; warm pods of every pool mount one each.
   const paseoHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
   // Programs a repository legitimately configures (git-crypt, LFS…) are trusted as first seen.
   configureSafeGit({ trustFile: trustFileName(paseoHome) });
@@ -66,30 +66,30 @@ export default function contribute(server: PluginServerContext) {
       const { repo, pool } = reservation;
       if (!pool) return;
       const config = await configuration();
-      const entry = await setupFor(config.worktreeSetup, { sourceCheckout: repo, profile: `${pool.connectionId}/${pool.profile}` });
+      const entry = await setupFor(config.worktreeSetup, { sourceCheckout: repo, pool: `${pool.connectionId}/${pool.profile}` });
       if (!entry) return;
       return warmSubmodulePolicy(entry, reservation);
     },
   });
   const setupGate = createSetupGate();
-  // Once setup succeeded, and before launches proceed: start the workspace's sandbox with the submodules
+  // Once setup succeeded, and before launches proceed: start the workspace's workspace with the submodules
   // setup created, replacing a pod that doesn't mount them (nothing ran in it yet).
   const startAfterSetup = (paseo: PaseoApi, workspaceId: string, cwd: string) => async () => {
     await launch({ workspaceId, cwd, env: {} }, paseo, { gate: false, withSetup: false, timeoutMs: 5 * 60_000, replaceStale: true });
   };
-  // The configured setup for a workspace's checkout and execution profile, if any.
+  // The configured setup for a workspace's checkout and execution pool, if any.
   async function setupJob(config: Configuration, workspaceId: string, cwd: string): Promise<SetupJob | undefined> {
     const route = workspaceRoute(config, workspaceId);
-    if (!route?.workspace.profile || !config.worktreeSetup.length) return undefined;
+    if (!route?.workspace.pool || !config.worktreeSetup.length) return undefined;
     const repo = await resolveRepo(cwd);
     const sourceCheckout = repo.gitDir ? dirname(repo.gitDir) : repo.root;
-    const entry = await setupFor(config.worktreeSetup, { sourceCheckout, profile: `${route.workspace.connectionId}/${route.workspace.profile}` });
+    const entry = await setupFor(config.worktreeSetup, { sourceCheckout, pool: `${route.workspace.connectionId}/${route.workspace.pool}` });
     // Setup runs repository code on the daemon: only on a base origin's protected branch holds, and only
-    // on a worktree whose files are exactly that commit's (sandboxes can write refs and objects).
+    // on a worktree whose files are exactly that commit's (workspaces can write refs and objects).
     const before = async () => {
       const commit = await runSafeGit(repo.root, ["rev-parse", "--verify", "HEAD^{commit}"], { timeoutMs: 10_000 });
       await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
-      // A sandbox started before refs/replace was read-only could still plant replace refs; refuse them here too.
+      // A workspace started before refs/replace was read-only could still plant replace refs; refuse them here too.
       await prepareGitProtection({ root: repo.root, commonDir: repo.gitDir ?? join(repo.root, ".git"), layout: repo.git.layout,
         ...(repo.git.layout === "linked" && { admin: repo.git.admin }) });
       await verifyCheckout({ worktree: repo.root, commit, commonDir: repo.gitDir ?? join(repo.root, ".git") });
@@ -99,7 +99,7 @@ export default function contribute(server: PluginServerContext) {
   const planner = createWarmPlanner({
     configuration, store: reservations, backgroundPreparation: true, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
   });
-  void planner.start().catch(() => console.error("Kubernetes Sandbox could not load prepared checkouts."));
+  void planner.start().catch(() => console.error("KubePools could not load prepared checkouts."));
   async function gitProject(paseo: PaseoApi, projectId: string | undefined) {
     if (!projectId) return undefined;
     const { projects } = await paseo.projects.list();
@@ -129,7 +129,7 @@ export default function contribute(server: PluginServerContext) {
     const { removed, kept } = await reservations.sweepLegacy(repo, directories,
       [paseoHome, ...(legacyConfig ? [dirname(legacyConfig)] : [])]);
     if (removed.length || kept.length) {
-      console.log(`Kubernetes Sandbox removed ${removed.length} unused legacy prepared checkouts and kept ${kept.length}.`);
+      console.log(`KubePools removed ${removed.length} unused legacy prepared checkouts and kept ${kept.length}.`);
     }
   }
   server.handle(prepareCheckout, async ({ projectId, ref, execution }, { paseo }) => {
@@ -143,7 +143,7 @@ export default function contribute(server: PluginServerContext) {
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
-  // Dead sandbox pods: their replacement is logged and shown on the workspace badge, and agents whose
+  // Dead workspace pods: their replacement is logged and shown on the workspace badge, and agents whose
   // turn they ended are reopened and asked to continue.
   let recoveryApi: PaseoApi | undefined;
   const handoff = createControllerHandoff({
@@ -159,14 +159,14 @@ export default function contribute(server: PluginServerContext) {
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspaceId);
       if (!route || !isConfigured(route.connection)) return false;
       try {
-        await getSandboxProgress(route.connection, workspaceId);
+        await getInstanceProgress(route.connection, workspaceId);
         return false;
       } catch (error) {
         if (error instanceof GatewayUnavailable && error.previousController) return true;
         throw error;
       }
     },
-    log: (error) => console.error("Kubernetes Sandbox: controller handoff:", error),
+    log: (error) => console.error("KubePools: controller handoff:", error),
   });
   let handoffStopped = false;
   let handoffTimer: ReturnType<typeof setTimeout>;
@@ -188,7 +188,7 @@ export default function contribute(server: PluginServerContext) {
       }
       await handoff.poll();
     } catch (error) {
-      console.error("Kubernetes Sandbox: could not check controller handoffs:", error);
+      console.error("KubePools: could not check controller handoffs:", error);
     } finally {
       if (!handoffStopped) handoffTimer = setTimeout(() => void pollHandoff(), 5_000).unref();
     }
@@ -202,7 +202,7 @@ export default function contribute(server: PluginServerContext) {
         : await recoveryApi.workspaces.ref(workspaceId).refresh();
       const route = workspaceRoute(withWorkspaceExecution(config, workspace ? [workspace] : []), workspaceId);
       if (!route || !isConfigured(route.connection)) return undefined;
-      return getSandboxFailure(route.connection, workspaceId);
+      return getInstanceFailure(route.connection, workspaceId);
     },
   });
   const restarted = (workspaceId: string, failure: Parameters<typeof crashRecovery.restarted>[1]) =>
@@ -240,9 +240,9 @@ export default function contribute(server: PluginServerContext) {
     } = {}) {
     recoveryApi = paseo;
     // A workspace adopted from a reserved checkout may still be moving to its base commit.
-    // Nothing starts in it, sandboxed or local, until that is done. Teardown and history only
+    // Nothing starts in it, pool-backed or local, until that is done. Teardown and history only
     // read or remove the workspace, so they are not held back (a failed workspace can be archived).
-    // The gate and the sandbox start share Paseo's 30-second hook budget.
+    // The gate and the workspace start share Paseo's 30-second hook budget.
     const started = Date.now();
     const since = performance.now();
     const identity: Identity = { workspaceId: input.workspaceId ?? undefined, launchId: randomUUID() };
@@ -264,14 +264,14 @@ export default function contribute(server: PluginServerContext) {
     routingOperations++;
     try {
       if (save && save.expires > Date.now() && (await settings.read()).revision === save.revision) {
-        throw new Error("Kubernetes Sandbox routing is being saved. Retry the launch.");
+        throw new Error("KubePools routing is being saved. Retry the launch.");
       }
       const config = await configuration();
       const saved = config.workspaces.some(({ id }) => id === workspaceId) || config.localWorkspaces.includes(workspaceId);
       const savedRoute = workspaceRoute(config, workspaceId);
       const workspace = saved && (input.reuseOnly || !savedRoute) ? undefined
         : await paseo.workspaces.ref(workspaceId).refresh();
-      if (!saved && !workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
+      if (!saved && !workspace) throw new Error("KubePools could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, workspace ? [workspace] : []);
       const routed = Boolean(workspaceRoute(effective, workspaceId));
       if (routed && !input.reuseOnly && (!workspace || workspace.archivingAt || archived.has(workspaceId))) {
@@ -301,7 +301,7 @@ export default function contribute(server: PluginServerContext) {
         if (tracked && wrap) lifecycle("launch", "wrapped", identity, { since });
         return wrap;
       } catch (error) {
-        if (tracked) lifecycle("launch", error instanceof SandboxProvisioningPending || error instanceof SandboxRepositoryPending
+        if (tracked) lifecycle("launch", error instanceof InstanceProvisioningPending || error instanceof InstanceRepositoryPending
           ? "timeout" : "failed", identity, { since });
         throw error;
       }
@@ -314,7 +314,7 @@ export default function contribute(server: PluginServerContext) {
     const current = await settings.read();
     if (current.revision !== revision) throw new Error("Settings changed. Try again.");
     if (routingOperations || (save?.revision === revision && save.expires > Date.now())) {
-      throw new Error("Kubernetes Sandbox has another operation in progress. Try again.");
+      throw new Error("KubePools has another operation in progress. Try again.");
     }
     const pending = { revision, expires: Infinity };
     save = pending;
@@ -328,7 +328,7 @@ export default function contribute(server: PluginServerContext) {
       }
       const previous = current.status === "ready" ? current.values.defaultExecution : null;
       if (values.defaultExecution !== null && JSON.stringify(previous) !== JSON.stringify(values.defaultExecution)) {
-        await workspaceCreationExecution(values, undefined, profiles);
+        await workspaceCreationExecution(values, undefined, pools);
       }
       pending.expires = Date.now() + 10_000;
       return {};
@@ -338,29 +338,29 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  const profileRequests = new Map<string, ReturnType<typeof profiles>>();
+  const poolRequests = new Map<string, ReturnType<typeof pools>>();
   server.handle(executionOptions, async ({ connectionId }) => {
     const snapshot = await settings.read();
-    if (snapshot.status !== "ready") throw new Error("Kubernetes Sandbox settings are unavailable.");
+    if (snapshot.status !== "ready") throw new Error("KubePools settings are unavailable.");
     const config = snapshot.values;
-    const localAllowed = !config.requireSandboxProfile;
+    const localAllowed = !config.requirePool;
     const gateway = config.connections.find((connection) =>
       isConfigured(connection) && (connectionId === undefined || connection.id === connectionId));
-    if (!gateway) return { localAllowed, profiles: [], error: "Configure the Gateway on this host." };
+    if (!gateway) return { localAllowed, pools: [], error: "Configure the Gateway on this host." };
     try {
       const key = JSON.stringify([snapshot.revision, gateway.id]);
-      let request = profileRequests.get(key);
+      let request = poolRequests.get(key);
       if (!request) {
-        request = profiles(gateway, 5_000).finally(() => profileRequests.delete(key));
-        profileRequests.set(key, request);
+        request = pools(gateway, 5_000).finally(() => poolRequests.delete(key));
+        poolRequests.set(key, request);
       }
       const allowed = await request;
       return {
-        localAllowed, connectionId: gateway.id, profiles: executionProfiles(allowed),
-        ...(!allowed.length && { error: "This host’s Gateway credential has no authorized profiles." }),
+        localAllowed, connectionId: gateway.id, pools: executionPools(allowed),
+        ...(!allowed.length && { error: "This host’s Gateway credential has no authorized pools." }),
       };
     } catch {
-      return { localAllowed, profiles: [], error: "This host’s Gateway profiles are unavailable." };
+      return { localAllowed, pools: [], error: "This host’s Gateway pools are unavailable." };
     }
   });
   // Host-local discovery for other trusted workspace creators. Only labels and
@@ -374,16 +374,16 @@ export default function contribute(server: PluginServerContext) {
     try {
       const config = await configuration();
       const gateways = config.connections.filter(isConfigured);
-      const choices = config.requireSandboxProfile ? [] : [
+      const choices = config.requirePool ? [] : [
         { id: "local", label: "Local", isolation: "local", metadata: { [executionKey]: "local" } },
       ];
       const routes = await Promise.all(gateways.map(async (gateway) => {
-        const allowed = await profiles(gateway, 5_000);
-        return executionProfiles(allowed).map(({ id, label, privileged }) => ({
+        const allowed = await pools(gateway, 5_000);
+        return executionPools(allowed).map(({ id, label, privileged }) => ({
           id: JSON.stringify([gateway.id, id, privileged]),
           label: gateways.length > 1 ? `${label} (${gateway.name})` : label,
           isolation: "worktree",
-          metadata: { [executionKey]: { connectionId: gateway.id, profile: id, privileged } },
+          metadata: { [executionKey]: { connectionId: gateway.id, pool: id, privileged } },
         }));
       }));
       if (catalogStopped) return;
@@ -405,25 +405,25 @@ export default function contribute(server: PluginServerContext) {
   }
   void refreshExecutionCatalog();
 
-  async function mountRequest(connectionId: string, profile: string, update?: { id: string; enabled: boolean; revision: string }) {
+  async function mountRequest(connectionId: string, pool: string, update?: { id: string; enabled: boolean; revision: string }) {
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
     if (!connection) throw new Error("The selected Gateway connection is unavailable.");
-    return withDaemonPaths(profileMounts.parse(await call(connection, update ? "PUT" : "GET",
-      `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update)), homedir());
+    return withDaemonPaths(poolMounts.parse(await call(connection, update ? "PUT" : "GET",
+      `/v1/profiles/${encodeURIComponent(pool)}/mounts`, update)), homedir());
   }
-  server.handle(readProfileMounts, ({ connectionId, profile }) => mountRequest(connectionId, profile));
-  server.handle(readWarmPool, async ({ connectionId, profile }) => {
+  server.handle(readPoolMounts, ({ connectionId, pool }) => mountRequest(connectionId, pool));
+  server.handle(readWarmPool, async ({ connectionId, pool }) => {
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
     if (!connection) throw new Error("The selected Gateway connection is unavailable.");
-    const observed = await planner.observation(connection, profile);
-    if (!observed) throw new Error("Warm pool data is unavailable for this profile.");
+    const observed = await planner.observation(connection, pool);
+    if (!observed) throw new Error("Warm pool data is unavailable for this pool.");
     return observed;
   });
-  server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>
-    mountRequest(connectionId, profile, { id, enabled, revision }));
-  server.handle(controllerCheck, async (connection) => checkController(connection, { health, profiles }));
+  server.handle(setPoolMount, ({ connectionId, pool, id, enabled, revision }) =>
+    mountRequest(connectionId, pool, { id, enabled, revision }));
+  server.handle(controllerCheck, async (connection) => checkController(connection, { health, pools }));
   server.handle(podsList, async (_, { paseo }) => {
     const config = await configuration();
     const entries = await paseo.workspaces.list().then(({ entries }) => entries, () => []);
@@ -434,7 +434,7 @@ export default function contribute(server: PluginServerContext) {
     if (!route) return { sandbox: "absent" as const };
     const [lookup, checkout, setup] = await Promise.all([
       isConfigured(route.connection)
-        ? getSandboxProgress(route.connection, id).then((sandbox) => ({ sandbox: state(sandbox) }), sandboxLookupFailure)
+        ? getInstanceProgress(route.connection, id).then((instance) => ({ sandbox: state(instance) }), instanceLookupFailure)
         : { sandbox: "unknown" as const },
       reservations.checkoutStatus(cwd).catch(() => undefined),
       setupSummary(id),
@@ -450,7 +450,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(workspacesList, async (_, { paseo }) => {
     const c = await configuration();
-    // Bots and other background workspaces can inherit a sandbox at creation.
+    // Bots and other background workspaces can inherit a workspace at creation.
     const list = await paseo.workspaces.list({ includeBackground: true });
     const effective = withWorkspaceExecution(c, list.entries);
     const rows = await Promise.all(
@@ -461,8 +461,8 @@ export default function contribute(server: PluginServerContext) {
         const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
         return {
           id: w.id, name: w.name, title: w.title ?? undefined, directory, ...progress,
-          assignedProfile: route?.workspace.profile, assignedPrivilege: route?.workspace.privileged,
-          assignedConnection: route?.connection.id, createdWithProfile: choice.success && choice.data !== "local",
+          assignedPool: route?.workspace.pool, assignedPrivilege: route?.workspace.privileged,
+          assignedConnection: route?.connection.id, createdWithPool: choice.success && choice.data !== "local",
         };
       }),
     );
@@ -472,7 +472,7 @@ export default function contribute(server: PluginServerContext) {
     const recorded = await setupGate.status(workspaceId);
     return recorded && { state: recorded.state, startedAt: recorded.startedAt, ...(recorded.provisioning && { provisioning: true }),
       ...(recorded.state === "failed" && { message: recorded.provisioning
-        ? "Worktree setup finished. Retry sandbox provisioning."
+        ? "Worktree setup finished. Retry workspace provisioning."
         : "Worktree setup could not finish. Check the setup configuration before retrying." }) };
   };
   server.handle(workspaceSetupStatus, async ({ workspaceId }) => ({ setup: await setupSummary(workspaceId) }));
@@ -502,7 +502,7 @@ export default function contribute(server: PluginServerContext) {
     return { setup };
   });
 
-  server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
+  server.handle(instanceRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
 
   const forwards = createPortForwards();
   function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
@@ -516,20 +516,20 @@ export default function contribute(server: PluginServerContext) {
       if (!route || !isConfigured(route.connection)) {
         throw new Error("This workspace has no configured Gateway connection.");
       }
-      return { ...route.connection, profile: route.workspace.profile, privileged: route.workspace.privileged };
+      return { ...route.connection, pool: route.workspace.pool, privileged: route.workspace.privileged };
     };
   }
 
   const forwardPort = defineAgentTool({
     name: "forward_port",
-    description: "Forward a TCP port in your workspace sandbox to a loopback address on the Paseo daemon host. Use the returned address to open the sandbox app in a Paseo browser that can reach the daemon host's loopback.",
-    input: z.strictObject({ podPort: tcpPort.describe("TCP port in the workspace sandbox") }),
+    description: "Forward a TCP port in your workspace to a loopback address on the Paseo daemon host. Use the returned address to open the workspace app in a Paseo browser that can reach the daemon host's loopback.",
+    input: z.strictObject({ podPort: tcpPort.describe("TCP port in the workspace") }),
     async execute({ podPort }, { agent, paseo, signal }) {
       if (!agent.workspaceId) throw new Error("This agent has no workspace.");
       signal.throwIfAborted();
       const mapping = await forwards.add(agent.workspaceId, podPort, resolveForwardRoute(agent.workspaceId, paseo));
       return {
-        text: `Sandbox port ${podPort} is forwarded to ${mapping.host}:${mapping.hostPort} on the Paseo daemon host.`,
+        text: `Workspace port ${podPort} is forwarded to ${mapping.host}:${mapping.hostPort} on the Paseo daemon host.`,
         structuredContent: mapping,
       };
     },
@@ -537,14 +537,14 @@ export default function contribute(server: PluginServerContext) {
 
   const removePortForward = defineAgentTool({
     name: "remove_port_forward",
-    description: "Remove a TCP port forward from your workspace sandbox by sandbox port. This closes active connections on that forward. Call forward_port to recreate it.",
-    input: z.strictObject({ podPort: tcpPort.describe("TCP port in the workspace sandbox") }),
+    description: "Remove a TCP port forward from your workspace by workspace port. This closes active connections on that forward. Call forward_port to recreate it.",
+    input: z.strictObject({ podPort: tcpPort.describe("TCP port in the workspace") }),
     async execute({ podPort }, { agent, paseo, signal }) {
       if (!agent.workspaceId) throw new Error("This agent has no workspace.");
       signal.throwIfAborted();
       const removed = await forwards.remove(agent.workspaceId, podPort, resolveForwardRoute(agent.workspaceId, paseo));
       return {
-        text: removed ? `Removed the forward for sandbox port ${podPort}.` : `Sandbox port ${podPort} was already unforwarded.`,
+        text: removed ? `Removed the forward for workspace port ${podPort}.` : `Workspace port ${podPort} was already unforwarded.`,
         structuredContent: { podPort, removed },
       };
     },
@@ -559,12 +559,12 @@ export default function contribute(server: PluginServerContext) {
     return { forwards: await forwards.configure(workspaceId, ports, resolveRoute) };
   });
 
-  async function stopWithLog(connection: Parameters<typeof stopSandbox>[0], workspaceId: string, archive = false) {
+  async function stopWithLog(connection: Parameters<typeof stopInstance>[0], workspaceId: string, archive = false) {
     const since = performance.now();
     const reason = archive ? "archive" as const : undefined;
     lifecycle("stop", "start", { workspaceId }, { reason });
     try {
-      await stopSandbox(connection, workspaceId);
+      await stopInstance(connection, workspaceId);
       await forwards.stop(workspaceId);
       lifecycle("stop", "requested", { workspaceId }, { since, reason });
     } catch (error) {
@@ -573,7 +573,7 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
-  server.handle(sandboxStop, async ({ workspaceId, revision }, { paseo }) => {
+  server.handle(instanceStop, async ({ workspaceId, revision }, { paseo }) => {
     routingOperations++;
     try {
       const current = await settings.read();
@@ -599,12 +599,12 @@ export default function contribute(server: PluginServerContext) {
         request.kind === "branch-off" ? planner.preference(request.sourceCheckout, request.baseRef) : undefined, signal),
     }),
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
-      const prepared = await prepareWorkspaceCreation(await configuration(), request, profiles);
+      const prepared = await prepareWorkspaceCreation(await configuration(), request, pools);
       const { source } = request;
       if (source.kind === "worktree" && source.action !== "checkout" && source.baseBranch) {
         const choice = (prepared ?? request).metadata?.[executionKey];
         const execution = executionChoice.safeParse(choice);
-        // Keep this project and base warm for the profile it was created with.
+        // Keep this project and base warm for the pool it was created with.
         // Awaited so the worktree manager prefers the checkout reserved for this workspace's Execution.
         await gitProject(paseo, source.projectId).then((project) => project && planner.created(
           project.projectId, project.projectRootPath, source.baseBranch!, execution.success ? execution.data : undefined,
@@ -628,12 +628,12 @@ export default function contribute(server: PluginServerContext) {
           openDuringHandoff: handoff.reopening(request.agentId),
         }, paseo);
       } catch (error) {
-        if (error instanceof SandboxProvisioningPending || error instanceof SandboxRepositoryPending) throw error;
+        if (error instanceof InstanceProvisioningPending || error instanceof InstanceRepositoryPending) throw error;
         if (error instanceof GatewayUnavailable && error.previousController) {
           // Playbooks recognizes this hook error as safe to retry before an agent is created.
-          throw new Error("Your sandbox is reconnecting. Try again shortly.", { cause: error });
+          throw new Error("Your workspace is reconnecting. Try again shortly.", { cause: error });
         }
-        throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
+        throw new Error("KubePools could not open the agent. Check the workspace status and Execution settings before retrying.");
       }
       if (!wrap) return undefined;
       const workspaceId = request.workspaceId;
@@ -641,9 +641,9 @@ export default function contribute(server: PluginServerContext) {
       if (interactive) {
         handoff.track(request.agentId, workspaceId);
         notes.unshift(
-          "Your commands run inside this workspace's Kubernetes sandbox. In your shell, localhost refers to the sandbox pod. " +
-          "Before opening a service running in the sandbox with browser_new_tab or browser_navigate, call forward_port " +
-          "with the service's sandbox port without asking the user to configure a forward. Then open the URL using the returned host and hostPort, keeping " +
+          "Your commands run inside this workspace's Kubernetes workspace. In your shell, localhost refers to the workspace pod. " +
+          "Before opening a service running in the workspace with browser_new_tab or browser_navigate, call forward_port " +
+          "with the service's workspace port without asking the user to configure a forward. Then open the URL using the returned host and hostPort, keeping " +
           "the original scheme, path, and query. The forwarded address is loopback on the Paseo daemon host, " +
           "so use a Paseo browser that can reach that loopback.",
         );
@@ -683,12 +683,12 @@ export default function contribute(server: PluginServerContext) {
       // Configured setup can still change the checkout. Claim after it finishes so the controller
       // can compare the final mounts with the warm pod.
       const route = workspaceRoute(await config, workspace.id);
-      const profile = route?.workspace.profile && `${route.workspace.connectionId}/${route.workspace.profile}`;
-      if (profile && (await config).worktreeSetup.some(({ profiles }) => !profiles || profiles.includes(profile))) return;
+      const pool = route?.workspace.pool && `${route.workspace.connectionId}/${route.workspace.pool}`;
+      if (pool && (await config).worktreeSetup.some(({ pools }) => !pools || pools.includes(pool))) return;
       if (!await reservations.pendingFor(workspace.cwd)) return;
       await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
     }),
-    // A sandbox pod that dies mid-turn fails the agent's turn: reopen the agent on a replacement pod
+    // A workspace pod that dies mid-turn fails the agent's turn: reopen the agent on a replacement pod
     // and ask it once to continue (server/crash-recovery.ts).
     server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
       recoveryApi = paseo;
@@ -710,7 +710,7 @@ export default function contribute(server: PluginServerContext) {
       void reservations.forget(workspace.cwd).catch(() => undefined);
       void setupGate.forget(workspace.id).catch(() => undefined);
       crashRecovery.forget(workspace.id);
-      // Let the archive hook return while sandbox cleanup runs in the background.
+      // Let the archive hook return while workspace cleanup runs in the background.
       void configuration().then(async (config) => {
         const route = workspaceRoute(withWorkspaceExecution(config, [workspace]), workspace.id);
         if (!route || !isConfigured(route.connection)) return;
@@ -718,14 +718,14 @@ export default function contribute(server: PluginServerContext) {
         await Promise.all(pending);
         await stopWithLog(route.connection, workspace.id, true);
       }).catch(() => {
-        console.error("Kubernetes Sandbox could not clean up the sandbox of an archived workspace.");
+        console.error("KubePools could not clean up the workspace of an archived workspace.");
       });
     }),
   ];
-  // A harness Paseo respawns with its saved wrap (no launch hook) finds its sandbox gone: the launcher
+  // A harness Paseo respawns with its saved wrap (no launch hook) finds its workspace gone: the launcher
   // asks over this socket, and the same launch runs as in the hook, with all its checks.
   const ensureSocket = serveEnsureSocket(join(paseoHome, ".kubernetes-sandbox"), async ({ workspaceId, cwd, expectedRoute }, signal) => {
-    if (!recoveryApi) throw new Error("Kubernetes Sandbox has not launched anything since the daemon started; reopen the agent.");
+    if (!recoveryApi) throw new Error("KubePools has not launched anything since the daemon started; reopen the agent.");
     lifecycle("launch", "retry", { workspaceId }, { reason: "restart" });
     try {
       const wrap = await launch({ workspaceId, cwd, env: {}, expectedRoute }, recoveryApi, { timeoutMs: 90_000, ...(expectedRoute && { signal }) });
@@ -736,7 +736,7 @@ export default function contribute(server: PluginServerContext) {
         throw new EnsureRetry("The queued workspace setup is still running.");
       }
     } catch (error) {
-      if (expectedRoute && (error instanceof SandboxCapacityUnavailable || error instanceof SandboxProvisioningPending)) {
+      if (expectedRoute && (error instanceof InstanceCapacityUnavailable || error instanceof InstanceProvisioningPending)) {
         throw new EnsureRetry(error.message);
       }
       throw error;
@@ -745,7 +745,7 @@ export default function contribute(server: PluginServerContext) {
     if (socket) setEnsureSocket(socket.path, socket.owner, socket.capacityPath);
     return socket;
   }, (error: unknown) => {
-    console.error(`Kubernetes Sandbox could not open its launch socket: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`KubePools could not open its launch socket: ${error instanceof Error ? error.message : String(error)}`);
     return undefined;
   });
 

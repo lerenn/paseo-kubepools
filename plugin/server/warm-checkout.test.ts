@@ -153,7 +153,7 @@ test("a many-file cached submodule is checked out in bounded batches and a faile
     git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},samples`);
     git(repo, "commit", "-qm", "superproject");
 
-    // Model the Lab checkout stalling if Git has to write the whole module in one invocation.
+    // Model the Demo checkout stalling if Git has to write the whole module in one invocation.
     // The real Git binary still materializes and verifies every file for each bounded batch.
     const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
     await writeFile(join(bin, "git"), `#!${process.execPath}

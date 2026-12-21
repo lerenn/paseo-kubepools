@@ -1,4 +1,4 @@
-// Package relay implements the sandbox's loopback-only MCP agent relay.
+// Package relay implements the workspace's loopback-only MCP agent relay.
 package relay
 
 import (

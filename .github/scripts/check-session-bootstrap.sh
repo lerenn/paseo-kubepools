@@ -2,7 +2,7 @@
 # Runs the chart's rendered Go session bootstrap command as UID 10001 with no capabilities
 # against claim roots in each supported and unsupported state.
 set -euo pipefail
-chart=charts/paseo-sandboxes
+chart=charts/paseo-kubepools
 values=config/installation-values.example.yaml
 image=${BOOTSTRAP_IMAGE:-debian:bookworm-slim}
 dir=$(mktemp -d)
