@@ -1,4 +1,4 @@
-imageRepository: ghcr.io/lerenn/paseo-kubernetes-sandboxes
+imageRepository: ghcr.io/lerenn/paseo-kubepools
 
 namespace:
   # Optional expected release namespace. Set the same namespace on Helm or GitOps.
