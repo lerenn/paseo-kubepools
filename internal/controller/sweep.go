@@ -10,6 +10,9 @@ import (
 )
 
 func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod, workspace string, stranded bool) error {
+	if c.parked(workspace) {
+		return nil
+	}
 	principal := pod.Metadata.Labels[principalLabel]
 	if !c.writers.owns(pod, principal) || pod.Metadata.DeletionTimestamp != nil {
 		return nil

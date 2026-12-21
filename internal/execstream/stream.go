@@ -39,6 +39,7 @@ type Socket interface {
 }
 
 type PodCommand struct {
+	Container  string
 	Pod        string
 	Args       []string
 	TTY, Stdin bool

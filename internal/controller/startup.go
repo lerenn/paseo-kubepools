@@ -15,6 +15,7 @@ import (
 )
 
 type controllerConfig struct {
+	Workloads         *workloadConfig `json:"workloadAPI"`
 	WarmCompatibility *struct {
 		From string `json:"from"`
 		To   string `json:"to"`
@@ -139,13 +140,27 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if err != nil {
 		return err
 	}
-	handler, err = configureParking(handler, os.Getenv("PARKING_BACKEND_ORIGIN"), os.Getenv("PARKING_BACKEND_TLS_DIR"))
+	handler, err = configureManual(handler, c, os.Getenv("MANUAL_PARKING"), os.Getenv("PARKING_BACKEND_ORIGIN"), os.Getenv("PARKING_BACKEND_TLS_DIR"))
 	if err != nil {
 		return err
 	}
 	server, err := NewServer(":8443", healthAddress, handler, "/tls", os.Getenv("GATEWAY_CLIENT_CA_FILE"))
 	if err != nil {
 		return err
+	}
+	if cfg := config.Workloads; cfg != nil {
+		if !hasLeadership || cfg.validate(profiles) != nil {
+			return invalidWorkload
+		}
+		c.jobs = client
+		server.enableWorkloads(":"+strconv.Itoa(int(cfg.Port)), &workloadAPI{c, cfg})
+	}
+	for name, profile := range profiles {
+		if !c.manual && (config.Workloads == nil || config.Workloads.Profiles[name].NamePrefix == "") {
+			continue
+		}
+		profile.protectedEnv = literalKeys(config.Profiles[name])
+		profiles[name] = profile
 	}
 	grace, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_GRACE_MS"))
 	if err != nil {

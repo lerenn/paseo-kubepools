@@ -34,6 +34,7 @@ const (
 )
 
 type controllerProfile struct {
+	protectedEnv                      []string
 	info, requiredMounts              any
 	idle                              time.Duration
 	docker, immediate                 bool
@@ -63,6 +64,7 @@ type activityEntry struct {
 }
 
 type sandboxControllerClient interface {
+	GetVolumeClaim(context.Context, string) (*leadership.VolumeClaim, error)
 	OpenPortForward(context.Context, string) (httpstream.Connection, error)
 	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
 	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
@@ -72,6 +74,10 @@ type sandboxControllerClient interface {
 }
 
 type Controller struct {
+	jobs                 jobClient
+	streams              workloadStreams
+	manual               bool
+	fresh                sync.Map
 	client               sandboxControllerClient
 	store                *sessionstorage.Store
 	leader               streamLeader
@@ -151,6 +157,18 @@ func rolloutRefusal() error {
 }
 
 func (c *Controller) acquire(ctx context.Context, workspace string) (func(), error) {
+	release, err := c.lockWorkspace(ctx, workspace)
+	if err != nil {
+		return nil, err
+	}
+	if c.parked(workspace) {
+		release()
+		return nil, &Refusal{Status: 409, Message: "Workspace is parked or changing state. Requeue it explicitly."}
+	}
+	return release, nil
+}
+
+func (c *Controller) lockWorkspace(ctx context.Context, workspace string) (func(), error) {
 	if c.writers.busy(workspace) {
 		return nil, rolloutRefusal()
 	}
@@ -296,7 +314,7 @@ func (c *Controller) staysAttached(item replacementItem, pod *leadership.Sandbox
 }
 
 func (c *Controller) advanceReplacement(ctx context.Context, item replacementItem, started bool, begin func() error, launch bool) (replacementResult, error) {
-	if c.writers.busy(item.Workspace) {
+	if c.writers.busy(item.Workspace) || c.parked(item.Workspace) {
 		return replacementResult{retry: true}, nil
 	}
 	current, err := c.client.GetSandbox(ctx, item.PodName)
@@ -391,11 +409,14 @@ func (c *Controller) drainReplacements(ctx context.Context) error {
 
 func (c *Controller) Status(ctx context.Context, call Request) (any, error) {
 	name := c.workspaceName(call)
-	release, err := c.acquire(ctx, name)
+	release, err := c.lockWorkspace(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	if c.parked(name) {
+		return nil, &Refusal{Status: 409, Message: "The workspace is parked or changing state."}
+	}
 	pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
@@ -567,6 +588,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			return map[string]any{"sandbox": status, "pending": "replacement"}, nil
 		}
 	}
+	coldCreated := false
 	start := map[string]any{}
 	if pod == nil {
 		held, err := c.replacements.handoffFor(name)
@@ -581,7 +603,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 		identity := call.Identity
 		identity.Sandbox = name
-		if profile.warmCount > 0 {
+		if profile.warmCount > 0 && !(c.manual && call.enrolled) {
 			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
 			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
@@ -613,6 +635,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		maps.Copy(desired.annotations, launchAnnotations(call.Identity))
 		pod, err = c.createWithSlot(ctx, desired)
 		if err == nil && pod != nil {
+			coldCreated = true
 			c.transition(pod, "provision", "cold-created", "")
 		}
 		if errors.Is(err, leadership.ErrConflict) {
@@ -635,6 +658,9 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 	if pod.Metadata.DeletionTimestamp == nil {
 		if err := c.store.Activate(pod.Metadata.Name, name, profile.mappings); err != nil {
 			return nil, err
+		}
+		if c.manual && call.enrolled && coldCreated {
+			c.freshLaunch(ctx, call, pod)
 		}
 		if failure := c.crashes.replaced(name); failure != nil {
 			start["replaced"] = failure
@@ -750,7 +776,7 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 		}
 	}()
 	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
-		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker), OnExit: func(result execstream.ExitClass) { exit = result }}
+		Workspace: name, Mappings: profile.mappings, KeepEnvironment: append(keptEnvironment(pod, profile.docker), profile.protectedEnv...), OnExit: func(result execstream.ExitClass) { exit = result }}
 	err = options.Serve(w, r)
 	var rejection *execstream.Rejection
 	if errors.As(err, &rejection) {

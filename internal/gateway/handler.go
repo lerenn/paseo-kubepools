@@ -416,6 +416,11 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 	}
 	var data jsonObject
 	if creating {
+		if enrolled, ok := principal.parking[workspace]; ok && enrolled.Record == route.Record {
+			// Mark only the independently routed PUT. Inbound headers and body
+			// fields are never forwarded as enrollment evidence.
+			route.parkingTarget = strings.TrimPrefix(backendPath, "/v1/sandboxes/")
+		}
 		data = keep(input, "root", "gitDir", "git", "ssh")
 		data["profile"] = quoted(route.Profile)
 		data["privileged"] = json.RawMessage(fmt.Sprint(route.Privileged))

@@ -71,3 +71,26 @@ func loadProfiles(raw map[string]json.RawMessage, owner leadership.Metadata, rel
 	}
 	return profiles, gid, nil
 }
+
+// Preserve the profile's literal environment in the main container. Only
+// names are used to filter conflicting entries from client start frames.
+func literalKeys(raw json.RawMessage) []string {
+	var profile struct {
+		Container struct {
+			Env []struct {
+				Name  string
+				Value *string
+			}
+		}
+	}
+	if json.Unmarshal(raw, &profile) != nil {
+		return nil
+	}
+	var keys []string
+	for _, entry := range profile.Container.Env {
+		if entry.Value != nil && entry.Name != "" {
+			keys = append(keys, entry.Name)
+		}
+	}
+	return keys
+}
