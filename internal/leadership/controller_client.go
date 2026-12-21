@@ -40,14 +40,22 @@ type SandboxPod struct {
 		Metadata
 		Labels     map[string]string `json:"labels"`
 		Finalizers []string          `json:"finalizers"`
-		Namespace  string            `json:"namespace"`
 	} `json:"metadata"`
 	Spec struct {
-		NodeName   string `json:"nodeName"`
+		NodeName            string            `json:"nodeName"`
+		Volumes             []json.RawMessage `json:"volumes"`
+		EphemeralContainers []json.RawMessage
+		InitContainers      []struct {
+			Name                        string
+			VolumeMounts, VolumeDevices []json.RawMessage
+		}
 		Containers []struct {
-			Name string `json:"name"`
-			Env  []struct {
-				Name string `json:"name"`
+			VolumeDevices []json.RawMessage
+			Name          string            `json:"name"`
+			VolumeMounts  []json.RawMessage `json:"volumeMounts"`
+			Env           []struct {
+				Value string `json:"value"`
+				Name  string `json:"name"`
 			} `json:"env"`
 			Resources struct {
 				Limits map[string]string `json:"limits"`
@@ -55,6 +63,7 @@ type SandboxPod struct {
 		} `json:"containers"`
 	} `json:"spec"`
 	Status struct {
+		PodIP      string `json:"podIP"`
 		Phase      string `json:"phase"`
 		Reason     string `json:"reason"`
 		Message    string `json:"message"`

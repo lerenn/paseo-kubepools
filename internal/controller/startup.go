@@ -15,13 +15,21 @@ import (
 )
 
 type controllerConfig struct {
+	DockerStateFleet            bool              `json:"dockerStateFleet"`
+	DockerStateStorageClass     string            `json:"dockerStateStorageClass,omitempty"`
+	DockerStateStorageSize      string            `json:"dockerStateStorageSize,omitempty"`
+	DockerStateEphemeralRequest string            `json:"dockerStateEphemeralRequest,omitempty"`
+	FirecrackerJobResource      string            `json:"firecrackerJobResource,omitempty"`
+	FirecrackerJobNodeSelector  map[string]string `json:"firecrackerJobNodeSelector,omitempty"`
+
 	WarmCompatibility *struct {
 		From string `json:"from"`
 		To   string `json:"to"`
 	} `json:"warmCompatibility"`
-	AllowDirect bool                       `json:"allowDirect"`
-	Principals  map[string]Principal       `json:"principals"`
-	Profiles    map[string]json.RawMessage `json:"profiles"`
+	DirectExecImage string                     `json:"directExecImage"`
+	AllowDirect     bool                       `json:"allowDirect"`
+	Principals      map[string]Principal       `json:"principals"`
+	Profiles        map[string]json.RawMessage `json:"profiles"`
 }
 
 type profileLoader func(raw map[string]json.RawMessage, owner leadership.Metadata, releaseRevision string) (map[string]controllerProfile, uint32, error)
@@ -72,6 +80,9 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if releaseRevision != "" && !hasLeadership {
 		return errors.New("sandbox release replacement requires controller leadership")
 	}
+	if err := config.validateStorage(hasLeadership); err != nil {
+		return err
+	}
 	profiles, gid, err := load(config.Profiles, owner, releaseRevision)
 	if err != nil {
 		return err
@@ -104,7 +115,8 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		logError = func(error) {}
 	}
 	c := &Controller{
-		client: client, store: store, opener: opener, principals: config.Principals, profiles: profiles,
+		dockerState: dockerStorage{class: config.DockerStateStorageClass, size: config.DockerStateStorageSize, scratch: config.DockerStateEphemeralRequest, fleet: config.DockerStateFleet, owner: owner.UID, client: client},
+		client:      client, store: store, opener: opener, directExecImage: config.DirectExecImage, principals: config.Principals, profiles: profiles,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
 		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
@@ -139,13 +151,16 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if err != nil {
 		return err
 	}
-	handler, err = configureParking(handler, os.Getenv("PARKING_BACKEND_ORIGIN"), os.Getenv("PARKING_BACKEND_TLS_DIR"))
+	handler, err = configureManual(handler, c, os.Getenv("MANUAL_PARKING"), os.Getenv("PARKING_BACKEND_ORIGIN"), os.Getenv("PARKING_BACKEND_TLS_DIR"))
 	if err != nil {
 		return err
 	}
 	server, err := NewServer(":8443", healthAddress, handler, "/tls", os.Getenv("GATEWAY_CLIENT_CA_FILE"))
 	if err != nil {
 		return err
+	}
+	if os.Getenv("CONTROLLER_FIRECRACKER_JOBS_ENABLED") == "true" {
+		server.enableFirecracker(firecrackerAPI{controller: c, client: client, resource: config.FirecrackerJobResource, selector: config.FirecrackerJobNodeSelector})
 	}
 	grace, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_GRACE_MS"))
 	if err != nil {

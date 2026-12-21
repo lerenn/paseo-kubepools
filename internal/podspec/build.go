@@ -181,10 +181,18 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		built.volumes = append(built.volumes, Object{"name": firecrackerName, "emptyDir": Object{"sizeLimit": "12Gi"}})
 		mount := Object{"name": firecrackerName, "mountPath": firecrackerMount}
 		main["volumeMounts"] = append(objects(main["volumeMounts"]), mount)
-		main["env"] = append(objects(main["env"]), Object{
-			"name": "E2E_FIRECRACKER_SOCKET", "value": firecrackerMount + "/control/supervisor.sock",
-		})
-		containers = append(containers, firecrackerSidecar(profile.FirecrackerImage, profile.FirecrackerResource, mount))
+		if profile.FirecrackerJobCA != "" {
+			built.volumes = append(built.volumes, firecrackerAuth(profile.FirecrackerJobCA))
+			if str(owner["namespace"]) == "" {
+				return pod, errors.New("Firecracker Jobs require the controller Service namespace")
+			}
+			configureFirecrackerClient(main, str(owner["name"]), str(owner["namespace"]))
+		} else {
+			main["env"] = append(objects(main["env"]), Object{
+				"name": "E2E_FIRECRACKER_SOCKET", "value": firecrackerMount + "/control/supervisor.sock",
+			})
+			containers = append(containers, firecrackerSidecar(profile.FirecrackerImage, profile.FirecrackerResource, mount))
+		}
 	}
 	for _, sidecar := range profile.Sidecars {
 		containers = append(containers, restricted(sidecar))
@@ -203,6 +211,9 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	spec["restartPolicy"], spec["automountServiceAccountToken"] = "Never", false
 	spec["volumes"] = append(slices.Clone(objects(spec["volumes"])), built.volumes...)
 	spec["containers"] = containers
+	if profile.GoCacheStorageClass != "" {
+		configureGoCache(spec, main, profile)
+	}
 	if spec["initContainers"] != nil {
 		init := objects(spec["initContainers"])
 		safe := make([]Object, len(init))
@@ -213,8 +224,10 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	}
 
 	profileRevision, settingsRevision := profile.Revisions()
+	controllerOwner := cloneObject(owner)
+	delete(controllerOwner, "namespace")
 	meta := PodMeta{
-		Name: name, OwnerReferences: []Object{cloneObject(owner)},
+		Name: name, OwnerReferences: []Object{controllerOwner},
 		Labels: map[string]string{"app.kubernetes.io/managed-by": ManagedBy, "app.kubernetes.io/instance": str(owner["name"]), "paseo.dev/principal": principal},
 		Annotations: map[string]string{
 			"paseo.dev/profile": profileName, "paseo.dev/profile-revision": profileRevision, "paseo.dev/settings-revision": settingsRevision,
@@ -416,4 +429,40 @@ func (v *buildVolumeSet) relay(settings *Relay) Object {
 		"readinessProbe":  Object{"exec": Object{"command": []string{RelayCommand, "--probe"}}, "periodSeconds": 5, "timeoutSeconds": 4},
 		"resources":       relayResources,
 	})
+}
+
+// UseDockerStateClaim changes the Docker data source while keeping the two
+// DinD mounts and the pod-local socket unchanged.
+func UseDockerStateClaim(pod Pod, claim, scratchRequest string) bool {
+	for _, volume := range objects(pod.Spec["volumes"]) {
+		if volume["name"] == "docker-state" && volume["emptyDir"] != nil {
+			delete(volume, "emptyDir")
+			volume["persistentVolumeClaim"] = Object{"claimName": claim}
+			// A fresh claim needs initial group setup. A reattached Docker
+			// filesystem must retain the modes and groups inside image layers.
+			// Direct exec can add fsGroup later in the launch path.
+			security := cloneObject(object(pod.Spec["securityContext"]))
+			security["fsGroupChangePolicy"] = "OnRootMismatch"
+			pod.Spec["securityContext"] = security
+			for _, container := range objects(pod.Spec["containers"]) {
+				if container["name"] != "docker" {
+					continue
+				}
+				resources := object(container["resources"])
+				requests := object(resources["requests"])
+				if scratchRequest != "" {
+					// Profiles are reused by concurrent launches. Copy both
+					// levels before applying the PVC-only request.
+					resources = cloneObject(resources)
+					requests = cloneObject(requests)
+					requests["ephemeral-storage"] = scratchRequest
+					resources["requests"] = requests
+					container["resources"] = resources
+				}
+				break
+			}
+			return true
+		}
+	}
+	return false
 }

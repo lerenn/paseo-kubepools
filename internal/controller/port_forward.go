@@ -67,10 +67,14 @@ func (c *Controller) PortForward(w http.ResponseWriter, r *http.Request, call Re
 		return setup.Err()
 	}
 	cancel()
+	if c.manual {
+		c.touch(name, 1)
+		defer c.touch(name, -1)
+	}
 	unlock()
 	releaseAdmission()
 
-	// Forwarding does not hold a writer lease or prevent pod replacement.
+	// Forwarding holds no writer lease. Manual parking also waits for open forwards.
 	go func() {
 		if n, _ := io.Copy(io.Discard, errorStream); n > 0 {
 			_ = conn.Close()

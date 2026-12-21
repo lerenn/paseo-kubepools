@@ -112,7 +112,7 @@ func (h *Handler) parkingResult(ctx context.Context, principal, profile, action 
 		return q.Unknown()
 	}
 	after, valid := read(op.ID)
-	if !valid || after.Profile != before.Profile || *after.Operation != op || after.State == "running" {
+	if !valid || after.Profile != before.Profile || *after.Operation != op || (after.State == "running" && (!c.manual || action != "requeue")) {
 		return q.Unknown()
 	}
 	return after.Result(q.WorkspaceID)

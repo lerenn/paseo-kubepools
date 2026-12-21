@@ -10,6 +10,9 @@ import (
 )
 
 func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod, workspace string, stranded bool) error {
+	if c.parked(workspace) {
+		return nil
+	}
 	principal := pod.Metadata.Labels[principalLabel]
 	if !c.writers.owns(pod, principal) || pod.Metadata.DeletionTimestamp != nil {
 		return nil
@@ -175,6 +178,10 @@ func (c *Controller) runMaintenance(ctx context.Context, label string, interval 
 }
 
 func (c *Controller) startMaintenance(ctx context.Context) {
+	if c.dockerState.fleet {
+		go c.runMaintenance(ctx, "Docker state teardown", time.Second, c.reconcileDockerState)
+	}
+
 	go c.runMaintenance(ctx, "sandbox sweep", time.Minute, c.sweep)
 	poolInterval := time.Minute
 	for _, profile := range c.profiles {

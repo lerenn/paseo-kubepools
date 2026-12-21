@@ -76,6 +76,7 @@ func (l *workspaceLocks) acquire(ctx context.Context, workspace string) (func(),
 }
 
 type writerManager struct {
+	retirementAllowed       func(*leadership.SandboxPod) bool
 	serviceName, serviceUID string
 	client                  sandboxClient
 	slots                   sessionSlots
@@ -162,6 +163,9 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 	}
 	if current.Metadata.UID != candidate.Metadata.UID || slotWorkspace(current) != workspace ||
 		!m.owns(current, current.Metadata.Labels[principalLabel]) || m.busy(key) {
+		return nil
+	}
+	if m.retirementAllowed != nil && !m.retirementAllowed(current) {
 		return nil
 	}
 	if !canRetireStorage(current) {
