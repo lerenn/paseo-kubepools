@@ -433,6 +433,8 @@ export default function contribute(server: PluginServerContext) {
   async function workspaceProgress(config: Configuration, id: string, cwd: string): Promise<WorkspaceProgress> {
     const route = workspaceRoute(config, id);
     if (!route) return { sandbox: "absent" as const };
+    // Ordinary Pod status can retire a writer. Parking recovery only uses API 2.
+    if (parking.protectedWorkspace(id)) return { sandbox: "unknown" as const };
     const [lookup, checkout, setup] = await Promise.all([
       isConfigured(route.connection)
         ? getSandboxProgress(route.connection, id).then((sandbox) => ({ sandbox: state(sandbox) }), sandboxLookupFailure)
@@ -506,7 +508,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
 
   const forwards = createPortForwards();
-  registerParking(server, {
+  const parking = registerParking(server, {
     settings,
     reserve() {
       routingOperations++;
@@ -584,6 +586,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(sandboxStop, async ({ workspaceId, revision }, { paseo }) => {
+    const finishStop = parking.beginStop(workspaceId);
     routingOperations++;
     try {
       const current = await settings.read();
@@ -599,6 +602,7 @@ export default function contribute(server: PluginServerContext) {
       crashRecovery.forget(workspaceId);
       return {};
     } finally {
+      finishStop();
       routingOperations--;
     }
   });

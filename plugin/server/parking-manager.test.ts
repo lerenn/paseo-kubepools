@@ -19,8 +19,9 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   writeFileSync(gateway.caFile, "trust");
   const assignment = { connectionId: gateway.id, profile: "compute", privileged: true };
   const id = "target";
-  const park = { workspaceId: id, operationId: "first", expectedRevision: "a".repeat(64) };
-  const back = { ...park, operationId: "second", expectedRevision: "b".repeat(64) };
+  const park = { workspaceId: id, operationId: "63000000-0000-4000-8000-000000000001", expectedRevision: "a".repeat(64) };
+  const back = { ...park, operationId: "63000000-0000-4000-8000-000000000002", expectedRevision: "b".repeat(64) };
+  const expected = { expectedProfile: "compute", expectedPrivileged: true };
   const config = settingsSchema.parse({ connections: [gateway] });
   let revision = "r1", locked = 0, busy = false, archived = false, privileged = true;
   const workspace = { id, metadata: { [executionKey]: assignment }, archivingAt: null as string | null };
@@ -65,7 +66,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   type Handler = (input: unknown, ctx: PluginHandlerContext) => Promise<unknown>;
   const handlers = new Map<string, (input: unknown) => Promise<ParkingStatus>>();
   const context = { paseo: { workspaces: { ref: () => ({ refresh: async () => workspace }) } } } as unknown as PluginHandlerContext;
-  registerParking({
+  const guard = registerParking({
     handle(contract: Contract, handler: Handler) {
       handlers.set(contract.name, async input =>
         contract.output.parse(await handler(contract.input.parse(input), context)) as ParkingStatus);
@@ -80,11 +81,12 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   const status = handlers.get("parking.status")!, submit = handlers.get("parking.park")!, requeue = handlers.get("parking.requeue")!;
   assert.equal((await status({ workspaceId: id })).canPark, true);
   calls.length = 0;
-  for (const key of ["controllerUrl", "authorization", "connectionId", "profile", "privileged", "tokenFile", "caFile"]) {
+  for (const key of ["controllerUrl", "authorization", "connectionId", "profile", "privileged", "expectedProfile", "expectedPrivileged", "tokenFile", "caFile"]) {
     await assert.rejects(submit({ ...park, [key]: "other" }));
   }
   await assert.rejects(status(park));
-  await assert.rejects(submit({ workspaceId: id, operationId: "first" }));
+  await assert.rejects(submit({ ...park, operationId: "reused" }));
+  await assert.rejects(submit({ workspaceId: id, operationId: "63000000-0000-4000-8000-000000000001" }));
   await assert.rejects(submit({ ...park, workspaceId: "other" }));
   workspace.archivingAt = "2026-01-01";
   await assert.rejects(submit(park));
@@ -101,7 +103,11 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   await assert.rejects(submit(park), /unavailable/);
   archived = false;
   duringDiscovery = () => { busy = true; };
-  await assert.rejects(submit(park), /not sent/);
+  assert.equal((await submit(park)).holdReason, "not_eligible");
+  assert.equal(guard.protectedWorkspace(id), false);
+  const stopped = guard.beginStop(id);
+  assert.equal((await submit(park)).state, "held");
+  stopped();
   busy = false;
   duringDiscovery = () => {};
   assert.equal(locked, 0);
@@ -115,25 +121,51 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   reply = { ...parked(), canRequeue: false };
   lose = true;
   const sending = submit(park);
+  assert.throws(() => guard.beginStop(id));
   await assert.rejects(submit(park), /already in progress/);
   assert.deepEqual(await sending, reply);
   assert.deepEqual(calls, [
-    ["/v1/gateway/parking/park", park],
-    ["/v1/gateway/parking/status", { workspaceId: id, operationId: "first" }],
+    ["/v1/gateway/parking/park", { ...park, ...expected }],
+    ["/v1/gateway/parking/status", { ...expected, workspaceId: id, operationId: "63000000-0000-4000-8000-000000000001" }],
   ]);
+  await assert.rejects(requeue({ ...back, operationId: park.operationId }), /fresh/);
+  assert.throws(() => guard.beginStop(id));
   reply = parked();
   assert.equal((await status({ workspaceId: id })).canRequeue, true);
-  reply = { workspaceId: id, state: "restoring", operationId: "second", revision: "c".repeat(64), canPark: false, canRequeue: false };
+  reply = { workspaceId: id, state: "restoring", operationId: "63000000-0000-4000-8000-000000000002", revision: "c".repeat(64), canPark: false, canRequeue: false };
   assert.equal((await requeue(back)).state, "restoring");
   reply = { ...reply, state: "running" };
-  assert.deepEqual(await status({ workspaceId: id, operationId: "second" }), reply);
+  assert.deepEqual(await status({ workspaceId: id, operationId: "63000000-0000-4000-8000-000000000002" }), reply);
   assert.deepEqual(calls.slice(-2), [
-    ["/v1/gateway/parking/requeue", back],
-    ["/v1/gateway/parking/status", { workspaceId: id, operationId: "second" }],
+    ["/v1/gateway/parking/requeue", { ...back, ...expected }],
+    ["/v1/gateway/parking/status", { ...expected, workspaceId: id, operationId: "63000000-0000-4000-8000-000000000002" }],
   ]);
   assert.equal(locked, 0);
 
+  guard.beginStop(id)();
+  // Lost acknowledgment followed by the wrong action or stale revision.
+  const next = { ...park, operationId: "63000000-0000-4000-8000-000000000003" };
+  const query = { workspaceId: id, operationId: next.operationId };
+  calls.length = 0;
+  lose = true;
+  reply = { ...reply, ...query };
+  await assert.rejects(submit(next), /transition/);
+  assert.throws(() => guard.beginStop(id));
+  await assert.rejects(status({ workspaceId: id }), /original/);
+  await assert.rejects(requeue(back), /original/);
+  revision = "r3";
+  await assert.rejects(status(query), /original/);
+  revision = "r2";
+  reply = { ...parked(), ...query, canRequeue: false, revision: next.expectedRevision };
+  await assert.rejects(status(query), /transition/);
+  reply = { ...reply, revision: "d".repeat(64) };
+  assert.deepEqual(await status(query), reply);
+  assert.deepEqual(calls, [
+    ["/v1/gateway/parking/park", { ...next, ...expected }],
+    ...Array(3).fill(["/v1/gateway/parking/status", { ...query, ...expected }]),
+  ]);
+
   function parked(): ParkingStatus {
-    return { workspaceId: id, state: "parked", revision: back.expectedRevision, operationId: "first", canPark: false, canRequeue: true };
+    return { workspaceId: id, state: "parked", revision: back.expectedRevision, operationId: "63000000-0000-4000-8000-000000000001", canPark: false, canRequeue: true };
   }
 });

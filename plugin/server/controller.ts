@@ -223,13 +223,15 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
 // A failed change may have committed. Resolve it by querying its original
 // operation ID. The caller supplies an already authorized Gateway connection.
 export async function parkingRequest(
-  connection: Connection,
+  connection: Connection & { expected?: { profile: string; privileged: boolean } },
   ...[action, input, beforeSend]: [action: "status", input: ParkingQuery] |
     [action: ParkingAction, input: ParkingChange, beforeSend?: () => void]
 ): Promise<ParkingStatus> {
   if (action !== "status" && action !== "park" && action !== "requeue") throw new Error("Invalid parking action.");
   const query = action === "status" ? parkingQuery.parse(input) : parkingChange.parse(input);
-  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, query, 15_000, false,
+  const body = connection.expected ? { ...query, expectedProfile: connection.expected.profile,
+    expectedPrivileged: connection.expected.privileged } : query;
+  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, body, 15_000, false,
     action === "status" ? undefined : beforeSend);
   return readParkingResult(action, query, result);
 }

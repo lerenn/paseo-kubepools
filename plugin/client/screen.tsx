@@ -1,4 +1,4 @@
-import { ParkingControls } from "./parking.js";
+import { ParkingControls, parkingLabel, type ParkingRow } from "./parking.js";
 import { useEffect, useState } from "react";
 import type { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -158,6 +158,8 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
     input: string;
     forwards: Awaited<ReturnType<typeof forward>>["forwards"];
   } | null>(null);
+  // Keep the original operation across tab, profile and port editor changes.
+  const [parkingRows, setParkingRows] = useState(new Map<string, ParkingRow>());
   const [busy, setBusy] = useState(false);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
@@ -399,6 +401,11 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                 {sandboxRows.map(({ row, connection }, index) => {
                   const chosen = checks?.get(connection.id)?.profiles.find(({ id, privileged }) =>
                     id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
+                  const key = JSON.stringify([host.id, row.id]);
+                  const route = JSON.stringify([revision, connection.id, row.assignedProfile, row.assignedPrivilege]);
+                  const saved = parkingRows.get(key);
+                  const parking = (saved?.pending || saved?.route === route) ? saved : undefined;
+                  const label = parkingLabel(parking);
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;
@@ -408,7 +415,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                   const rowActionLabel = (label: string) => `${label} for ${title}`;
                   const hasSandbox = row.sandbox !== "absent";
                   const phase = launchLabel(row);
-                  const status = row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox];
+                  const status = label ?? (row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox]);
                   const statusColor = row.sandbox === "stuck" || status.includes("failed") || status.includes("denied")
                     ? theme.colors.statusDanger
                     : phase === "Sandbox ready" ? theme.colors.statusSuccess
@@ -434,7 +441,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                           </Text>
                         </View>
                         <View style={[workspaceList.wrap, !layout.compact && workspaceList.actions]}>
-                          {!hasSandbox && !choosing && (
+                          {!label && !hasSandbox && !choosing && (
                             <Button theme={theme} label="Change profile" icon="Layers" quiet
                               accessibilityLabel={rowActionLabel("Change profile")}
                               disabled={busy || !available.length}
@@ -443,7 +450,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                                 choose(row.id, connection.id, chosen?.id);
                               }} />
                           )}
-                          {isConfigured(connection) && !editingPorts && (
+                          {!label && isConfigured(connection) && !editingPorts && (
                             <Button theme={theme} label="Forward ports" icon="Cable" quiet accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
                               onPress={() => void action(async () => {
                                 const { forwards } = await forward({ workspaceId: row.id });
@@ -451,11 +458,11 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                                 setPortEditor({ workspaceId: row.id, input, forwards });
                               }, row.id)} />
                           )}
-                          {hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
+                          {!label && hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
                             <Button theme={theme} label="Stop sandbox" icon="Square" quiet accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
                           )}
-                          {!hasSandbox && !choosing && !config.requireSandboxProfile && (
+                          {!label && !hasSandbox && !choosing && !config.requireSandboxProfile && (
                             <Button theme={theme} label="Disable sandbox" icon="Ban" quiet accessibilityLabel={rowActionLabel("Disable sandbox")} disabled={busy}
                               onPress={() => void action(() => save({
                                 ...config,
@@ -465,11 +472,12 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                           )}
                         </View>
                       </View>
-                      {chosen && isConfigured(connection) && !choosing && !confirming && !editingPorts &&
-                        <ParkingControls key={JSON.stringify([host.id, revision, connection.id, chosen.id, chosen.privileged])}
-                          theme={theme} workspaceId={row.id} disabled={busy}
+                      {(parking?.pending || chosen && row.assignedPrivilege !== undefined && isConfigured(connection)) && !choosing && !confirming && !editingPorts &&
+                        <ParkingControls route={route} row={parking}
+                          update={value => setParkingRows(previous => new Map(previous).set(key, value))}
+                          theme={theme} workspaceId={row.id} disabled={busy || !chosen || !isConfigured(connection)}
                           run={task => action(task, row.id)} />}
-                      {row.setup?.state === "failed" && (
+                      {!label && row.setup?.state === "failed" && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
                           {row.setup.message && <Text style={text}>{row.setup.message}</Text>}
                           <View style={workspaceList.wrap}>
@@ -505,7 +513,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                           </View>
                         </View>
                       )}
-                      {confirming && (
+                      {!label && confirming && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
                           <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -513,6 +521,11 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                             <Button theme={theme} label="Stop and delete sandbox" accessibilityLabel={rowActionLabel("Stop and delete sandbox")} danger disabled={busy}
                               onPress={() => void action(async () => {
                                 await stop({ workspaceId: row.id, revision: confirmation.revision });
+                                setParkingRows(previous => {
+                                  const next = new Map(previous);
+                                  next.delete(key);
+                                  return next;
+                                });
                                 if (editingPorts) setPortEditor(null);
                                 setConfirmation(null);
                                 setRows((await list({})).workspaces);

@@ -1,7 +1,8 @@
 import type { PluginHandlerContext, PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { withWorkspaceExecution } from "../shared/execution.js";
 import {
-  parkingLookup, parkSandbox, requeueSandbox, type ParkingAction, type ParkingChange, type ParkingQuery,
+  parkingLookup, parkSandbox, requeueSandbox, checkReceipt, type ParkingAction, type ParkingChange,
+  type ParkingQuery, type ParkingStatus,
 } from "../shared/parking.js";
 import { isConfigured, workspaceRoute, type settingsSchema } from "../shared/settings.js";
 import { parkingRequest, profiles } from "./controller.js";
@@ -13,10 +14,16 @@ type Routing = {
   busy: (id: string) => boolean;
 };
 
-// Management RPCs only. The Gateway independently checks the exact enrollment,
-// saved route and current grant. No caller-supplied route or privilege is used.
+type Pending = ParkingChange & { action: ParkingAction; route: string };
+
+// The daemon owns the connection and assignment. The Gateway checks the
+// resulting preconditions against its independent enrollment on every call.
 export function registerParking(server: PluginServerContext, routing: Routing) {
   const changing = new Set<string>();
+  const stopping = new Set<string>();
+  const pending = new Map<string, Pending>();
+  const parked = new Set<string>();
+  const submitted = new Set<string>();
 
   async function resolve(id: string, { paseo }: PluginHandlerContext) {
     const current = await routing.settings.read();
@@ -28,45 +35,76 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
     if (!route || !isConfigured(route.connection) || !route.workspace.profile || typeof route.workspace.privileged !== "boolean") {
       throw new Error("An assigned Gateway profile and privilege are required.");
     }
-    return { ...route, revision: current.revision };
+    const { profile, privileged } = route.workspace;
+    return {
+      pin: JSON.stringify([current.revision, route.connection.id, profile, privileged]),
+      connection: { ...route.connection, expected: { profile, privileged } },
+    };
+  }
+
+  function observe(s: ParkingStatus, op?: Pending) {
+    if (op) {
+      checkReceipt(op, s);
+      if (s.state === "unknown" || pending.get(s.workspaceId) !== op) return s;
+      if (s.state === "held" || s.state === "running" || s.state === "parked") pending.delete(s.workspaceId);
+    }
+    if (s.state === "running") parked.delete(s.workspaceId);
+    if (s.state === "parked") parked.add(s.workspaceId);
+    return s;
+  }
+
+  function refused(input: ParkingChange): ParkingStatus {
+    return { workspaceId: input.workspaceId, operationId: input.operationId, state: "held", revision: "unavailable",
+      canPark: false, canRequeue: false, holdReason: "not_eligible" };
   }
 
   async function request(context: PluginHandlerContext, ...args: ["status", ParkingQuery] | [ParkingAction, ParkingChange]) {
     const [action, input] = args;
     const id = input.workspaceId;
-    if (action !== "status" && changing.has(id)) throw new Error("A parking request is already in progress.");
+    const previous = pending.get(id);
+    if (previous && (action !== "status" || input.operationId !== previous.operationId)) {
+      throw new Error("Check the original parking operation " + previous.operationId + " first.");
+    }
+    if (stopping.has(id) && action !== "status") return refused(input);
+    if (changing.has(id) || stopping.has(id)) throw new Error("A workspace change is already in progress.");
+    if (action !== "status" && submitted.has(input.operationId)) throw new Error("Use a fresh operation ID.");
     const release = routing.reserve();
     if (action !== "status") changing.add(id);
     try {
-      const route = await resolve(id, context);
-      const { connection, workspace } = route;
+      const { connection, pin } = await resolve(id, context);
+      const { profile, privileged } = connection.expected;
+      if (previous && previous.route !== pin) throw new Error("The original parking route is unavailable.");
       const allowed = await profiles(connection, 5_000).catch(() => {
         throw new Error("Could not verify the assigned Gateway profile.");
       });
-      if (!allowed.some(p => p.id === workspace.profile && p.privileged === workspace.privileged)) {
+      if (!allowed.some(p => p.id === profile && p.privileged === privileged)) {
         throw new Error("The assigned profile or its privilege is no longer authorized.");
       }
-      const current = await resolve(id, context);
-      if (current.revision !== route.revision || current.workspace.connectionId !== workspace.connectionId ||
-          current.workspace.profile !== workspace.profile || current.workspace.privileged !== workspace.privileged) {
-        throw new Error("Workspace routing changed. Refresh parking status.");
-      }
+      if ((await resolve(id, context)).pin !== pin) throw new Error("Workspace routing changed. Refresh parking status.");
       const lookup = (query: ParkingQuery) => parkingRequest(connection, "status", query).catch(() => {
         throw new Error("Parking status is unavailable. Keep the original operation ID for reconciliation.");
       });
-      if (action === "status") return await lookup(input);
+      if (action === "status") {
+        const result = await lookup(input);
+        // Unrelated history cannot change the current workspace controls.
+        if ((input.operationId && !previous) || changing.has(id)) return result;
+        return observe(result, previous);
+      }
 
-      let submitted = false;
+      const op = { ...input, action, route: pin };
       const result = await parkingRequest(connection, action, input, () => {
-        if (routing.unavailable(id) || routing.busy(id)) throw new Error("Workspace is busy.");
-        submitted = true;
-      }).catch(() => {
-        if (!submitted) throw new Error("Parking request was not sent. Check workspace activity and Gateway settings.");
-      });
-      if (result && result.state !== "unknown") return result;
+        if (routing.unavailable(id) || routing.busy(id) || submitted.has(input.operationId)) throw new Error("Workspace is busy.");
+        submitted.add(input.operationId);
+        pending.set(id, op);
+      }).catch(() => undefined);
+      if (pending.get(id) !== op) {
+        // No request left the daemon. The caller can safely discard this ID.
+        return refused(input);
+      }
+      if (result && result.state !== "unknown") return observe(result, op);
       // A lost response can hide a committed change. Never repeat the write.
-      if (routing.unavailable(id)) throw new Error("Routing changed. Check the original operation ID.");
-      return await lookup({ workspaceId: id, operationId: input.operationId });
+      if ((await resolve(id, context)).pin !== pin) throw new Error("Routing changed. Check the original operation ID.");
+      return observe(await lookup({ workspaceId: id, operationId: input.operationId }), op);
     } finally {
       if (action !== "status") changing.delete(id);
       release();
@@ -76,4 +114,14 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   server.handle(parkingLookup, (input, context) => request(context, "status", input));
   server.handle(parkSandbox, (input, context) => request(context, "park", input));
   server.handle(requeueSandbox, (input, context) => request(context, "requeue", input));
+
+  const protectedWorkspace = (id: string) => changing.has(id) || pending.has(id) || parked.has(id);
+  return {
+    protectedWorkspace,
+    beginStop(id: string) {
+      if (protectedWorkspace(id) || stopping.has(id)) throw new Error("Check parking status before stopping this sandbox.");
+      stopping.add(id);
+      return () => stopping.delete(id);
+    },
+  };
 }
