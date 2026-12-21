@@ -23,7 +23,7 @@ test("repository slugs match across https, ssh and scp-style origins", () => {
   assert.equal(repositorySlug("file:///srv/repo"), undefined);
 });
 
-test("setup is chosen by the source checkout's origin or path, and profile", async () => {
+test("setup is chosen by the source checkout's origin or path, and pool", async () => {
   const { dir } = scratch();
   const home = process.env.HOME;
   process.env.HOME = dir;
@@ -32,11 +32,11 @@ test("setup is chosen by the source checkout's origin or path, and profile", asy
     execFileSync("git", ["init", "-q", repo]);
     execFileSync("git", ["-C", repo, "remote", "add", "origin", "git@github.com:example-org/sample-monorepo.git"]);
     const entry = { repository: "github.com/example-org/sample-monorepo", command: ["true"], timeoutSeconds: 60 };
-    assert.equal(await setupFor([entry], { sourceCheckout: repo, profile: "lab/docker" }), entry);
-    assert.equal(await setupFor([{ ...entry, profiles: ["lab/standard"] }], { sourceCheckout: repo, profile: "lab/docker" }), undefined);
-    assert.equal(await setupFor([{ ...entry, repository: "github.com/other/repo" }], { sourceCheckout: repo, profile: "lab/docker" }), undefined);
-    assert.equal((await setupFor([{ ...entry, repository: repo }], { sourceCheckout: repo, profile: "lab/docker" }))?.repository, repo);
-    assert.equal(await setupFor([], { sourceCheckout: repo, profile: "lab/docker" }), undefined);
+    assert.equal(await setupFor([entry], { sourceCheckout: repo, pool: "demo/docker" }), entry);
+    assert.equal(await setupFor([{ ...entry, pools: ["demo/standard"] }], { sourceCheckout: repo, pool: "demo/docker" }), undefined);
+    assert.equal(await setupFor([{ ...entry, repository: "github.com/other/repo" }], { sourceCheckout: repo, pool: "demo/docker" }), undefined);
+    assert.equal((await setupFor([{ ...entry, repository: repo }], { sourceCheckout: repo, pool: "demo/docker" }))?.repository, repo);
+    assert.equal(await setupFor([], { sourceCheckout: repo, pool: "demo/docker" }), undefined);
   } finally {
     process.env.HOME = home;
     rmSync(dir, { recursive: true, force: true });
@@ -70,7 +70,7 @@ test("setup runs once in the worktree with Paseo's paths, and a failure stays fa
   }
 });
 
-test("setup times out, and never runs again once a sandbox touched the worktree", async () => {
+test("setup times out, and never runs again once a workspace touched the worktree", async () => {
   const { dir, worktree } = scratch();
   try {
     const slow = await runWorktreeSetup({ workspaceId: "w2", worktree, sourceCheckout: "/src", home: dir,
@@ -119,7 +119,7 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
     const done = gate.schedule("w4", async () => ({ worktree, sourceCheckout: "/src", entry }), () => ready,
       async () => { started++; });
     // Before the checkout moved it isn't known whether setup applies: the launcher waits for the record,
-    // for setup and the sandbox started after it.
+    // for setup and the workspace started after it.
     assert.deepEqual(await gate.check("w4", { budgetMs: 50 }), { stateFile: gate.stateFile("w4"), timeoutSeconds: 600 + 330 });
     moved();
     assert.deepEqual(await gate.check("w4", { budgetMs: 200 }), { stateFile: gate.stateFile("w4"), timeoutSeconds: 120 + 330 });
@@ -129,7 +129,7 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
     assert.equal((await done)?.state, "done");
     assert.equal(started, 1);
 
-    // Undecided when a launch came, then no setup applied: that launch's sandbox is started and released.
+    // Undecided when a launch came, then no setup applied: that launch's workspace is started and released.
     let decide!: () => void;
     const undecided = new Promise<void>((resolve) => { decide = resolve; });
     let released = 0;
@@ -166,7 +166,7 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
   }
 });
 
-test("setup is done only once the sandbox started after it, and fails with it", async () => {
+test("setup is done only once the workspace started after it, and fails with it", async () => {
   const { dir, worktree } = scratch();
   try {
     const entry = { repository: "x", command: ["true"], timeoutSeconds: 30 };
@@ -183,7 +183,7 @@ test("setup is done only once the sandbox started after it, and fails with it", 
     const failed = await runWorktreeSetup({ workspaceId: "w8", worktree, sourceCheckout: "/src", home: dir, entry,
       after: async () => { throw new Error("quota exceeded"); } });
     assert.equal(failed.state, "failed");
-    assert.match(failed.message!, /sandbox could not start/);
+    assert.match(failed.message!, /workspace could not start/);
     assert.doesNotMatch(failed.message!, /quota exceeded/);
     assert.equal(failed.provisioning, true);
     let provisioningAttempts = 0;
@@ -209,7 +209,7 @@ test("setup never runs its command when verifying the worktree fails", async () 
       entry: { repository: "x", command: ["touch", ran], timeoutSeconds: 30 },
       before: async () => { throw new Error("The worktree differs from abc (setup.sh); setup did not run."); } });
     assert.equal(state.state, "failed");
-    assert.match(state.message!, /differs from abc.*Retry from Kubernetes Sandbox/);
+    assert.match(state.message!, /differs from abc.*Retry from KubePools/);
     assert.ok(!existsSync(ran));
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -1,9 +1,9 @@
-import type { SandboxFailure } from "./controller.js";
+import type { InstanceFailure } from "./controller.js";
 
 // "OOMKilled in main (limit 6Gi)", as the controller describes it.
-export function describeFailure(failure: SandboxFailure): string {
-  // Not a failure: the operator changed the profile, and the pod was replaced to apply it.
-  if (failure.reason === "ProfileChanged") return "profile changed";
+export function describeFailure(failure: InstanceFailure): string {
+  // Not a failure: the operator changed the pool, and the pod was replaced to apply it.
+  if (failure.reason === "PoolChanged") return "pool changed";
   if (failure.reason === "SandboxUpdated") return "controller release updated";
   const where = failure.container ? ` in ${failure.container}` : "";
   if (failure.likelyOOM) return `Killed${where} (exit code 137, likely out of memory; limit ${failure.limit})`;
@@ -12,19 +12,19 @@ export function describeFailure(failure: SandboxFailure): string {
   return `${failure.reason}${where}${detail}${failure.message ? `: ${failure.message}` : ""}`;
 }
 
-export const continueMessage = (failure: SandboxFailure) =>
-  (failure.reason === "ProfileChanged" ? "The sandbox was restarted because its profile changed."
-    : failure.reason === "SandboxUpdated" ? "The sandbox was restarted after a controller update."
-    : `The sandbox pod restarted (${describeFailure(failure)}).`) +
+export const continueMessage = (failure: InstanceFailure) =>
+  (failure.reason === "PoolChanged" ? "The workspace was restarted because its pool changed."
+    : failure.reason === "SandboxUpdated" ? "The workspace was restarted after a controller update."
+    : `The workspace pod restarted (${describeFailure(failure)}).`) +
   " Running processes and Docker containers were lost. Continue where you left off.";
 
-export const gatewayResumeMessage = "Resume work. The sandbox gateway connection dropped during your previous turn. " +
+export const gatewayResumeMessage = "Resume work. The workspace gateway connection dropped during your previous turn. " +
   "Check the current workspace state before continuing, since some steps may already have completed. " +
   "Verify that any services your task depends on are healthy, and restart them only if needed.";
 
 const gatewayRecoveryKey = "kubernetesSandbox.gatewayRecovery";
 const gatewayRecoveryCooldownMs = 120_000;
-const gatewayDisconnect = /^sandbox-exec: (?:connection to the Gateway failed(?: \(ERR_HTTP2_STREAM_ERROR\))?|could not reach the Gateway(?: \(E(?:CONNRESET|PIPE|TIMEDOUT)\))?|the Gateway closed the stream early)\s*$/m;
+const gatewayDisconnect = /^(?:sandbox-exec|KubePools): (?:connection to the Gateway failed(?: \(ERR_HTTP2_STREAM_ERROR\))?|could not reach the Gateway(?: \(E(?:CONNRESET|PIPE|TIMEDOUT)\))?|the Gateway closed the stream early)\s*$/m;
 
 // Stored on the agent: the dead pod it was already continued after, so a crash is handled once,
 // across daemon restarts.
@@ -47,10 +47,10 @@ export interface FailedAgent {
   metadata: Record<string, unknown>;
 }
 
-// Reopen an agent after a sandbox pod failure or gateway disconnect and resume its turn once.
+// Reopen an agent after a workspace pod failure or gateway disconnect and resume its turn once.
 export function createCrashRecovery(options: {
-  // The workspace's sandbox failure, if its pod died recently; undefined for unsandboxed workspaces.
-  lastFailure(workspaceId: string): Promise<SandboxFailure | undefined>;
+  // The most recent Pod failure, if any. Local workspaces have no Pod.
+  lastFailure(workspaceId: string): Promise<InstanceFailure | undefined>;
   log?: (message: string) => void;
   now?: () => number;
   // A pod that just died may not show it yet; reopening may outlast one launch hook's budget.
@@ -69,9 +69,9 @@ export function createCrashRecovery(options: {
   const turns = new Map<string, number>();
   // Recent restarts and kept crashes per workspace, for the workspace badges. Filled from what the
   // daemon already sees (launches, refused launches, failed turns); never polled from controllers.
-  const restarts = new Map<string, { failure: SandboxFailure; at: number; kept: boolean }>();
+  const restarts = new Map<string, { failure: InstanceFailure; at: number; kept: boolean }>();
   const shownMs = 10 * 60_000;
-  const note = (workspaceId: string, failure: SandboxFailure, kept: boolean) => {
+  const note = (workspaceId: string, failure: InstanceFailure, kept: boolean) => {
     const at = Date.parse(failure.at ?? "");
     restarts.set(workspaceId, { failure, at: Number.isFinite(at) ? at : now(), kept });
   };
@@ -105,8 +105,8 @@ export function createCrashRecovery(options: {
     const crash = failure && (failure.podUid ?? failure.at ?? describeFailure(failure));
     if (failure) {
       if (agent.metadata[continuedKey] === crash) return;
-      log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
-        `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)"
+      log(`KubePools: the workspace of workspace ${agent.workspaceId} ` +
+        `${failure.reason === "PoolChanged" ? "was replaced (pool changed)"
           : failure.reason === "SandboxUpdated" ? "was replaced (controller updated)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
     } else {
       const previous = agent.metadata[gatewayRecoveryKey];
@@ -119,7 +119,7 @@ export function createCrashRecovery(options: {
       // Persist before trying so duplicate notifications and rapid failures of the resume turn
       // cannot start an automatic recovery loop, even across a daemon restart.
       await control.setMetadata({ [gatewayRecoveryKey]: `${failedAt}:${turnId ?? ""}` });
-      log(`Kubernetes Sandbox: gateway stream lost for workspace ${agent.workspaceId}; reopening agent ${agent.id}.`);
+      log(`KubePools: gateway stream lost for workspace ${agent.workspaceId}; reopening agent ${agent.id}.`);
     }
     let reopened = false;
     for (const delay of reloadDelays) {
@@ -136,24 +136,24 @@ export function createCrashRecovery(options: {
         reopened = true;
         break;
       } catch (error) {
-        log(`Kubernetes Sandbox: could not reopen agent ${agent.id} yet: ${error instanceof Error ? error.message : String(error)}`);
+        log(`KubePools: could not reopen agent ${agent.id} yet: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     if (!reopened) {
       if (!movedOn() && !control.archivedAt) {
-        log(`Kubernetes Sandbox: agent ${agent.id} did not reopen within the recovery retry budget.`);
+        log(`KubePools: agent ${agent.id} did not reopen within the recovery retry budget.`);
       }
       return;
     }
     const refreshed = await control.refresh().catch(() => null);
     // Only an agent whose turn the crash ended, and only while nobody has moved it on since.
     if (refreshed === null || control.archivedAt || control.activeTurn || movedOn()) {
-      log(`Kubernetes Sandbox: agent ${agent.id} is unavailable or has moved on; skipping the recovery prompt.`);
+      log(`KubePools: agent ${agent.id} is unavailable or has moved on; skipping the recovery prompt.`);
       return;
     }
     await control.send(failure ? continueMessage(failure) : gatewayResumeMessage);
     if (crash) await control.setMetadata({ [continuedKey]: crash });
-    log(`Kubernetes Sandbox: asked agent ${agent.id} to continue after the interruption.`);
+    log(`KubePools: asked agent ${agent.id} to continue after the interruption.`);
   }
 
   return {
@@ -162,19 +162,19 @@ export function createCrashRecovery(options: {
       if (agent.background || !agent.workspaceId || running.has(agent.id)) return Promise.resolve();
       running.add(agent.id);
       return recover(agent, control, turnId, message).catch((error) => {
-        log(`Kubernetes Sandbox: could not continue agent ${agent.id} after the interruption: ` +
+        log(`KubePools: could not continue agent ${agent.id} after the interruption: ` +
           `${error instanceof Error ? error.message : String(error)}`);
       }).finally(() => running.delete(agent.id));
     },
     // A launch replaced a dead pod.
-    restarted(workspaceId: string, failure: SandboxFailure) {
+    restarted(workspaceId: string, failure: InstanceFailure) {
       restarts.set(workspaceId, { failure, at: now(), kept: false });
-      log(`Kubernetes Sandbox: sandbox restarted for workspace ${workspaceId}: ${describeFailure(failure)}.`);
+      log(`KubePools: workspace restarted for workspace ${workspaceId}: ${describeFailure(failure)}.`);
     },
     // A launch was refused: the replacement crashed too and the controller kept it.
-    crashKept(workspaceId: string, failure: SandboxFailure) {
+    crashKept(workspaceId: string, failure: InstanceFailure) {
       if (restarts.get(workspaceId)?.kept !== true) {
-        log(`Kubernetes Sandbox: the sandbox of workspace ${workspaceId} crashed again and was kept: ${describeFailure(failure)}.`);
+        log(`KubePools: the workspace of workspace ${workspaceId} crashed again and was kept: ${describeFailure(failure)}.`);
       }
       note(workspaceId, failure, true);
     },
@@ -187,7 +187,7 @@ export function createCrashRecovery(options: {
           restarts.delete(workspaceId);
           continue;
         }
-        const short = failure.reason === "ProfileChanged" ? "profile changed"
+        const short = failure.reason === "PoolChanged" ? "pool changed"
           : failure.reason === "SandboxUpdated" ? "controller updated" : failure.likelyOOM ? "likely OOM" : failure.reason;
         result[workspaceId] = { reason: describeFailure(failure), short, at: new Date(at).toISOString(), kept };
       }
@@ -197,7 +197,7 @@ export function createCrashRecovery(options: {
     launched(workspaceId: string) {
       if (restarts.get(workspaceId)?.kept) restarts.delete(workspaceId);
     },
-    // The sandbox was stopped or the workspace archived: nothing to show any more.
+    // The workspace was stopped or the workspace archived: nothing to show any more.
     forget(workspaceId: string) { restarts.delete(workspaceId); },
   };
 }

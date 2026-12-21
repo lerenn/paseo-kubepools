@@ -8,9 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EnsureRetry, serveEnsureSocket } from "./ensure-socket.js";
 
-const launcher = new URL("../launcher/sandbox-exec.mjs", import.meta.url).pathname;
+const launcher = new URL("../launcher/workspace-exec.mjs", import.meta.url).pathname;
 
-// A Gateway that answers exec with 409 "Sandbox is not ready." until the sandbox exists, then runs it.
+// A Gateway that answers exec with 409 "Workspace is not ready." until the workspace exists, then runs it.
 async function fakeGateway(dir: string, state: { ready: boolean; execs: number; reply?: "rollout" | "generic" | "reset"; probeRefusal?: boolean }) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
     "-keyout", "key.pem", "-out", "cert.pem", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
@@ -41,7 +41,7 @@ async function fakeGateway(dir: string, state: { ready: boolean; execs: number; 
     }
     if (!state.ready) {
       stream.respond({ ":status": 409, "content-type": "application/json", "x-paseo-sandbox-api": "2" });
-      return void stream.end(JSON.stringify({ error: "Sandbox is not ready." }));
+      return void stream.end(JSON.stringify({ error: "Workspace is not ready." }));
     }
     stream.respond({ ":status": 200, "x-paseo-sandbox-api": "2" });
     const frame = (type: number, payload: Buffer) => {
@@ -61,7 +61,7 @@ function run(dir: string, url: string, ca: string, socket?: string, handoff = fa
   writeFileSync(join(dir, "token"), "a".repeat(43));
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(process.execPath, [launcher, "--url", url, "--token-file", join(dir, "token"), "--ca-file", ca,
-      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket, "--connection-id", "stack", "--profile", "anyshift-stack", "--privileged", "true"] : []),
+      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket, "--connection-id", "stack", "--profile", "tools-pool", "--privileged", "true"] : []),
       ...(handoff ? ["--wait-for-handoff", "true"] : []),
       ...(capacity ? ["--wait-for-capacity", "true"] : []),
       ...(capacitySocket ? ["--capacity-socket", capacitySocket] : []),
@@ -75,7 +75,7 @@ function run(dir: string, url: string, ca: string, socket?: string, handoff = fa
   });
 }
 
-test("a harness respawned without the launch hook starts its missing sandbox through the plugin and runs", async () => {
+test("a harness respawned without the launch hook starts its missing workspace through the plugin and runs", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "launcher-respawn-")));
   const state = { ready: false, execs: 0 };
   const gateway = await fakeGateway(dir, state);
@@ -85,28 +85,28 @@ test("a harness respawned without the launch hook starts its missing sandbox thr
     state.ready = true;
   }, () => {});
   try {
-    // Before: the sandbox is gone and the launcher exits 125, as on Lab.
+    // Before: the workspace is gone and the launcher exits 125, as on Demo.
     const old = await run(dir, gateway.url, gateway.ca);
     assert.equal(old.code, 125);
-    assert.match(old.stderr, /Sandbox is not ready\./);
+    assert.match(old.stderr, /Workspace is not ready\./);
 
     // Now: it asks the plugin, which runs the launch, and the retried exec runs the harness.
     const respawned = await run(dir, gateway.url, gateway.ca, socket!.path);
     assert.equal(respawned.code, 0, respawned.stderr);
     assert.equal(respawned.stdout, "hello\n");
-    assert.match(respawned.stderr, /Sandbox is not ready\. Starting the sandbox again/);
+    assert.match(respawned.stderr, /Workspace is not ready\. Starting the workspace again/);
     assert.deepEqual(ensured, ["w1 /wt"]);
 
     // The plugin can't start it (the crash-loop guard, say): one clear failure, no loop.
     state.ready = false;
     await socket!.close();
     const refusing = await serveEnsureSocket(join(dir, "plugin"), async () => {
-      throw new Error("The sandbox crashed again (OOMKilled in main (limit 6Gi)) 2 min after it was restarted.");
+      throw new Error("The workspace crashed again (OOMKilled in main (limit 6Gi)) 2 min after it was restarted.");
     }, () => {});
     const before = state.execs;
     const refused = await run(dir, gateway.url, gateway.ca, refusing!.path);
     assert.equal(refused.code, 125);
-    assert.match(refused.stderr, /could not start the sandbox again: The sandbox crashed again/);
+    assert.match(refused.stderr, /could not start the workspace again: The workspace crashed again/);
     assert.equal(state.execs - before, 1, "no retry after the plugin refused");
     await refusing!.close();
   } finally {
@@ -146,7 +146,7 @@ test("a capacity-blocked launch resumes through the same route without dispatchi
   const socket = await serveEnsureSocket(join(dir, "plugin"), async ({ workspaceId, cwd, expectedRoute }) => {
     assert.equal(workspaceId, "w1");
     assert.equal(cwd, "/wt");
-    assert.deepEqual(expectedRoute, { connectionId: "stack", url: gateway.url, profile: "anyshift-stack", privileged: true });
+    assert.deepEqual(expectedRoute, { connectionId: "stack", url: gateway.url, profile: "tools-pool", privileged: true });
     assert.equal(state.execs, 0);
     if (++attempts <= 3) throw new EnsureRetry("Stack Docker state storage is still at capacity.");
     state.ready = true;
@@ -265,7 +265,7 @@ test("the launch socket is private to the daemon user and rejects malformed requ
 test("a disposed plugin instance never clears the socket a newer instance set for new wraps", async () => {
   const { buildWrap, clearEnsureSocket, setEnsureSocket } = await import("./launch.js");
   const connection = { controllerUrl: "https://g", tokenFile: "/t", caFile: "" } as never;
-  const wrapOf = () => buildWrap(connection, "w", { cwd: "/wt", envNames: [], profile: "standard" });
+  const wrapOf = () => buildWrap(connection, "w", { cwd: "/wt", envNames: [], pool: "standard" });
   setEnsureSocket("/home/.kubernetes-sandbox/ensure.sock", "ensure-old.sock");
   setEnsureSocket("/home/.kubernetes-sandbox/ensure.sock", "ensure-new.sock");
   clearEnsureSocket("ensure-old.sock");

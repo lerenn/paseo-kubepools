@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const launcher = new URL("../launcher/sandbox-exec.mjs", import.meta.url).pathname;
+const launcher = new URL("../launcher/workspace-exec.mjs", import.meta.url).pathname;
 
 // Runs the launcher against an unreachable Gateway: what matters is what it does before connecting.
 function run(dir: string, state: string, timeout: number) {
@@ -36,7 +36,7 @@ test("the launcher waits for workspace setup, stops with its failure or a timeou
     const slow = await run(dir, state, 1);
     assert.equal(slow.code, 1);
     assert.match(slow.stderr, /setup in progress/);
-    assert.match(slow.stderr, /still running \(\d+ s\)\. When the sandbox is ready, use the launch retry for your original message/);
+    assert.match(slow.stderr, /still running \(\d+ s\)\. When the workspace is ready, use the launch retry for your original message/);
     assert.equal(JSON.parse(readFileSync(state, "utf8")).touched, undefined, "nothing ran");
 
     const waiting = run(dir, state, 30);

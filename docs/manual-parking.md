@@ -1,6 +1,21 @@
 # Manual parking
 
-Parking is off by default. It requires the existing Gateway, controller leadership, Gateway-only controller access and durable session storage. Set `MANUAL_PARKING=local` on the controller and leave the external parking backend unset. In the Gateway config, map each participating workspace ID to an already granted profile alias under the principal's `manualParking` field. For example, `{"manualParking":{"demo":"standard"}}` enrolls one workspace.
+Parking is off by default. It requires the existing Gateway, controller leadership, Gateway-only controller access and durable session storage. In the KubePools chart set `controller.manualParking.enabled: true`. This sets `MANUAL_PARKING=local` on the controller. Leave the external parking backend unset. In the Gateway config, map each participating workspace ID to an already granted pool alias under the principal's `manualParking` field. For example, `{"manualParking":{"demo":"standard"}}` enrolls one workspace.
+
+For shared installation values, merge the following fields into the [example](../config/installation-values.example.yaml). Upgrade the controller first, then the Gateway. With direct Helm values, use `controller.manualParking` on the backend and `gateway.principals` on the Gateway.
+
+```yaml
+controllers:
+  standard:
+    manualParking:
+      enabled: true
+principals:
+  paseo-daemon:
+    manualParking:
+      demo: standard
+```
+
+The enabled controller Role permits only `get` on the named retained PVCs configured for the pool, including session and worktree claims. Admission requires exactly one literal `MANUAL_PARKING=local`. Direct access is incompatible. The disabled chart grants no PVC access for parking. Leave parking disabled for storage layouts that require access to dynamically named claims.
 
 Launch the workspace through the Gateway after enrollment. Only a fresh cold Pod created by this leader can be parked. Other launches retain their pool behavior. Active workspace commands, port forwards, replacement or drain hold parking. Switching leaders before Park removes eligibility for that running Pod. An accepted Park is durable across controller restarts.
 
@@ -10,7 +25,7 @@ Use authenticated API 2 JSON POSTs to `/v1/gateway/parking/status`, `/v1/gateway
 
 Upgrade the Gateway before using these controls. The plugin attaches `expectedProfile` and `expectedPrivileged` to every API 2 parking request, including operation lookups. The Gateway requires both fields together, checks the exact alias and privilege against the enrolled workspace and forwards only the original request to the controller. An older Gateway rejects the extra fields. The plugin never falls back to an unconditional write. Existing API 2 callers that omit both fields retain their existing behavior.
 
-In **Kubernetes Sandboxes → Workspaces**, select **Parking status** on the assigned workspace. Only a current status can enable **Park sandbox** or **Requeue sandbox**. Park stops temporary jobs and discards local files on temporary storage. Requeue restores the workspace and leaves paused jobs paused. **Check operation** looks up the original operation ID. After a completed operation, read **Parking status** again before choosing another action.
+In **KubePools → Workspaces**, select **Parking status** on the assigned workspace. Only a current status can enable **Park workspace** or **Requeue workspace**. Park stops temporary jobs and discards local files on temporary storage. Requeue restores the workspace and leaves paused jobs paused. **Check operation** looks up the original operation ID. After a completed operation, read **Parking status** again before choosing another action.
 
 A connected Paseo management client with `daemon.manage` can invoke the same RPCs. The following functions use an existing `@getpaseo/client/node` host client and the assigned workspace ID. Call each change separately, only on explicit request. Save the operation ID before submitting.
 
@@ -34,11 +49,11 @@ async function requeue(operationId) {
 
 Generate a fresh UUID v4 with `crypto.randomUUID()` for each requested change. On a lost Gateway reply the plugin checks the original operation once. If the caller loses its reply or sees `unknown`, use `check(operationId)` with that same ID. Never retry a write on uncertainty. The screen keeps an unresolved operation tied to the original host, workspace and assignment across tab changes. Save the ID separately before closing the client. A definite busy refusal clears the pending operation. Operation history cannot authorize a new action. Wait for `parked` after Park and `running` after Requeue.
 
-The daemon resolves the assigned connection, profile and privilege internally. The Gateway checks the exact workspace and profile enrollment, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. No agent tool is added.
+The daemon resolves the assigned connection, pool and privilege internally. The Gateway checks the exact workspace and pool enrollment, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. No agent tool is added.
 
 ## Storage
 
-The existing profile's `podSpec.volumes` and `container.volumeMounts` determine the lifetime of each mount. For example, this fragment keeps a project directory and resets its nested cache.
+The existing pool's `podSpec.volumes` and `container.volumeMounts` determine the lifetime of each mount. For example, this fragment keeps a project directory and resets its nested cache.
 
 ```yaml
 podSpec:
@@ -56,10 +71,10 @@ container:
 ```
 
 - Persistent claims retain their UID, bound volume and exact subpaths. The worktree, repository and session directories keep their existing storage. The controller needs namespaced get access to these claims.
-- **Park discards temporary data.** Empty directories, generic ephemeral claims, writable container layers and running processes start fresh. An ephemeral claim must disappear before reuse. Projected inputs are recreated from the profile.
-- Unsupported storage, raw devices, dynamic subpaths, restartable init containers or a changed mount layout prevent parking. A changed claim or profile prevents return.
+- **Park discards temporary data.** Empty directories, generic ephemeral claims, writable container layers and running processes start fresh. An ephemeral claim must disappear before reuse. Projected inputs are recreated from the pool.
+- Unsupported storage, raw devices, dynamic subpaths, restartable init containers or a changed mount layout prevent parking. A changed claim or pool prevents return.
 
-The controller records transitions outside the sandbox mounts on the existing session volume. It waits for the writer to terminate, the Pod to disappear and the session directory to become unbound. An unsuccessful create keeps the original session data and blocks automatic recovery. Requeue never dispatches a paused command.
+The controller records transitions outside the workspace mounts on the existing session volume. It waits for the writer to terminate, the Pod to disappear and the session directory to become unbound. An unsuccessful create keeps the original session data and blocks automatic recovery. Requeue never dispatches a paused command.
 
 ## Optional temporary Jobs
 
@@ -75,7 +90,7 @@ workloadAPI:
   sizeHeader: X-Input-Size
   maxSize: 1048576
   maxBodyBytes: 2097152
-  profiles:
+  pools:
     standard:
       namePrefix: task-
       ownerLabel: example.org/parent
@@ -95,8 +110,8 @@ workloadAPI:
       streamCommand: [/render, attach]
 ```
 
-Expose the port on the existing Service. Configure a Pod-bound projected token with the dedicated audience and mount it read-only in the requesting container. Use the existing controller certificate's trusted name and CA. The controller verifies the audience, namespace, service account, Pod name and UID using TokenReview. Configure client settings in the profile's literal environment. The controller filters conflicting start-frame environment entries when local parking or the profile's workload API is enabled.
+Expose the port on the existing Service. Configure a Pod-bound projected token with the dedicated audience and mount it read-only in the requesting container. Use the existing controller certificate's trusted name and CA. The controller verifies the audience, namespace, service account, Pod name and UID using TokenReview. Configure client settings in the pool's literal environment. The controller filters conflicting start-frame environment entries when local parking or the pool's workload API is enabled.
 
-The requesting Pod selects its profile. For `<path>/<id>`, PUT streams opaque input to the worker and returns the Job name after successful transfer. The positive decimal size header and actual body length have independent limits. GET reports a live Job. DELETE requests its removal. POST to `<path>/<id>/<stream>` connects raw input and output to the fixed worker command. Identifiers start with an alphanumeric character and may contain letters, digits, underscores and hyphens up to 63 characters. The controller substitutes whole argument tokens only. Clients cannot supply a manifest, image or command.
+The requesting Pod selects its pool. For `<path>/<id>`, PUT streams opaque input to the worker and returns the Job name after successful transfer. The positive decimal size header and actual body length have independent limits. GET reports a live Job. DELETE requests its removal. POST to `<path>/<id>/<stream>` connects raw input and output to the fixed worker command. Identifiers start with an alphanumeric character and may contain letters, digits, underscores and hyphens up to 63 characters. The controller substitutes whole argument tokens only. Clients cannot supply a manifest, image or command.
 
 The optional listener requires TokenReview create, namespaced Job get/create/delete, Pod get/list and Pod exec. This change grants no permissions. The controller journals each name before submission and pins the returned UID. Park fences new starts, interrupts transfers and requests foreground deletion by UID. Job absence and an independent paginated Pod inventory must both confirm cleanup. Unconfirmed submission, conflicting ownership or incomplete cleanup blocks release. Explicit Requeue creates a fresh Pod without restarting those Jobs.

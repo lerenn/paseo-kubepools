@@ -16,7 +16,7 @@ const compare = (a, b) => a.map((x, i) => x - b[i]).find((d) => d !== 0) ?? 0;
 
 const pkg = JSON.parse(readFileSync("plugin/package.json", "utf8")).version;
 const lock = JSON.parse(readFileSync("plugin/package-lock.json", "utf8"));
-const chart = readFileSync("charts/paseo-sandboxes/Chart.yaml", "utf8");
+const chart = readFileSync("charts/paseo-kubepools/Chart.yaml", "utf8");
 const found = {
   "Chart.yaml (version)": /^version: (.+)$/m.exec(chart)?.[1],
   "Chart.yaml (appVersion)": /^appVersion: "(.+)"$/m.exec(chart)?.[1],

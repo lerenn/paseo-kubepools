@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 var errParkingUnavailable = errors.New("parking authority unavailable")
@@ -142,14 +142,14 @@ func (b *parkingClient) call(ctx context.Context, action string, q parkingQuery)
 	return s, nil
 }
 
-func (b *parkingClient) Lookup(ctx context.Context, principal, sandbox, id string) (parking.Snapshot, error) {
-	return b.call(ctx, "status", parkingQuery{Principal: principal, Sandbox: sandbox, OperationID: id})
+func (b *parkingClient) Lookup(ctx context.Context, principal, instance, id string) (parking.Snapshot, error) {
+	return b.call(ctx, "status", parkingQuery{Principal: principal, Sandbox: instance, OperationID: id})
 }
 
-func (b *parkingClient) Apply(ctx context.Context, principal, sandbox string, op parking.Operation) error {
+func (b *parkingClient) Apply(ctx context.Context, principal, instance string, op parking.Operation) error {
 	if op.Action != "park" && op.Action != "requeue" {
 		return errParkingUnavailable
 	}
-	_, err := b.call(ctx, op.Action, parkingQuery{Principal: principal, Sandbox: sandbox, OperationID: op.ID, ExpectedRevision: op.ExpectedRevision})
+	_, err := b.call(ctx, op.Action, parkingQuery{Principal: principal, Sandbox: instance, OperationID: op.ID, ExpectedRevision: op.ExpectedRevision})
 	return err
 }

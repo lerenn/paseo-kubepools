@@ -23,7 +23,7 @@ type Operation struct {
 type Snapshot struct {
 	Principal  string     `json:"principal"`
 	Sandbox    string     `json:"sandbox"`
-	Profile    string     `json:"profile"`
+	Pool       string     `json:"profile"`
 	Revision   string     `json:"revision"`
 	State      string     `json:"state"`
 	Operation  *Operation `json:"operation,omitempty"`
@@ -159,8 +159,8 @@ func ParseSnapshot(r io.Reader) (Snapshot, bool) {
 	return s, ok
 }
 
-func (s Snapshot) Matches(principal, sandbox, id string) bool {
-	if s.Principal != principal || s.Sandbox != sandbox || s.Profile == "" || !revision.MatchString(s.Revision) {
+func (s Snapshot) Matches(principal, instance, id string) bool {
+	if s.Principal != principal || s.Sandbox != instance || s.Pool == "" || !revision.MatchString(s.Revision) {
 		return false
 	}
 	if id != "" && (s.Operation == nil || s.Operation.ID != id || s.CanPark || s.CanRequeue) {

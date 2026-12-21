@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
 )
 
 // Observe must authenticate a fresh independent read of the original

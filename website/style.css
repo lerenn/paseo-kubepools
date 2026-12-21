@@ -1,4 +1,4 @@
-/* Shared Paseo documentation style, with the Kubernetes Workspaces blue accent. */
+/* Shared Paseo documentation style, with the KubePools blue accent. */
 :root {
   color-scheme: dark;
   --background: #101615;
@@ -75,7 +75,7 @@ main { max-width: var(--max); margin: 0 auto; padding: 2.5rem 1.25rem 5rem; }
 h1 { font-size: 2.4rem; line-height: 1.15; font-weight: 500; letter-spacing: -0.02em; margin: 0.5rem 0 1rem; }
 h2 { font-size: 1.45rem; font-weight: 500; letter-spacing: -0.01em; margin: 3rem 0 0.9rem; }
 h3 { font-size: 1.1rem; font-weight: 500; margin: 1.8rem 0 0.5rem; }
-p, ul, ol, table, pre { margin: 0 0 1rem; }
+p, ul, ol, table, pre { overflow-wrap: anywhere; margin: 0 0 1rem; }
 p, li, td { color: var(--muted-foreground); }
 strong, th, h1, h2, h3 { color: var(--foreground); }
 li { margin: 0.25rem 0; }
@@ -175,9 +175,16 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outli
 .architecture .main-daemon { width: fit-content; margin: auto; padding: .75rem 2rem; text-align: center; background: var(--secondary); border: 1px solid var(--accent); border-radius: .5rem; }
 .architecture small { display: block; color: var(--muted-foreground); font-size: .875rem; }
 .connector { height: 2rem; width: 1px; margin: auto; background: var(--accent); }
-.pods { display: grid; grid-template-columns: repeat(3,1fr); gap: 1rem; border-top: 1px solid var(--accent); padding-top: 1.25rem; }
-.pod { padding: 1rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--background); text-align: center; }
-.pod strong { font-weight: 500; }
+.branches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); text-align: center; }
+.branch { position: relative; padding: 1.5rem .5rem 0; }
+.branch::before { content: ""; position: absolute; top: 0; width: 50%; height: 1.2rem; border-top: 1px solid var(--accent); }
+.branch:first-child::before { right: 0; border-left: 1px solid var(--accent); }
+.branch:last-child::before { left: 0; border-right: 1px solid var(--accent); }
+.branch .connector { height: 1rem; }
+.pool { padding: .875rem; border: 1px solid var(--accent); border-radius: var(--radius-lg); }
+.instance { padding: .625rem; margin-top: .75rem; background: var(--background); border-radius: .5rem; }
+.instance small { color: var(--running); }
+.instance.warm small { color: var(--success); }
 .architecture figcaption { text-align: center; margin-top: 1rem; color: var(--muted-foreground); font-size: .875rem; }
 .resource-strip { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; padding: 1rem 0; border-block: 1px solid var(--border); color: var(--muted-foreground); }
 .resource-strip strong { color: var(--accent); }
@@ -185,7 +192,14 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outli
 .break { overflow-wrap: anywhere; }
 pre code { font-size: .875rem; }
 footer.site a { white-space: nowrap; }
-@media(max-width: 40rem) { .pods { grid-template-columns: 1fr; } .architecture { padding: 1rem; } .brand { font-size: .95rem; } }
+@media(max-width: 40rem) { .branches { grid-template-columns: 1fr; margin-right: .25rem; }
+  .branch { padding: .75rem 0 0 .75rem; }
+  .branch:first-child { border-left: 1px solid var(--accent); }
+  .branch:last-child::after { content: ""; position: absolute; top: 0; left: 0; height: 1.5rem; border-left: 1px solid var(--accent); }
+  .branch:first-child::before, .branch:last-child::before { left: 0; top: 1.5rem; width: .75rem; border-inline: none; }
+  .architecture .main-daemon { padding: .625rem .875rem; }
+  .architecture .branches { position: relative; }
+  .branches::before { content: ""; position: absolute; width: 50%; border-top: 1px solid var(--accent); } .architecture { padding: 1rem; } .brand { font-size: .95rem; } }
 
 /* Left "On this page" sidebar (Reference, How it works) */
 .doc { display: flex; align-items: flex-start; max-width: 76rem; margin: 0 auto; }
@@ -217,3 +231,4 @@ footer.site a { white-space: nowrap; }
   .sidebar details.toc-mobile > summary { display: block; cursor: pointer; padding: 0.4rem 0; color: var(--foreground); font-weight: 500; }
   .doc main { max-width: none; }
 }
+.preview { padding: .65rem 1rem; border-left: 3px solid var(--accent); background: var(--secondary); color: var(--muted-foreground); font-size: .9rem; }

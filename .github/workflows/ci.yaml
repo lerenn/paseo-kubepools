@@ -26,7 +26,7 @@ jobs:
           '
       - name: Launcher is executable and valid JavaScript
         working-directory: plugin
-        run: test -x launcher/sandbox-exec.mjs && node --check launcher/sandbox-exec.mjs
+        run: test -x launcher/workspace-exec.mjs && node --check launcher/workspace-exec.mjs
   plugin-bundle:
     runs-on: ubuntu-latest
     steps:
@@ -54,18 +54,18 @@ jobs:
       - uses: azure/setup-helm@v4
       - uses: actions/setup-go@v5
         with: {go-version: '1.25', cache: false}
-      - name: Test and vet the Go sandbox runtime
+      - name: Test and vet the Go workspace runtime
         run: go test -race ./... && go vet ./...
       - run: go install github.com/mikefarah/yq/v4@v4.49.1
       - run: |
-          chart=charts/paseo-sandboxes
+          chart=charts/paseo-kubepools
           values=config/installation-values.example.yaml
           for role in gateway standard docker; do
             scripts/helm-installation "$values" "$role" lint "$chart"
             scripts/helm-installation "$values" "$role" template "$role" "$chart" > "$RUNNER_TEMP/$role-render.yaml"
             if grep -Eq '^kind: Namespace$' "$RUNNER_TEMP/$role-render.yaml"; then exit 1; fi
             if [ "$role" = gateway ]; then
-              test "$(yq -r 'select(.kind == "PersistentVolumeClaim").metadata.name' "$RUNNER_TEMP/$role-render.yaml")" = gateway-sandbox-gateway-state
+              test "$(yq -r 'select(.kind == "PersistentVolumeClaim").metadata.name' "$RUNNER_TEMP/$role-render.yaml")" = gateway-kubepools-gateway-state
             elif grep -Eq '^kind: PersistentVolumeClaim$' "$RUNNER_TEMP/$role-render.yaml"; then
               exit 1
             fi
@@ -75,22 +75,22 @@ jobs:
           done
           grep -Eq 'kind: ClusterIssuer' "$RUNNER_TEMP/gateway-render.yaml"
           grep -Eq 'REPLACE_WITH_GATEWAY_TOKEN_SHA256' "$RUNNER_TEMP/gateway-render.yaml"
-          grep -Eq 'ghcr.io/your-org/paseo-sandbox:stable' "$RUNNER_TEMP/standard-render.yaml"
-          grep -Eq 'ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable' "$RUNNER_TEMP/docker-render.yaml"
+          grep -Eq 'ghcr.io/your-org/paseo-workspace:stable' "$RUNNER_TEMP/standard-render.yaml"
+          grep -Eq 'ghcr.io/your-org/paseo-workspace-with-docker-cli:stable' "$RUNNER_TEMP/docker-render.yaml"
           for role in standard docker; do
             scripts/helm-installation "$values" "$role" > "$RUNNER_TEMP/$role-values.yaml"
-            if grep -Eq 'REPLACE_WITH_GATEWAY_TOKEN_SHA256|sandbox-gateway-tls|^kind: ClusterIssuer' \
+            if grep -Eq 'REPLACE_WITH_GATEWAY_TOKEN_SHA256|kubepools-gateway-tls|^kind: ClusterIssuer' \
               "$RUNNER_TEMP/$role-values.yaml" "$RUNNER_TEMP/$role-render.yaml"; then
               exit 1
             fi
           done
-          if grep -Eq 'paseo-sandbox-with-docker-cli' "$RUNNER_TEMP/standard-values.yaml" "$RUNNER_TEMP/standard-render.yaml" ||
-             grep -Eq 'paseo-sandbox:stable' "$RUNNER_TEMP/docker-values.yaml" "$RUNNER_TEMP/docker-render.yaml"; then
+          if grep -Eq 'paseo-workspace-with-docker-cli' "$RUNNER_TEMP/standard-values.yaml" "$RUNNER_TEMP/standard-render.yaml" ||
+             grep -Eq 'paseo-workspace:stable' "$RUNNER_TEMP/docker-values.yaml" "$RUNNER_TEMP/docker-render.yaml"; then
             exit 1
           fi
-          yq eval '.controller as $controller | .profiles.standard = ($controller.profile | del(.id)) |
-            .profiles.standard.image = $controller.image |
-            .principals = $controller.principals | .controller = {"sessionStorage": $controller.sessionStorage, "sandbox": $controller.sandbox} |
+          yq eval '.controller as $controller | .pools.standard = ($controller.pool | del(.id)) |
+            .pools.standard.image = $controller.image |
+            .principals = $controller.principals | .controller = {"sessionStorage": $controller.sessionStorage, "poolDefaults": $controller.poolDefaults} |
             .tlsSecretName = "legacy-serving" | .resources.requests.cpu = "123m"' \
             "$RUNNER_TEMP/standard-values.yaml" > "$RUNNER_TEMP/legacy-values.yaml"
           helm template standard "$chart" -n standard -f "$RUNNER_TEMP/legacy-values.yaml" > "$RUNNER_TEMP/legacy-render.yaml"
@@ -104,37 +104,38 @@ jobs:
             exit 1
           fi
           bash .github/scripts/check-installation.sh
+          bash .github/scripts/check-naming.sh
           bash .github/scripts/check-session-bootstrap.sh
           node examples/docker-guest/test.mjs --render-only
           bash .github/scripts/check-warm-pool.sh "$RUNNER_TEMP/standard-values.yaml"
           bash .github/scripts/check-mcp-relay.sh
-          bash .github/scripts/check-sandbox-defaults.sh
+          bash .github/scripts/check-pool-defaults.sh
           bash .github/scripts/check-ssh.sh
-          helm package charts/paseo-sandboxes --destination "$RUNNER_TEMP"
-      - name: Render and validate opt-in shared home for both backend profiles
+          helm package charts/paseo-kubepools --destination "$RUNNER_TEMP"
+      - name: Render and validate opt-in shared home for both backend pools
         run: |
-          for profile in standard docker; do
-            helm template "$profile" charts/paseo-sandboxes -n "$profile" -f "$RUNNER_TEMP/$profile-values.yaml" \
-              --set "controller.sandbox.worktree.pathDepth=1" \
-              --set "controller.profile.warmPoolCount=1" \
-              --set-json "controller.sandbox.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".paseo-sandbox/credentials/.codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
-              > "$RUNNER_TEMP/$profile-home.yaml"
-            yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' "$RUNNER_TEMP/$profile-home.yaml" |
+          for pool in standard docker; do
+            helm template "$pool" charts/paseo-kubepools -n "$pool" -f "$RUNNER_TEMP/$pool-values.yaml" \
+              --set "controller.poolDefaults.worktree.pathDepth=1" \
+              --set "controller.pool.warmPoolCount=1" \
+              --set-json "controller.poolDefaults.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".paseo-sandbox/credentials/.codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
+              > "$RUNNER_TEMP/$pool-home.yaml"
+            yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' "$RUNNER_TEMP/$pool-home.yaml" |
               node --input-type=module -e '
                 import assert from "node:assert/strict";
                 import { readFileSync } from "node:fs";
-                import { validateProfile } from "./.github/scripts/sandbox-fixtures.mjs";
-                const profile = process.argv[1];
+                import { validatePool } from "./.github/scripts/workspace-fixtures.mjs";
+                const pool = process.argv[1];
                 const config = JSON.parse(readFileSync(0, "utf8"));
-                assert.ok(config.principals["paseo-daemon"].profiles.includes(profile));
-                assert.equal(validateProfile(profile, config.profiles[profile]).sharedHome.mounts[0].access, "ro");
-              ' "$profile"
+                assert.ok(config.principals["paseo-daemon"].pools.includes(pool));
+                assert.equal(validatePool(pool, config.pools[pool]).sharedHome.mounts[0].access, "ro");
+              ' "$pool"
           done
-      - run: docker build -t paseo-sandbox-controller:ci .
+      - run: docker build -t paseo-pool-controller:ci .
       - name: Verify the production image contains the Go runtime without Node
         run: |
           set -euo pipefail
-          image=paseo-sandbox-controller:ci
+          image=paseo-pool-controller:ci
           test "$(docker image inspect "$image" --format '{{json .Config.Entrypoint}}')" = '["/paseo-controller"]'
           container=$(docker create "$image")
           trap 'docker rm "$container" >/dev/null' EXIT
@@ -199,10 +200,10 @@ jobs:
           grep -q '^docker: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
           grep -q '^standard: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
           grep -q '^docker: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
-          grep -q "^standard: submodules work in the sandbox" "$RUNNER_TEMP/e2e.log"
-          grep -q "^docker: submodules work in the sandbox" "$RUNNER_TEMP/e2e.log"
+          grep -q "^standard: submodules work in the workspace" "$RUNNER_TEMP/e2e.log"
+          grep -q "^docker: submodules work in the workspace" "$RUNNER_TEMP/e2e.log"
           for check in standard docker "standard cold" "docker cold"; do
-            grep -q "^$check: sandbox Git metadata protected; commit, fetch and branch work$" "$RUNNER_TEMP/e2e.log"
+            grep -q "^$check: workspace Git metadata protected; commit, fetch and branch work$" "$RUNNER_TEMP/e2e.log"
             grep -q "^$check: Git over SSH works with the read-only key; unknown hosts are refused$" "$RUNNER_TEMP/e2e.log"
           done
           for role in standard docker; do

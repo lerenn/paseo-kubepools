@@ -15,7 +15,7 @@ import { localGitConfig, runSafeGit } from "./safe-git.js";
 export type FetchTarget = { repo: string; ref: string };
 type RunGit = (repo: string, args: string[], timeoutMs: number, allowProtocols?: readonly string[]) => Promise<string>;
 
-// Hardened against configuration a sandbox may have planted in the repository (see safe-git.ts).
+// Hardened against configuration a workspace may have planted in the repository (see safe-git.ts).
 const runGit: RunGit = (repo, args, timeoutMs, allowProtocols) =>
   runSafeGit(repo, args, { timeoutMs, maxBuffer: 4 * 1024 * 1024, allowProtocols });
 
@@ -33,7 +33,7 @@ export function createBaseFetcher(options: {
   git?: RunGit;
   // The repository's local configuration; the default reads it through the hardened helper.
   localConfig?: (repo: string) => Promise<{ lower: string; value: string }[]>;
-  // Remote URLs as first seen, persisted so a URL a sandbox rewrites later is never fetched.
+  // Remote URLs as first seen, persisted so a URL a workspace rewrites later is never fetched.
   urlFile?: string;
   log?: (message: string) => void;
   onMoved?: (target: FetchTarget) => void;
@@ -84,7 +84,7 @@ export function createBaseFetcher(options: {
     // A symbolic ref would let the fetch write through to whatever it points at, such as a local branch.
     if (await git(target.repo, ["symbolic-ref", "-q", target.ref], timeoutMs).then(() => true, () => false)) return;
     // Fetch the remote's URL as first seen, never a rewritten one: the repository's configuration is
-    // writable by sandboxes, and a changed URL or a local `url.*` rewrite could send the daemon (and
+    // writable by workspaces, and a changed URL or a local `url.*` rewrite could send the daemon (and
     // its credentials) elsewhere, or copy other local repositories into it.
     const config = await localConfig(target.repo);
     if (config.some(({ lower }) => lower.startsWith("url."))) throw new Error("The repository rewrites remote URLs (url.*); not fetching.");
@@ -119,7 +119,7 @@ export function createBaseFetcher(options: {
         await fetch();
       });
       const after = await git(target.repo, ["rev-parse", "--verify", "--quiet", target.ref], timeoutMs).catch(() => "");
-      if (entry.failures) log(`Kubernetes Sandbox can fetch ${target.ref} in ${target.repo} again.`);
+      if (entry.failures) log(`KubePools can fetch ${target.ref} in ${target.repo} again.`);
       entry.failures = 0;
       entry.next = now() + jittered(intervalMs);
       if (after && after !== before) options.onMoved?.(target);
@@ -131,7 +131,7 @@ export function createBaseFetcher(options: {
         return;
       }
       if (!entry.failures) {
-        log(`Kubernetes Sandbox could not fetch ${target.ref} in ${target.repo}; prepared checkouts keep the last fetched base: ${message}`);
+        log(`KubePools could not fetch ${target.ref} in ${target.repo}; prepared checkouts keep the last fetched base: ${message}`);
       }
       entry.failures++;
       entry.next = now() + Math.min(maxBackoffMs, intervalMs * 2 ** entry.failures);

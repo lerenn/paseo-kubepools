@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
+	"github.com/lerenn/paseo-kubepools/internal/parkingauthority"
 )
 
 func main() {

@@ -1,13 +1,13 @@
 # Shared installation values. The root configures the Gateway release.
-# Each controllers entry configures a separate backend release and execution profile.
+# Each controllers entry configures a separate backend release and execution pool.
 # Select a release with scripts/helm-installation VALUES.yaml gateway|CONTROLLER_ID.
 namespace:
-  name: paseo-sandboxes
+  name: paseo-kubepools
   # Set true only when this release should own the Namespace.
   create: false
   labels: {}
 tlsSecretName: gateway-tls
-clientIdentity: sandbox-gateway.paseo-sandboxes.svc
+clientIdentity: kubepools-gateway.paseo-kubepools.svc
 # The Gateway chart creates a retained ReadWriteMany claim by default.
 stateStorage:
   storageClassName: REPLACE_WITH_RWX_STORAGE_CLASS
@@ -16,23 +16,25 @@ stateStorage:
 # stateClaimName: gateway-state
 # stateAccessMode: ReadWriteMany
 internalTLS:
-  issuerName: paseo-sandbox-internal
+  issuerName: kubepools-internal
   # Bootstrap options apply to the Gateway release only.
   bootstrap: true
   clusterResourceNamespace: cert-manager
 principals:
   paseo-daemon:
     tokenSha256: "REPLACE_WITH_GATEWAY_TOKEN_SHA256"
-    profiles: [standard, docker]
+    pools: [standard, docker]
+    # Enroll only the named workspace after enabling local parking on standard.
+    # manualParking: {demo: standard}
     backendPrincipals:
       standard: paseo-daemon
       docker: paseo-daemon
 
-# Sandbox-wide settings, shared by every backend's sandboxes. Each controllers.<id>.profile below adds
-# only what makes that backend different. See docs/setup-advanced.md#sandbox-wide-settings-and-profiles.
-sandbox:
-  # Every sandbox reaches Paseo's MCP tools through this relay. Create the CA Secret in each backend
-  # namespace. See docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes.
+# Pool-wide settings, shared by every backend's workspaces. Each controllers.<id>.pool below adds
+# only what makes that backend different. See docs/setup-advanced.md#pool-wide-settings-and-pools.
+poolDefaults:
+  # Every workspace reaches Paseo's MCP tools through this relay. Create the CA Secret in each backend
+  # namespace. See docs/setup-advanced.md#paseo-mcp-tools-in-workspaces.
   mcpRelay:
     upstreamURL: https://paseo-mcp.example.internal/mcp/agents
     caSecretName: paseo-mcp-ca
@@ -43,22 +45,22 @@ sandbox:
     claimName: paseo-repositories
     basePath: /srv/paseo/repos
   idleMinutes: 120
-  # When a profile changes, a running sandbox is replaced at the first launch after its commands end
-  # (graceful), or at the next launch even while they run (immediate). See docs/setup-advanced.md#profile-change.
-  # profileChange: graceful
+  # When a pool changes, a running workspace is replaced at the first launch after its commands end
+  # (graceful), or at the next launch even while they run (immediate). See docs/setup-advanced.md#pool-change.
+  # poolChange: graceful
   # Warm pods per backend (0-64). Each one mounts exactly one checkout that New workspace prepared
-  # on the daemon, and a matching launch claims it. A profile may set its own count. Omit or use 0
-  # to start every sandbox cold. See docs/setup-advanced.md#warm-pods.
+  # on the daemon, and a matching launch claims it. A pool may set its own count. Omit or use 0
+  # to start every workspace cold. See docs/setup-advanced.md#warm-pods.
   warmPoolCount: 0
   # Optional mounts use a dedicated PVC and exact pre-approved subpaths. Access defaults to ro.
-  # A profile may add its own, but can't replace these.
+  # A pool may add its own, but can't replace these.
   # optionalMounts:
   #   sample-data:
   #     claimName: approved-datasets
   #     subPath: samples/v1
   #     mountPath: /home/paseo/mounts/sample-data
-  # SSH keys from the shared home, read-only in every sandbox (on by default; needs sharedHome). Any agent
-  # can read and use the key: use a dedicated deploy key. See docs/setup-advanced.md#ssh-keys-in-sandboxes.
+  # SSH keys from the shared home, read-only in every workspace (on by default; needs sharedHome). Any agent
+  # can read and use the key: use a dedicated deploy key. See docs/setup-advanced.md#ssh-keys-in-workspaces.
   # ssh:
   #   enabled: true
   #   path: .ssh
@@ -71,16 +73,17 @@ sandbox:
 
 controllers:
   standard:
+    # manualParking: {enabled: true}
     namespace:
       name: standard
       create: false
       labels: {}
-    # url: https://standard-sandbox-controller.standard.svc
+    # url: https://standard-pool-controller.standard.svc
     # caFile: /backend-trust/standard-ca.crt
     # clusterDisplayName: Standard cluster display name
     # alias: standard  # Set only to retain a public ID that differs from the controller key.
     # Main workspace container image. deploymentImage overrides the controller binary image.
-    image: ghcr.io/your-org/paseo-sandbox:stable
+    image: ghcr.io/your-org/paseo-workspace:stable
     sessionStorage:
       accessMode: ReadWriteMany
       # Pre-provision a separate claim in this backend namespace with a root writable by
@@ -89,11 +92,11 @@ controllers:
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
       # nfsSyncExport: true
-    # Only what differs from the root sandbox block: label, description, image, container.resources,
+    # Only what differs from the root poolDefaults block: label, description, image, container.resources,
     # docker, podSpec scheduling (nodeSelector, tolerations, affinity, priorityClassName,
-    # imagePullSecrets, securityContext.supplementalGroups), warmPoolCount, idleMinutes, profileChange, and extra
+    # imagePullSecrets, securityContext.supplementalGroups), warmPoolCount, idleMinutes, poolChange, and extra
     # optionalMounts or sidecars.
-    profile:
+    pool:
       id: standard
       # Opt in to dynamic warm capacity for Standard. The fixed warmPoolCount remains the fallback.
       # warmPoolSizing:
@@ -113,8 +116,8 @@ controllers:
 
     principals:
       paseo-daemon:
-        gatewayIdentity: sandbox-gateway.paseo-sandboxes.svc
-        profiles: [standard]
+        gatewayIdentity: kubepools-gateway.paseo-kubepools.svc
+        pools: [standard]
         # mountEditors: [standard]
 
   docker:
@@ -122,10 +125,10 @@ controllers:
       name: docker
       create: false
       labels: {}
-    # url: https://docker-sandbox-controller.docker.svc
+    # url: https://docker-pool-controller.docker.svc
     # clusterDisplayName: Docker cluster display name
-    # For guest admission, pin deploymentImage, image and profile.docker.image to approved digests.
-    image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
+    # For guest admission, pin deploymentImage, image and pool.docker.image to approved digests.
+    image: ghcr.io/your-org/paseo-workspace-with-docker-cli:stable
     sessionStorage:
       accessMode: ReadWriteMany
       # Pre-provision a separate claim in this backend namespace with a root writable by
@@ -134,7 +137,7 @@ controllers:
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
       # nfsSyncExport: true
-    profile:
+    pool:
       id: docker
       label: "Pod (+ Docker)"
       description: A workspace pod with its own Docker daemon
@@ -163,5 +166,5 @@ controllers:
 
     principals:
       paseo-daemon:
-        gatewayIdentity: sandbox-gateway.paseo-sandboxes.svc
-        profiles: [docker]
+        gatewayIdentity: kubepools-gateway.paseo-kubepools.svc
+        pools: [docker]

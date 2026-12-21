@@ -6,7 +6,7 @@
 !internal/
 !internal/**
 !charts/
-!charts/paseo-sandboxes/
-!charts/paseo-sandboxes/files/
-!charts/paseo-sandboxes/files/docker-sidecar.json
-!charts/paseo-sandboxes/files/mcp-relay.json
+!charts/paseo-kubepools/
+!charts/paseo-kubepools/files/
+!charts/paseo-kubepools/files/docker-sidecar.json
+!charts/paseo-kubepools/files/mcp-relay.json

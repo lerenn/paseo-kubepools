@@ -6,17 +6,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 // Ordinary Stop and idle expiry use UID preconditions without an RV.
 type ordinaryJobs struct{ *jobFixture }
 
-func (j ordinaryJobs) DeleteSandbox(ctx context.Context, p *leadership.SandboxPod, rv bool) error {
-	return j.parkingAPI.DeleteSandbox(ctx, p, true)
+func (j ordinaryJobs) DeleteWorkspace(ctx context.Context, p *leadership.WorkspacePod, rv bool) error {
+	return j.parkingAPI.DeleteWorkspace(ctx, p, true)
 }
 
-func stoppedContainers(t *testing.T, p *leadership.SandboxPod) {
+func stoppedContainers(t *testing.T, p *leadership.WorkspacePod) {
 	t.Helper()
 	for _, container := range p.Spec.Containers {
 		var cs leadership.ContainerStatus

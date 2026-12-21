@@ -20,7 +20,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 const (
@@ -96,11 +96,11 @@ func parseStart(payload []byte, root string) (start, error) {
 	}
 	err := json.Unmarshal(payload, &raw)
 	if err != nil || slices.Contains(raw.Command, nil) || string(raw.TTY) == "null" {
-		return start{}, errors.New("Invalid sandbox command, environment or working directory.")
+		return start{}, errors.New("Invalid workspace command, environment or working directory.")
 	}
 	for _, entry := range raw.Env {
 		if entry == nil {
-			return start{}, errors.New("Invalid sandbox command, environment or working directory.")
+			return start{}, errors.New("Invalid workspace command, environment or working directory.")
 		}
 	}
 	value := start{Env: make(map[string]string)}
@@ -111,16 +111,16 @@ func parseStart(payload []byte, root string) (start, error) {
 		!text(value.Cwd, 4096) || (clean != value.Cwd && clean+"/" != value.Cwd) ||
 		(value.Cwd != root && !strings.HasPrefix(value.Cwd, root+"/")) ||
 		value.Env == nil || len(value.Env) > 512 || (value.TTY && !value.Size.valid()) {
-		return start{}, errors.New("Invalid sandbox command, environment or working directory.")
+		return start{}, errors.New("Invalid workspace command, environment or working directory.")
 	}
 	for _, arg := range value.Command {
 		if !text(arg, 32768) {
-			return start{}, errors.New("Invalid sandbox command, environment or working directory.")
+			return start{}, errors.New("Invalid workspace command, environment or working directory.")
 		}
 	}
 	for name, value := range value.Env {
 		if !envName.MatchString(name) || !text(value, 32768) {
-			return start{}, errors.New("Invalid sandbox command, environment or working directory.")
+			return start{}, errors.New("Invalid workspace command, environment or working directory.")
 		}
 	}
 	return value, nil
@@ -192,7 +192,7 @@ func parseStatus(payload []byte) response {
 		}
 	}
 	if status.Message == "" {
-		status.Message = "Sandbox exec failed."
+		status.Message = "Workspace exec failed."
 	}
 	return response{125, status.Message, ExitProtocol}
 }
@@ -343,7 +343,7 @@ func (o Options) Serve(w http.ResponseWriter, r *http.Request) error {
 	}
 	socket, err := o.Open(r.Context(), PodCommand{Pod: o.Pod, Args: args, TTY: spec.TTY, Stdin: true})
 	if err != nil {
-		finish(response{255, "Lost the connection to the sandbox.", ExitTransport})
+		finish(response{255, "Lost the connection to the workspace.", ExitTransport})
 		return nil
 	}
 	defer socket.Close()
@@ -352,7 +352,7 @@ func (o Options) Serve(w http.ResponseWriter, r *http.Request) error {
 	if spec.TTY {
 		if err := socket.Send(4, spec.Size.payload()); err != nil {
 			o.terminate(pidFile)
-			finish(response{255, "Lost the connection to the sandbox.", ExitTransport})
+			finish(response{255, "Lost the connection to the workspace.", ExitTransport})
 			return nil
 		}
 	}
@@ -407,6 +407,6 @@ loop:
 		}
 	default:
 	}
-	finish(response{255, "Lost the connection to the sandbox.", ExitTransport})
+	finish(response{255, "Lost the connection to the workspace.", ExitTransport})
 	return nil
 }

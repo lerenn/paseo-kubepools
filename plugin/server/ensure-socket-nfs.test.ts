@@ -44,7 +44,7 @@ test("NFS aliases connect to a private tmpfs socket across reload", {
     client.write(JSON.stringify({
       workspaceId: "workspace",
       cwd: "/tmp/worktree",
-      expectedRoute: { connectionId: "anyshift", url: "https://gateway", profile: "anyshift-stack" },
+      expectedRoute: { connectionId: "tools", url: "https://gateway", profile: "tools-pool" },
     }) + "\n");
   });
   assert.deepEqual(JSON.parse(response), { capacityProtocol: 1, ok: true });

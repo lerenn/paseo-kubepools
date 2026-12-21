@@ -39,7 +39,7 @@ test("the mirror holds every provider file, with no refresh token, and updates i
   }
   assert.equal(logs.length, 0);
 
-  // A daemon refresh is written into the same inode that running sandboxes have mounted.
+  // A daemon refresh is written into the same inode that running workspaces have mounted.
   const inode = (await stat(mirror(".claude/.credentials.json"))).ino;
   await writeFile(join(root, ".claude/.credentials.json"), claude("second"));
   const again = await syncCredentialMirror(root, (message) => logs.push(message));
@@ -117,7 +117,7 @@ test("the mirror refuses a symlinked directory, follows a symlinked source and l
   assert.equal(JSON.parse(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8")).claudeAiOauth.accessToken, "linked");
   assert.deepEqual(await readdir(outside), []);
   assert.match(logs.join("\n"), /must be a directory owned by the daemon user/);
-  // The daemon logged out: sandboxes see a logged-out file, not the last access token.
+  // The daemon logged out: workspaces see a logged-out file, not the last access token.
   await rm(join(root, ".claude/.credentials.json"));
   await syncCredentialMirror(root, (message) => logs.push(message));
   assert.equal(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8"), "{}");

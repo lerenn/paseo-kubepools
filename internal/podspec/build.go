@@ -9,11 +9,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
 const (
-	ManagedBy     = "paseo-sandbox-controller"
+	ManagedBy     = "paseo-pool-controller"
 	sshHome       = "/home/paseo/.ssh"
 	sshVolume     = "sandbox-git"
 	sshConfigPath = "/etc/paseo/gitconfig"
@@ -80,9 +80,9 @@ func (v *buildVolumeSet) gitRepository(base treeMount) {
 	v.mounts = append(v.mounts, base.below("refs/replace").object(true))
 }
 
-// Build applies only the validated profile and the worktree-specific request.
+// Build applies only the validated pool and the worktree-specific request.
 // Its returned manifest does not alias arrays or maps the caller may later edit.
-func Build(name, principal, profileName string, profile Profile, request map[string]json.RawMessage,
+func Build(name, principal, poolName string, pool Pool, request map[string]json.RawMessage,
 	owner Object, optional []Mount, releaseRevision string) (Pod, error) {
 	var pod Pod
 	var root, gitDir string
@@ -105,19 +105,19 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	if err != nil {
 		return pod, err
 	}
-	if profile.SSH == nil || !slices.ContainsFunc(sshFiles, func(file string) bool {
+	if pool.SSH == nil || !slices.ContainsFunc(sshFiles, func(file string) bool {
 		return strings.HasPrefix(file, "id_") && !strings.HasSuffix(file, ".pub")
 	}) {
 		sshFiles = nil
 	}
 
-	worktreePath, err := profile.Worktree.subPath(root)
+	worktreePath, err := pool.Worktree.subPath(root)
 	if err != nil {
 		return pod, err
 	}
 	worktree := treeMount{"worktree", root, worktreePath}
 	var built buildVolumeSet
-	built.pvc(worktree.name, profile.Worktree.ClaimName)
+	built.pvc(worktree.name, pool.Worktree.ClaimName)
 	built.mounts = append(built.mounts, worktree.object(false))
 	switch layout.Layout {
 	case "standalone":
@@ -127,12 +127,12 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		built.empty("git-logs")
 		built.mounts = append(built.mounts, Object{"name": "git-logs", "mountPath": git.destination + "/logs"})
 	case "linked":
-		if err := built.linked(profile, worktree, layout, gitDir, optional); err != nil {
+		if err := built.linked(pool, worktree, layout, gitDir, optional); err != nil {
 			return pod, err
 		}
 	}
 
-	if home := profile.SharedHome; home != nil {
+	if home := pool.SharedHome; home != nil {
 		built.pvc(sharedHomeVolume, home.ClaimName)
 		for _, mount := range home.Mounts {
 			built.mounts = append(built.mounts, Object{
@@ -143,7 +143,7 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	seenOptional := make(map[string]bool)
 	for index, mount := range optional {
 		mount.Access = access(mount.Access)
-		if seenOptional[mount.MountPath] || !profile.approvedMount(mount) {
+		if seenOptional[mount.MountPath] || !pool.approvedMount(mount) {
 			return pod, errors.New("workspace requested an unapproved or duplicate optional mount")
 		}
 		seenOptional[mount.MountPath] = true
@@ -152,7 +152,7 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		built.volumes = append(built.volumes, Object{"name": name, "persistentVolumeClaim": Object{"claimName": mount.ClaimName, "readOnly": readOnly}})
 		built.mounts = append(built.mounts, Object{"name": name, "mountPath": mount.MountPath, "subPath": mount.SubPath, "readOnly": readOnly})
 	}
-	if storage := profile.SessionPersistence; storage != nil {
+	if storage := pool.SessionPersistence; storage != nil {
 		slot, err := sessionstorage.SlotSubPath(name)
 		if err != nil {
 			return pod, err
@@ -161,8 +161,8 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		built.mounts = append(built.mounts, treeMount{sessionstorage.Volume, sessionstorage.Mount, slot}.object(false))
 	}
 
-	main := restricted(profile.Container)
-	main["name"], main["image"], main["workingDir"] = "main", profile.Image, root
+	main := restricted(pool.Container)
+	main["name"], main["image"], main["workingDir"] = "main", pool.Image, root
 	main["command"] = []string{"sh", "-c", "while :; do sleep 3600 & wait $!; done"}
 	main["volumeMounts"] = append(slices.Clone(objects(main["volumeMounts"])), built.mounts...)
 	if layout.Layout != "none" {
@@ -173,30 +173,30 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		main["env"] = env
 	}
 	if len(sshFiles) != 0 {
-		built.ssh(profile.SSH, sshFiles, main)
+		built.ssh(pool.SSH, sshFiles, main)
 	}
 
 	containers := []Object{main}
-	if profile.FirecrackerImage != "" {
+	if pool.FirecrackerImage != "" {
 		built.volumes = append(built.volumes, Object{"name": firecrackerName, "emptyDir": Object{"sizeLimit": "12Gi"}})
 		mount := Object{"name": firecrackerName, "mountPath": firecrackerMount}
 		main["volumeMounts"] = append(objects(main["volumeMounts"]), mount)
 		main["env"] = append(objects(main["env"]), Object{
 			"name": "E2E_FIRECRACKER_SOCKET", "value": firecrackerMount + "/control/supervisor.sock",
 		})
-		containers = append(containers, firecrackerSidecar(profile.FirecrackerImage, profile.FirecrackerResource, mount))
+		containers = append(containers, firecrackerSidecar(pool.FirecrackerImage, pool.FirecrackerResource, mount))
 	}
-	for _, sidecar := range profile.Sidecars {
+	for _, sidecar := range pool.Sidecars {
 		containers = append(containers, restricted(sidecar))
 	}
-	if profile.Privileged() {
-		containers = append(containers, built.docker(profile.Docker, worktree, main))
+	if pool.Privileged() {
+		containers = append(containers, built.docker(pool.Docker, worktree, main))
 	}
-	if profile.MCPRelay != nil {
-		containers = append(containers, built.relay(profile.MCPRelay))
+	if pool.MCPRelay != nil {
+		containers = append(containers, built.relay(pool.MCPRelay))
 	}
 
-	spec := cloneObject(profile.PodSpec)
+	spec := cloneObject(pool.PodSpec)
 	if _, exists := spec["terminationGracePeriodSeconds"]; !exists {
 		spec["terminationGracePeriodSeconds"] = 5
 	}
@@ -212,18 +212,18 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		spec["initContainers"] = safe
 	}
 
-	profileRevision, settingsRevision := profile.Revisions()
+	executionRevision, settingsRevision := pool.Revisions()
 	meta := PodMeta{
 		Name: name, OwnerReferences: []Object{cloneObject(owner)},
 		Labels: map[string]string{"app.kubernetes.io/managed-by": ManagedBy, "app.kubernetes.io/instance": str(owner["name"]), "paseo.dev/principal": principal},
 		Annotations: map[string]string{
-			"paseo.dev/profile": profileName, "paseo.dev/profile-revision": profileRevision, "paseo.dev/settings-revision": settingsRevision,
+			"paseo.dev/profile": poolName, "paseo.dev/profile-revision": executionRevision, "paseo.dev/settings-revision": settingsRevision,
 			"paseo.dev/worktree": root, "paseo.dev/repository": gitDir, "paseo.dev/git-layout": layout.Layout,
 			"paseo.dev/git-admin": layout.AdminPath(), "paseo.dev/git-submodules": layout.SubmoduleAnnotation(),
 			"paseo.dev/ssh-files": strings.Join(sshFiles, ","),
 		},
 	}
-	if profile.SessionPersistence != nil {
+	if pool.SessionPersistence != nil {
 		meta.Finalizers = []string{sessionstorage.Finalizer}
 	}
 	if releaseRevision != "" {
@@ -250,7 +250,7 @@ func access(mode string) string {
 	return mode
 }
 
-func (p Profile) approvedMount(chosen Mount) bool {
+func (p Pool) approvedMount(chosen Mount) bool {
 	for _, allowed := range p.OptionalMounts {
 		if allowed.ClaimName == chosen.ClaimName && allowed.MountPath == chosen.MountPath &&
 			allowed.SubPath == chosen.SubPath && access(allowed.Access) == chosen.Access {
@@ -260,8 +260,8 @@ func (p Profile) approvedMount(chosen Mount) bool {
 	return false
 }
 
-func (v *buildVolumeSet) linked(profile Profile, worktree treeMount, layout GitLayout, gitDir string, optional []Mount) error {
-	repository := profile.Repository
+func (v *buildVolumeSet) linked(pool Pool, worktree treeMount, layout GitLayout, gitDir string, optional []Mount) error {
+	repository := pool.Repository
 	if repository == nil || !strings.HasSuffix(gitDir, "/.git") || PathsOverlap(gitDir, worktree.destination) {
 		return errors.New("linked worktree needs a separate repository volume ending in /.git")
 	}
@@ -273,10 +273,10 @@ func (v *buildVolumeSet) linked(profile Profile, worktree treeMount, layout GitL
 	v.pvc(git.name, repository.ClaimName)
 	source, sourceSub := strings.TrimSuffix(gitDir, "/.git"), strings.TrimSuffix(subPath, "/.git")
 	if strings.HasSuffix(subPath, "/.git") && sourceSub != "" && !PathsOverlap(source, worktree.destination) &&
-		safeSource(profile, optional, source, sourceSub) {
+		safeSource(pool, optional, source, sourceSub) {
 		v.mounts = append(v.mounts, treeMount{git.name, source, sourceSub}.object(true))
-	} else if profile.Privileged() {
-		return errors.New("source checkout overlaps mapped storage or is a whole volume; this Docker profile cannot launch it")
+	} else if pool.Privileged() {
+		return errors.New("source checkout overlaps mapped storage or is a whole volume; this Docker pool cannot launch it")
 	}
 	v.mounts = append(v.mounts, git.object(true))
 	v.gitRepository(git)
@@ -305,7 +305,7 @@ func (v *buildVolumeSet) linked(profile Profile, worktree treeMount, layout GitL
 	return nil
 }
 
-func safeSource(p Profile, optional []Mount, source, sourceSub string) bool {
+func safeSource(p Pool, optional []Mount, source, sourceSub string) bool {
 	inside := func(parent, child string) bool { return parent == child || strings.HasPrefix(child, parent+"/") }
 	exposes := func(claim, target, subPath string) bool {
 		return (target != "" && inside(source, target)) ||

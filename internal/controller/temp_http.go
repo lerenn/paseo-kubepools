@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/execstream"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 type workloadAPI struct {
@@ -55,7 +55,7 @@ func (a *workloadAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	p, err := c.client.GetSandbox(ctx, identity.Name)
+	p, err := c.client.GetWorkspace(ctx, identity.Name)
 	if err != nil {
 		report(w, err)
 		return
@@ -75,7 +75,7 @@ func (a *workloadAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			unlock()
 		}
 	}()
-	p, err = c.client.GetSandbox(ctx, identity.Name)
+	p, err = c.client.GetWorkspace(ctx, identity.Name)
 	if err != nil {
 		report(w, err)
 		return
@@ -84,9 +84,9 @@ func (a *workloadAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 403, "Workspace unavailable.")
 		return
 	}
-	profile := p.Metadata.Annotations[profileAnnotation]
-	t, ok := cfg.Profiles[profile]
-	_, permitted := c.profile(p.Metadata.Labels[principalLabel], profile)
+	pool := p.Metadata.Annotations[poolAnnotation]
+	t, ok := cfg.Pools[pool]
+	_, permitted := c.pool(p.Metadata.Labels[principalLabel], pool)
 	if !ok || !permitted {
 		reject(w, 403, "Workload unavailable.")
 		return
@@ -196,7 +196,7 @@ func (a *workloadAPI) wait(ctx context.Context, pin jobPin) (string, error) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		pods, err := a.c.client.ListSandboxPods(ctx, "batch.kubernetes.io/controller-uid="+pin.UID)
+		pods, err := a.c.client.ListWorkspacePods(ctx, "batch.kubernetes.io/controller-uid="+pin.UID)
 		if err != nil {
 			return "", err
 		}

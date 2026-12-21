@@ -8,7 +8,7 @@ import { gitLayout, prepareGitProtection } from "./git.js";
 import { resolveRepo } from "./repo.js";
 import { runSafeGit } from "./safe-git.js";
 
-// A repository with a linked worktree, as a sandbox shares it with the daemon.
+// A repository with a linked worktree, as a workspace shares it with the daemon.
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "git-protection-")));
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", HOME: dir };
@@ -32,12 +32,12 @@ function fixture() {
   return { dir, main, wt, marker, program, plain, env };
 }
 
-test("the daemon's Git never runs a submodule's own fsmonitor or filter a sandbox planted", async () => {
+test("the daemon's Git never runs a submodule's own fsmonitor or filter a workspace planted", async () => {
   const { dir, wt, marker, program, plain, env } = fixture();
   const home = process.env.HOME;
   process.env.HOME = dir;
   try {
-    // A gitlink in the sandbox-writable index, and a nested repository whose config runs code.
+    // A gitlink in the workspace-writable index, and a nested repository whose config runs code.
     const sub = join(wt, "sub");
     mkdirSync(sub);
     plain(sub, "init", "-q");
@@ -118,15 +118,15 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     });
     const git = join(main, ".git");
     await prepare();
-    // A hook linking into a sandbox-writable worktree.
+    // A hook linking into a workspace-writable worktree.
     symlinkSync(join(wt, "file"), join(git, "hooks", "pre-push"));
-    await assert.rejects(prepare(), /links into storage a sandbox can write/);
+    await assert.rejects(prepare(), /links into storage a workspace can write/);
     rmSync(join(git, "hooks", "pre-push"));
-    // Protected paths replaced by symlinks into the sandbox's own writable admin directory.
+    // Protected paths replaced by symlinks into the workspace's own writable admin directory.
     for (const name of ["info", "logs"]) {
       renameSync(join(git, name), join(dir, `${name}.saved`));
       symlinkSync(join(git, "worktrees", "wt"), join(git, name));
-      await assert.rejects(prepare(), /must be a real directory, not a symlink|links into storage a sandbox can write/);
+      await assert.rejects(prepare(), /must be a real directory, not a symlink|links into storage a workspace can write/);
       rmSync(join(git, name));
       renameSync(join(dir, `${name}.saved`), join(git, name));
     }
@@ -138,7 +138,7 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     renameSync(join(dir, "commondir"), commondir);
     await prepare();
     assert.deepEqual(warnings, []);
-    // A hooks directory linked outside the sandbox's reach, as dotfile managers do, is fine.
+    // A hooks directory linked outside the workspace's reach, as dotfile managers do, is fine.
     const shared = join(dir, "shared-hooks");
     mkdirSync(shared);
     renameSync(join(git, "hooks"), join(dir, "hooks.saved"));
@@ -146,7 +146,7 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     await prepare();
     rmSync(join(git, "hooks"));
     renameSync(join(dir, "hooks.saved"), join(git, "hooks"));
-    // A reftable repository can't be updated from a sandbox.
+    // A reftable repository can't be updated from a workspace.
     plain(dir, "config", "--file", join(git, "config"), "extensions.refStorage", "reftable");
     await assert.rejects(prepare(), /reftable/);
     plain(dir, "config", "--file", join(git, "config"), "--unset", "extensions.refStorage");
@@ -167,7 +167,7 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
   }
 });
 
-test("launch preparation refuses hardlinked protected files and includes a sandbox can write, and checks parked reservations", async () => {
+test("launch preparation refuses hardlinked protected files and includes a workspace can write, and checks parked reservations", async () => {
   const { dir, main, wt, plain } = fixture();
   const home = process.env.HOME;
   process.env.HOME = dir;
@@ -176,7 +176,7 @@ test("launch preparation refuses hardlinked protected files and includes a sandb
     const prepare = (extra = {}) =>
       prepareGitProtection({ root: wt, commonDir: git, layout: "linked", admin: "wt", warn: () => undefined, ...extra });
     await prepare();
-    // A hard link to the config from a writable place, as a pre-upgrade sandbox could have made.
+    // A hard link to the config from a writable place, as a pre-upgrade workspace could have made.
     linkSync(join(git, "config"), join(git, "objects", "config-link"));
     await assert.rejects(prepare(), /other hard links/);
     rmSync(join(git, "objects", "config-link"));
@@ -188,7 +188,7 @@ test("launch preparation refuses hardlinked protected files and includes a sandb
     // Includes that resolve into the checkout or the writable parts of the Git directory.
     for (const target of ["objects/evil.cfg", join(wt, "evil.cfg"), "worktrees/wt/evil.cfg"]) {
       plain(main, "config", "include.path", target);
-      await assert.rejects(prepare(), /includes .*which a sandbox can write/);
+      await assert.rejects(prepare(), /includes .*which a workspace can write/);
       plain(main, "config", "--unset-all", "include.path");
     }
     plain(main, "config", "includeIf.onbranch:main.path", "logs/evil.cfg");
@@ -217,7 +217,7 @@ test("launch preparation refuses hardlinked protected files and includes a sandb
   }
 });
 
-test("the daemon's Git refuses to run while a sandbox-planted symlink sits in metadata it writes in place", async () => {
+test("the daemon's Git refuses to run while a workspace-planted symlink sits in metadata it writes in place", async () => {
   const { dir, main, wt } = fixture();
   const home = process.env.HOME;
   process.env.HOME = dir;

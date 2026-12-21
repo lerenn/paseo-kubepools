@@ -11,7 +11,7 @@ import { configureSafeGit, knowRepository, runSafeGit } from "./safe-git.js";
 const run = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" }).toString().trim();
 
-// A sandbox can write the repository's .git: everything it could plant to make the daemon's Git
+// A workspace can write the repository's .git: everything it could plant to make the daemon's Git
 // execute a command is planted here, and no daemon-side operation may ever run any of it.
 test("planted hooks, fsmonitor, credential helpers, SSH commands, filters and upload-pack never run", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-"));
@@ -36,7 +36,7 @@ test("planted hooks, fsmonitor, credential helpers, SSH commands, filters and up
     run(upstream, "push", "-q", "origin", "main");
     execFileSync("git", ["clone", "-q", origin, repo], { stdio: "pipe" });
 
-    // What a sandbox could write into .git/config and .git/hooks.
+    // What a workspace could write into .git/config and .git/hooks.
     const hooks = join(root, "hooks");
     await mkdir(hooks);
     for (const hook of ["post-checkout", "reference-transaction", "post-merge", "pre-auto-gc", "post-index-change"]) {
@@ -262,7 +262,7 @@ test("a parked checkout redirected to a planted repository never runs its progra
     const reserved = (await store.prepare("p", repo, "main", null))!;
     await writeFile(join(repo, "f"), "two");
     run(repo, "commit", "-qam", "two");
-    // The sandbox plants a repository with a smudge filter and points the parked metadata at it.
+    // The workspace plants a repository with a smudge filter and points the parked metadata at it.
     const evil = join(repo, ".git", "evil");
     execFileSync("git", ["clone", "-q", "--bare", repo, evil], { stdio: "pipe" });
     const marker = join(root, "PWNED");
@@ -280,7 +280,7 @@ test("a parked checkout redirected to a planted repository never runs its progra
 });
 
 
-test("the daemon's Git ignores replace refs a sandbox could write", async () => {
+test("the daemon's Git ignores replace refs a workspace could write", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "safe-git-replace-")));
   try {
     const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();

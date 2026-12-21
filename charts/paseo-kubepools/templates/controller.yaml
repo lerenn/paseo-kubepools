@@ -1,0 +1,385 @@
+{{- if eq (include "kubepools.installationRole" .) "backend" }}
+{{- $name := include "kubepools.controllerName" . }}
+{{- $deployment := include "kubepools.deploymentName" . }}
+{{- if .Release.IsUpgrade }}
+  {{- $oldName := printf "%s-sandbox-controller" .Release.Name | trunc 63 | trimSuffix "-" }}
+  {{- if and (ne $oldName $name) (lookup "v1" "Service" .Release.Namespace $oldName) (not .Values.controller.suspended) (not .Values.controller.requireOwner) }}
+    {{- fail (printf "Stop the controller and migrate %s before starting its successor. See docs/naming.md." $oldName) }}
+  {{- end }}
+  {{- if and (ne $deployment $name) (lookup "apps/v1" "Deployment" .Release.Namespace $name) }}
+    {{- fail "Stop and remove the previous Deployment before changing controller.deploymentName. Keep the Service and Lease." }}
+  {{- end }}
+{{- end }}
+{{- $tls := include "kubepools.backendTLSNames" . | fromJson }}
+{{- $managedTLS := $tls.managed }}
+{{- $controller := default dict .Values.controller }}
+{{- $servingSecret := coalesce $controller.tlsSecretName .Values.tlsSecretName }}
+{{- $tlsName := $tls.serving }}
+{{- $principals := .Values.principals }}
+{{- if kindIs "map" $controller.principals }}
+{{- $principals = $controller.principals }}
+{{- end }}
+{{- $resources := dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "memory" "256Mi") }}
+{{- if kindIs "map" $controller.resources }}
+{{- $resources = $controller.resources }}
+{{- else if kindIs "map" .Values.resources }}
+{{- $resources = .Values.resources }}
+{{- end }}
+{{- if and $servingSecret $controller.retainLegacyServingTLS }}
+{{- fail "Use either controller.tlsSecretName or controller.retainLegacyServingTLS." }}
+{{- end }}
+{{- if $controller.retainLegacyServingTLS }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $tlsName }}
+{{- if not $existing }}
+{{- fail "Legacy serving TLS requires a live Helm lookup of the existing Secret. For Argo use an existing externally managed TLS Secret." }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/tls
+metadata:
+  name: {{ $tlsName }}
+  annotations:
+    helm.sh/resource-policy: keep
+data: {{ $existing.data | toJson }}
+---
+{{- end }}
+{{- if or (eq $tlsName $managedTLS) (not $controller.gatewayClientCASecretName) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+spec:
+  secretName: {{ $managedTLS }}
+  issuerRef:
+    name: {{ required "Set internalTLS.issuerName or supply both controller.tlsSecretName and controller.gatewayClientCASecretName." .Values.internalTLS.issuerName | quote }}
+    kind: ClusterIssuer
+  dnsNames:
+    - {{ $name | quote }}
+    - {{ printf "%s.%s" $name .Release.Namespace | quote }}
+    - {{ printf "%s.%s.svc" $name .Release.Namespace | quote }}
+    - {{ printf "%s.%s.svc.cluster.local" $name .Release.Namespace | quote }}
+  duration: 24h
+  renewBefore: 8h
+  usages: [digital signature, key encipherment, server auth]
+  privateKey:
+    rotationPolicy: Always
+---
+{{- end }}
+{{- $workspacePools := include "kubepools.workspacePools" . | fromJson }}
+{{- $mountSelections := false }}
+{{- $mountsName := printf "%s-mounts" ($name | trunc 56 | trimSuffix "-") }}
+{{- $sessions := (first (values $workspacePools)).sessionPersistence }}
+{{- $rollout := default dict $controller.rollingUpdate }}
+{{- $leadership := default false $rollout.enabled }}
+{{- $rolling := eq (include "kubepools.rollingUpdate" (dict "root" . "settings" $rollout "deployment" $deployment "service" $name "leadershipEnv" "CONTROLLER_LEADERSHIP_ENABLED" "component" "controller" "claim" $sessions.claimName "volume" "session-storage")) "true" }}
+{{- $sessionStorageValues := default dict $controller.sessionStorage }}
+{{- $sessionAccessMode := include "kubepools.rolloutAccessMode" (dict "root" . "claim" $sessions.claimName "mode" $sessionStorageValues.accessMode "rolling" $rolling "setting" "controller.sessionStorage.accessMode") }}
+{{- $drainGrace := include "kubepools.rolloutDrainGrace" (dict "values" $controller "default" 3540000) }}
+{{- if $controller.drainDeadlineMs }}
+{{- if or (not $leadership) (not (regexMatch "^[1-9][0-9]*$" (toString $controller.drainDeadlineMs))) (ge (int $controller.drainDeadlineMs) (int $drainGrace)) }}
+{{- fail "controller.drainDeadlineMs requires leadership and a positive integer smaller than drainGraceMs." }}
+{{- end }}
+{{- end }}
+{{- range $pool := $workspacePools }}
+{{- if $pool.optionalMounts }}
+{{- $mountSelections = true }}
+{{- end }}
+{{- $_ := unset $pool "admission" }}
+{{- /* Keep the same sorted key ordering in the pod revision input. */}}
+{{- if hasKey $pool "poolChange" }}
+  {{- $_ := set $pool "profileChange" $pool.poolChange }}
+  {{- $_ := unset $pool "poolChange" }}
+{{- end }}
+{{- end }}
+{{- range $name, $principal := $principals }}
+{{- if not (and (kindIs "slice" $principal.pools) $principal.pools) }}
+{{- fail (printf "Controller principal %s requires an explicit pools grant." $name) }}
+{{- end }}
+{{- range $id := $principal.pools }}
+{{- if not (and (kindIs "string" $id) (hasKey $workspacePools $id)) }}
+{{- fail (printf "Controller principal %s grants pool %v, which is unavailable on this backend. Preserve the pool ID or migrate the grant to its backend release." $name $id) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $parking := $controller.manualParking }}
+{{- if not (and (kindIs "map" $parking) (kindIs "bool" $parking.enabled) (not (omit $parking "enabled"))) }}
+  {{- fail "Set controller.manualParking.enabled to true or false." }}
+{{- end }}
+{{- $claims := dict }}
+{{- if $parking.enabled }}
+  {{- if or $controller.allowDirectMigration (not $leadership) }}
+    {{- fail "Manual parking requires Gateway-only access and Lease leadership." }}
+  {{- end }}
+  {{- /* Only named PVCs from the rendered workspace storage configuration. */}}
+  {{- range $pool := $workspacePools }}
+    {{- $mounts := list $pool.sessionPersistence $pool.worktree $pool.repository $pool.sharedHome }}
+    {{- range $volume := (default dict $pool.podSpec).volumes }}
+      {{- if $volume.persistentVolumeClaim }}
+        {{- $mounts = append $mounts $volume.persistentVolumeClaim }}
+      {{- end }}
+    {{- end }}
+    {{- range $mount := concat $mounts (values (default dict $pool.optionalMounts)) }}
+      {{- if $mount }}
+        {{- $claim := required "Manual parking requires an explicit PVC claimName." $mount.claimName }}
+        {{- if not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $claim)) }}
+          {{- fail "Invalid manual parking PVC claimName." }}
+        {{- end }}
+        {{- $_ := set $claims $claim true }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $warmCompatibility := $rollout.warmCompatibility }}
+{{- if $warmCompatibility }}
+  {{- if or (not $rolling) (not (kindIs "map" $warmCompatibility)) }}
+    {{- fail "controller.rollingUpdate.warmCompatibility requires rolling updates and from/to revision hashes." }}
+  {{- end }}
+  {{- if or (not (regexMatch "^[a-f0-9]{64}$" (toString $warmCompatibility.from))) (not (regexMatch "^[a-f0-9]{64}$" (toString $warmCompatibility.to))) (eq $warmCompatibility.from $warmCompatibility.to) }}
+    {{- fail "controller.rollingUpdate.warmCompatibility requires two distinct runtime revision hashes." }}
+  {{- end }}
+{{- end }}
+{{- $config := dict "requireOwner" (default false $controller.requireOwner) "legacyWorkspaceNames" (default false $controller.legacyWorkspaceNames) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+rules:
+  {{- if $parking.enabled }}
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: {{ keys $claims | sortAlpha | toJson }}
+    verbs: ["get"]
+  {{- end }}
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: [{{ $name | quote }}]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    verbs: ["create"]
+  # Warning Events on workspace pods whose session writer can't be confirmed stopped.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+  {{- if $mountSelections }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $mountsName | quote }}]
+    verbs: ["get", "patch"]
+  {{- end }}
+  {{- if $leadership }}
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "list", "delete"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+data:
+  config.json: {{ $config | quote }}
+---
+{{- if $mountSelections }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $mountsName }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $deployment }}
+spec:
+  replicas: {{ ternary 0 1 (default false $controller.suspended) }}
+  strategy:
+    {{- if $rolling }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- else }}
+    type: Recreate
+    {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $deployment }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $deployment }}
+      annotations:
+        checksum/config: {{ $config | sha256sum | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      {{- if $leadership }}
+      terminationGracePeriodSeconds: 3600
+      {{- end }}
+      {{- if and $rolling (eq $sessionAccessMode "ReadWriteOnce") }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ $deployment }}
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ include "kubepools.image" . | quote }}
+          env:
+            - name: CONTROLLER_CONFIG
+              value: /config/config.json
+            {{- if $rolling }}
+            - name: PASEO_SANDBOX_POD_REVISION
+              value: {{ include "kubepools.podRevision" . | quote }}
+            {{- end }}
+            {{- if $mountSelections }}
+            - name: MOUNT_SELECTIONS_CONFIG_MAP
+              value: {{ $mountsName | quote }}
+            {{- end }}
+            {{- if ne $deployment $name }}
+            - name: CONTROLLER_DEPLOYMENT
+              value: {{ $deployment | quote }}
+            {{- end }}
+            {{- if $parking.enabled }}
+            - name: MANUAL_PARKING
+              value: local
+            {{- end }}
+            - name: CONTROLLER_SERVICE
+              value: {{ $name | quote }}
+            {{- if (default dict (default dict .Values.controller).sessionStorage).nfsSyncExport }}
+            - name: SESSION_STORAGE_NFS_SYNC_EXPORT
+              value: "true"
+            {{- end }}
+            - name: GATEWAY_CLIENT_CA_FILE
+              value: /gateway-trust/ca.crt
+            - name: SANDBOX_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- if $leadership }}
+            - name: CONTROLLER_LEADERSHIP_ENABLED
+              value: "true"
+            - name: CONTROLLER_DRAIN_GRACE_MS
+              value: {{ $drainGrace | quote }}
+            {{- if $controller.drainDeadlineMs }}
+            - name: CONTROLLER_DRAIN_DEADLINE_MS
+              value: {{ $controller.drainDeadlineMs | quote }}
+            {{- end }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            {{- if $leadership }}
+            httpGet:
+              port: 8080
+              path: /readyz
+            periodSeconds: 2
+            {{- else }}
+            tcpSocket:
+              port: https
+            {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: {{ int $sessions.gid }}
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: gateway-trust
+              mountPath: /gateway-trust
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: session-storage
+              mountPath: /sessions
+              # Only the controller-owned data directory; never the claim root.
+              subPath: data
+      volumes:
+        - name: session-storage
+          persistentVolumeClaim:
+            claimName: {{ $sessions.claimName | quote }}
+        - name: config
+          configMap:
+            name: {{ $name }}
+        - name: tls
+          secret:
+            secretName: {{ $tlsName | quote }}
+        - name: gateway-trust
+          secret:
+            secretName: {{ $tls.ca | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ $deployment }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+{{- end }}

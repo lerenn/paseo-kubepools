@@ -8,7 +8,7 @@ import (
 	"encoding/hex"
 	"sync/atomic"
 
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
 )
 
 // Frontier comes from the authenticated producer census and the original

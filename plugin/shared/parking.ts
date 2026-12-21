@@ -41,8 +41,8 @@ export type ParkingStatus = z.infer<typeof parkingStatus>;
 
 const managementChange = parkingChange.extend({ operationId: z.uuidv4() });
 export const parkingLookup = defineRpc({ name: "parking.status", input: parkingQuery, output: parkingStatus });
-export const parkSandbox = defineRpc({ name: "parking.park", input: managementChange, output: parkingStatus });
-export const requeueSandbox = defineRpc({ name: "parking.requeue", input: managementChange, output: parkingStatus });
+export const parkWorkspace = defineRpc({ name: "parking.park", input: managementChange, output: parkingStatus });
+export const requeueWorkspace = defineRpc({ name: "parking.requeue", input: managementChange, output: parkingStatus });
 
 // A lost acknowledgment may resolve to a completed operation. Its action
 // must match even when the lookup itself is a generic status request.

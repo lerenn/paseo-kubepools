@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 // A pre-enrolled local file belongs to one authority and one birth. No
@@ -360,7 +360,7 @@ func (t Target) Lookup(ctx context.Context, operationID string) (parking.Snapsho
 		if e != nil || h.pending != "" || c.PreviousReceipt != h.receipt {
 			return errHeld
 		}
-		s = parking.Snapshot{Principal: t.pair.principal, Sandbox: t.pair.sandbox, Profile: t.a.Profile, Revision: c.Revision}
+		s = parking.Snapshot{Principal: t.pair.principal, Sandbox: t.pair.instance, Pool: t.a.Pool, Revision: c.Revision}
 		allow := operationID == "" && t.accept && c.Eligible && c.ColdReady && c.NoDemand && c.NoWriter
 		switch h.stage {
 		case "":
@@ -388,7 +388,7 @@ func (t Target) Lookup(ctx context.Context, operationID string) (parking.Snapsho
 			}
 			s.Operation = &op
 		}
-		if !s.Matches(t.pair.principal, t.pair.sandbox, operationID) {
+		if !s.Matches(t.pair.principal, t.pair.instance, operationID) {
 			return errHeld
 		}
 		return nil

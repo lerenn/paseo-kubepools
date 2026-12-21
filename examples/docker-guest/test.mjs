@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { buildPod } from "../../.github/scripts/sandbox-fixtures.mjs";
+import { buildPod } from "../../.github/scripts/workspace-fixtures.mjs";
 
 const [kubeconfig, mode] = process.argv.slice(2);
 const renderOnly = kubeconfig === "--render-only";
@@ -18,7 +18,7 @@ const baseGuest = generated ? "paseo-chart-guest" : "paseo-docker-guest";
 const guest = fixturePrefix ? `${fixturePrefix}-${baseGuest}` : baseGuest;
 const standard = guest + "-standard";
 const release = generated ? "guest-fixture" : "paseo-docker";
-const controller = release + "-sandbox-controller";
+const controller = release + "-pool-controller";
 const identity = `system:serviceaccount:${guest}:${controller}`;
 const replicasetController = "system:serviceaccount:kube-system:replicaset-controller";
 
@@ -49,13 +49,13 @@ async function eventually(check) {
 }
 
 const image = (name, digit) => `registry.example.invalid/${name}@sha256:${digit.repeat(64)}`;
-// Every sandbox carries the MCP relay. These values match the static example guard.
+// Every workspace carries the MCP relay. These values match the static example guard.
 const mcpRelay = {
   upstreamURL: "https://mcp.internal.example/mcp/agents", caSecretName: "paseo-mcp-ca",
   image: image("paseo-controller", "1"),
 };
 const relaySetting = { upstreamURL: mcpRelay.upstreamURL, caSecretName: mcpRelay.caSecretName };
-const profile = {
+const pool = {
   mcpRelay,
   image: image("paseo-workspace", "2"),
   worktree: { claimName: "docker-worktrees", basePath: "/shared/worktrees", subPath: "worktrees" },
@@ -72,17 +72,17 @@ const withSessionStorage = (spec) => ({
     harnesses: { claude: { configDir: "/home/paseo/.claude" }, codex: { configDir: "/home/paseo/.codex" } },
   },
 });
-const profileName = generated ? "guest" : "docker";
-Object.assign(profile, withSessionStorage(profile));
+const poolName = generated ? "guest" : "docker";
+Object.assign(pool, withSessionStorage(pool));
 if (generated) {
-  Object.assign(profile.worktree, { claimName: "fixture-worktree", basePath: "/fixture/trees", subPath: "nested/worktrees" });
-  Object.assign(profile.repository, { claimName: "fixture-repository", basePath: "/fixture/repos", subPath: "nested/repos" });
-  Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
+  Object.assign(pool.worktree, { claimName: "fixture-worktree", basePath: "/fixture/trees", subPath: "nested/worktrees" });
+  Object.assign(pool.repository, { claimName: "fixture-repository", basePath: "/fixture/repos", subPath: "nested/repos" });
+  Object.assign(pool.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
 }
-const gitPath = profile.repository.basePath + "/example/.git";
-const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }, name = profileName) =>
-  buildPod("sbx-" + "0".repeat(32), "testing", name, spec,
-  { root: profile.worktree.basePath + "/example", gitDir, git },
+const gitPath = pool.repository.basePath + "/example/.git";
+const pod = (gitDir, spec = pool, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }, name = poolName) =>
+  buildPod("workspace-" + "0".repeat(32), "testing", name, spec,
+  { root: pool.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const controllerPod = {
   apiVersion: "v1",
@@ -144,7 +144,7 @@ function install(args) {
   kubectl(["apply", "-f", "-"], { input });
 }
 
-function helmValues(profile, ...args) {
+function helmValues(pool, ...args) {
   const values = {
     installation: { role: "backend" },
     namespace: { create: false },
@@ -154,28 +154,28 @@ function helmValues(profile, ...args) {
       gatewayClientCASecretName: "client-ca",
       sessionStorage,
       // The legacy layout takes the relay from the deprecated controller.mcpRelay.
-      ...(!profile.sandbox && { mcpRelay: relaySetting }),
-      ...profile,
-      principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
+      ...(!pool.poolDefaults && { mcpRelay: relaySetting }),
+      ...pool,
+      principals: { testing: { gatewayIdentity: "gateway.test", pools: [poolName] } },
     },
   };
   return renderValues(values, ...args);
 }
 
-// Splits a resolved profile into the shared layout: sandbox-wide settings in controller.sandbox,
-// and only what a profile may set in controller.profile.
-const profileKeys = ["label", "description", "image", "admission", "docker", "appendPrivilegedSuffix", "warmPoolCount",
+// Splits a resolved pool into the shared layout: pool-wide settings in controller.poolDefaults,
+// and only what a pool may set in controller.pool.
+const poolKeys = ["label", "description", "image", "admission", "docker", "appendPrivilegedSuffix", "warmPoolCount",
   "idleMinutes", "mcpRelayEnabled"];
 const podSpecKeys = ["nodeSelector", "tolerations", "affinity", "priorityClassName", "imagePullSecrets"];
 function sharedLayout(spec) {
-  const sandbox = { mcpRelay: relaySetting };
+  const poolDefaults = { mcpRelay: relaySetting };
   const own = {};
   for (const [key, value] of Object.entries(spec)) {
     if (value === undefined) continue;
     if (key === "container") {
       const { resources, ...rest } = value;
       if (resources) own.container = { resources };
-      if (Object.keys(rest).length) sandbox.container = rest;
+      if (Object.keys(rest).length) poolDefaults.container = rest;
     } else if (key === "podSpec") {
       const { securityContext: { supplementalGroups, ...security } = {}, ...rest } = value;
       const ownPod = Object.fromEntries(podSpecKeys.filter((k) => k in rest).map((k) => [k, rest[k]]));
@@ -183,38 +183,38 @@ function sharedLayout(spec) {
       const shared = Object.fromEntries(Object.entries(rest).filter(([k]) => !podSpecKeys.includes(k)));
       if (Object.keys(security).length) shared.securityContext = security;
       if (Object.keys(ownPod).length) own.podSpec = ownPod;
-      if (Object.keys(shared).length) sandbox.podSpec = shared;
+      if (Object.keys(shared).length) poolDefaults.podSpec = shared;
     } else {
-      (profileKeys.includes(key) ? own : sandbox)[key] = value;
+      (poolKeys.includes(key) ? own : poolDefaults)[key] = value;
     }
   }
-  return { sandbox, profile: own };
+  return { poolDefaults, pool: own };
 }
 
-function helm(profile, ...args) {
-  // The relay is a sandbox-wide setting in Helm values, not part of the profile.
-  const { image, sessionPersistence, mcpRelay: _relay, ...spec } = withSessionStorage(profile);
-  const { sandbox, profile: own } = sharedLayout(spec);
-  return helmValues({ image, sandbox, profile: { id: profileName, ...own } }, ...args);
+function helm(pool, ...args) {
+  // The relay is a pool-wide setting in Helm values, not part of the pool.
+  const { image, sessionPersistence, mcpRelay: _relay, ...spec } = withSessionStorage(pool);
+  const { poolDefaults, pool: own } = sharedLayout(spec);
+  return helmValues({ image, poolDefaults, pool: { id: poolName, ...own } }, ...args);
 }
 
 function renderValues(values, ...args) {
-  const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
+  const chart = fileURLToPath(new URL("../../charts/paseo-kubepools", import.meta.url));
   const rendered = spawnSync("helm", ["template", release, chart, "-n", guest, "-f", "-", ...args],
     { input: JSON.stringify(values), encoding: "utf8" });
   if (rendered.error) throw rendered.error;
   return rendered;
 }
 
-function installChart(profile, ...args) {
-  const rendered = helm({ ...profile, admission: { enabled: true } },
+function installChart(pool, ...args) {
+  const rendered = helm({ ...pool, admission: { enabled: true } },
     "--show-only", "templates/docker-admission.yaml", ...args);
   assert.equal(rendered.status, 0, rendered.stderr);
   return kubectl(["apply", "-f", "-"], { input: rendered.stdout });
 }
 
 if (generated) {
-  const enabled = { ...profile, admission: { enabled: true } };
+  const enabled = { ...pool, admission: { enabled: true } };
   const withoutStorage = helm(enabled, "--set", "controller.sessionStorage.claimName=");
   assert.notEqual(withoutStorage.status, 0);
   assert.match(withoutStorage.stderr, /dedicated, initialized session PVC/);
@@ -229,42 +229,42 @@ if (generated) {
   assert.doesNotMatch(rendered.stdout, /"admission":/);
 
   const username = "system:kube-controller-manager";
-  const override = helm({ ...profile, admission: { enabled: true, replicaSetControllerUsername: username } });
+  const override = helm({ ...pool, admission: { enabled: true, replicaSetControllerUsername: username } });
   assert.equal(override.status, 0, override.stderr);
   assert.ok(override.stdout.includes(`request.userInfo.username == "${username}"`));
 
-  for (const inactive of [profile, { ...profile, admission: { enabled: false } }]) {
+  for (const inactive of [pool, { ...pool, admission: { enabled: false } }]) {
     const disabled = helm(inactive);
     assert.equal(disabled.status, 0, disabled.stderr);
     assert.doesNotMatch(disabled.stdout, dockerGuard);
     assert.equal(disabled.stdout.match(sessionGuard)?.length, 2);
   }
-  const legacyRoot = helmValues({ profiles: { [profileName]: { ...profile, mcpRelay: undefined, sessionPersistence: undefined } } }, "--set-json",
-    `docker.admission=${JSON.stringify({ enabled: true, profile: profileName })}`);
+  const legacyRoot = helmValues({ pools: { [poolName]: { ...pool, mcpRelay: undefined, sessionPersistence: undefined } } }, "--set-json",
+    `docker.admission=${JSON.stringify({ enabled: true, pool: poolName })}`);
   const legacyScoped = helmValues({
     image: "registry.example.invalid/other-workspace:stable",
-    profiles: { [profileName]: { ...enabled, mcpRelay: undefined, sessionPersistence: undefined } },
+    pools: { [poolName]: { ...enabled, mcpRelay: undefined, sessionPersistence: undefined } },
   });
   for (const legacy of [legacyRoot, legacyScoped]) {
     assert.equal(legacy.status, 0, legacy.stderr);
     assert.equal(legacy.stdout, rendered.stdout);
   }
 
-  const wrongProfile = helm(profile, "--set-json", 'docker.admission={"enabled":true,"profile":"other"}');
-  assert.notEqual(wrongProfile.status, 0);
-  assert.match(wrongProfile.stderr, /docker\.admission\.profile must match/);
+  const wrongPool = helm(pool, "--set-json", 'docker.admission={"enabled":true,"pool":"other"}');
+  assert.notEqual(wrongPool.status, 0);
+  assert.match(wrongPool.stderr, /docker\.admission\.pool must match/);
 
   const conflicting = helm(enabled, "--set-json", 'docker.admission={"enabled":false}');
   assert.notEqual(conflicting.status, 0);
   assert.match(conflicting.stderr, /Configure admission in one place/);
 
-  const mixed = helm(enabled, "--set-json", `controller.profiles.extra=${JSON.stringify(profile)}`);
+  const mixed = helm(enabled, "--set-json", `controller.pools.extra=${JSON.stringify(pool)}`);
   assert.notEqual(mixed.status, 0);
-  assert.match(mixed.stderr, /Remove legacy profiles when migrating/);
+  assert.match(mixed.stderr, /Remove legacy pools when migrating/);
 
-  const extraProfile = helmValues({ profiles: { [profileName]: enabled, extra: profile } });
-  assert.notEqual(extraProfile.status, 0);
-  assert.match(extraProfile.stderr, /Split the legacy profiles map/);
+  const extraPool = helmValues({ pools: { [poolName]: enabled, extra: pool } });
+  assert.notEqual(extraPool.status, 0);
+  assert.match(extraPool.stderr, /Split the legacy pools map/);
 
   const warm = helm({ ...enabled, warmPoolCount: 2 });
   assert.equal(warm.status, 0, warm.stderr);
@@ -273,23 +273,26 @@ if (generated) {
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /requires digest-pinned/);
 
-  // The relay can't be turned off per profile any more, and a backend without one doesn't render.
+  // The relay can't be turned off per pool any more, and a backend without one doesn't render.
   const disabledRelay = helm({ ...enabled, mcpRelayEnabled: false });
   assert.notEqual(disabledRelay.status, 0);
-  assert.match(disabledRelay.stderr, /every sandbox now has the MCP relay/);
+  assert.match(disabledRelay.stderr, /every workspace now has the MCP relay/);
   const relayBase = { installation: { role: "backend" }, namespace: { create: false },
     image: image("paseo-controller", "1"), controller: { tlsSecretName: "serving", gatewayClientCASecretName: "client-ca",
-      sessionStorage, image: profile.image, profile: { id: profileName },
-      principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } } } };
+      sessionStorage, image: pool.image, pool: { id: poolName },
+      principals: { testing: { gatewayIdentity: "gateway.test", pools: [poolName] } } } };
   for (const relay of [undefined, { upstreamURL: mcpRelay.upstreamURL }, { ...relaySetting, upstreamURL: "http://mcp.internal.example/mcp/agents" }]) {
     const missingRelay = renderValues({ ...relayBase,
-      controller: { ...relayBase.controller, sandbox: { worktree: profile.worktree, ...(relay && { mcpRelay: relay }) } } });
+      controller: { ...relayBase.controller, poolDefaults: { worktree: pool.worktree, ...(relay && { mcpRelay: relay }) } } });
     assert.notEqual(missingRelay.status, 0);
-    assert.match(missingRelay.stderr, /Every sandbox needs the MCP relay/);
+    assert.match(missingRelay.stderr, /Every workspace needs the MCP relay/);
   }
 
   if (renderOnly) {
     const linked = pod(gitPath);
+    // Keep the durable pool annotation distinct from the warm capacity label.
+    assert.equal(linked.metadata.annotations["paseo.dev/profile"], poolName);
+    assert.equal(linked.metadata.labels["paseo.dev/assignment"], undefined);
     const relay = linked.spec.containers.find((container) => container.name === "mcp-relay");
     assert.deepEqual(relay.command, ["/paseo-mcp-relay"]);
     assert.ok(linked.spec.containers[0].volumeMounts.some(
@@ -301,7 +304,7 @@ if (generated) {
 
 // The chart's session bootstrap Job, which every guard must admit with its exact command.
 const bootstrapJob = (() => {
-  const rendered = helm(profile, "--show-only", "templates/session-bootstrap.yaml");
+  const rendered = helm(pool, "--show-only", "templates/session-bootstrap.yaml");
   assert.equal(rendered.status, 0, rendered.stderr);
   return JSON.parse(spawnSync("yq", ["-o=json", "."], { input: rendered.stdout, encoding: "utf8" }).stdout);
 })();
@@ -317,7 +320,7 @@ const bootstrapPod = () => ({
 const jobController = "system:serviceaccount:kube-system:job-controller";
 
 for (const namespace of [guest, standard]) install(["create", "namespace", namespace]);
-const applied = generated ? installChart(profile) :
+const applied = generated ? installChart(pool) :
   kubectl(["apply", "-f", "-"], { input: staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8")) });
 const policyName = applied.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
 
@@ -369,8 +372,8 @@ assert.equal(sourceMount(pod(gitPath)).mountPath, gitPath.slice(0, -5));
 for (const change of [
   (p) => { delete sourceMount(p).readOnly; },
   (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(sourceMount(p)), 1); },
-  (p) => { sourceMount(p).mountPath = profile.repository.basePath; },
-  (p) => { sourceMount(p).subPath = profile.repository.subPath; },
+  (p) => { sourceMount(p).mountPath = pool.repository.basePath; },
+  (p) => { sourceMount(p).subPath = pool.repository.subPath; },
 ]) {
   const changed = pod(gitPath);
   change(changed);
@@ -378,11 +381,11 @@ for (const change of [
 }
 // The Git directory is read-only, with only objects, refs, logs and the workspace's admin directory
 // writable, exactly as the controller builds it.
-dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", parked: true }));
-dryRun(pod(undefined, profile, { layout: "standalone" }));
+dryRun(pod(gitPath, pool, { layout: "linked", admin: "example", parked: true }));
+dryRun(pod(undefined, pool, { layout: "standalone" }));
 const mainMounts = (p) => p.spec.containers[0].volumeMounts;
 const at = (p, path) => mainMounts(p).find((m) => m.mountPath === path);
-const root = profile.worktree.basePath + "/example";
+const root = pool.worktree.basePath + "/example";
 for (const [git, change] of [
   [undefined, (p) => { delete at(p, gitPath).readOnly; }],
   [undefined, (p) => { at(p, gitPath + "/objects").readOnly = true; }],
@@ -408,7 +411,7 @@ for (const [git, change] of [
   [{ layout: "standalone" }, (p) => { delete at(p, root + "/.git").readOnly; }],
   [{ layout: "standalone" }, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, root + "/.git")), 1); }],
 ]) {
-  const changed = git ? pod(undefined, profile, git) : pod(gitPath);
+  const changed = git ? pod(undefined, pool, git) : pod(gitPath);
   change(changed);
   if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(changed, { denied: policyDenial });
@@ -416,19 +419,19 @@ for (const [git, change] of [
 // Submodule repositories: objects, refs and this workspace's admin directory writable, reflogs pod-local,
 // the rest read-only; exactly eight mounts each.
 const submodules = [{ module: "sub", admin: "example" }, { module: "sub/modules/nest", admin: "example" }];
-const withSubmodules = () => pod(gitPath, profile, { layout: "linked", admin: "example", submodules });
+const withSubmodules = () => pod(gitPath, pool, { layout: "linked", admin: "example", submodules });
 dryRun(withSubmodules());
 const layoutVariants = [
   { module: ".audio library (+)", admin: "worktree preview" },
   { module: ".audio library (+)/modules/nested (+)", admin: "gitdir" },
   { module: "test helper", admin: "logs" },
 ];
-dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", submodules: layoutVariants }));
+dryRun(pod(gitPath, pool, { layout: "linked", admin: "example", submodules: layoutVariants }));
 // At the 128-submodule cap (nested), admission stays within the CEL cost budget.
 const manyCount = Number(process.env.SUBMODULES ?? 128);
 const many = Array.from({ length: manyCount }, (_, i) => ({ module: i < manyCount / 2 ? `m${i}` : `m${i - Math.floor(manyCount / 2)}/modules/n${i}`, admin: "example" }));
 let started = Date.now();
-dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", submodules: many }));
+dryRun(pod(gitPath, pool, { layout: "linked", admin: "example", submodules: many }));
 console.log(`128 submodules admitted in ${Date.now() - started} ms`);
 const subMount = (p, suffix) => p.spec.containers[0].volumeMounts.find((m) => m.mountPath === `${gitPath}/modules/${suffix}`);
 for (const change of [
@@ -499,14 +502,14 @@ for (const change of [
 // A warm pod can gain its assignment and lifecycle identifiers on the same controller patch.
 // All other protected metadata stays frozen.
 const warmPod = pod(gitPath);
-warmPod.metadata.name = "sbx-" + "1".repeat(32);
+warmPod.metadata.name = "workspace-" + "1".repeat(32);
 // The pod-private session slot follows the pod name.
 const warmSlot = warmPod.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage");
 if (warmSlot) warmSlot.subPath = "data/slots/" + warmPod.metadata.name;
 // A real owner keeps the garbage collector from deleting the fixture while it is patched.
 install(["-n", guest, "create", "service", "clusterip", controller, "--clusterip=None"]);
 warmPod.metadata.ownerReferences[0].uid = JSON.parse(kubectl(["-n", guest, "get", "service", controller, "-o", "json"])).metadata.uid;
-Object.assign(warmPod.metadata.labels, { "paseo.dev/pool": profileName, "paseo.dev/reservation": "a".repeat(32) });
+Object.assign(warmPod.metadata.labels, { "paseo.dev/pool": poolName, "paseo.dev/reservation": "a".repeat(32) });
 warmPod.metadata.annotations["paseo.dev/pool-revision"] = "b".repeat(64);
 kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(warmPod) });
 const updateDenial = /may only gain its workspace assignment once/;
@@ -515,12 +518,15 @@ function patchWarm(patch, { user = identity, denied, dryRun = true } = {}) {
     ...(dryRun ? ["--dry-run=server"] : []), "-p", JSON.stringify(patch)], { denied });
 }
 const assign = (value) => ({ metadata: { labels: { "paseo.dev/assignment": value } } });
-patchWarm(assign("sbx-" + "2".repeat(32)));
-patchWarm(assign("sbx-" + "2".repeat(32)), { user: "test-author", denied: updateDenial });
+patchWarm(assign("workspace-" + "2".repeat(32)));
+patchWarm(assign("sbx-" + "3".repeat(32)));
+patchWarm(assign("sbx-" + "A".repeat(32)), { denied: updateDenial });
+patchWarm(assign("workspace-" + "a".repeat(31)), { denied: updateDenial });
+patchWarm(assign("workspace-" + "2".repeat(32)), { user: "test-author", denied: updateDenial });
 patchWarm(assign("not-a-sandbox"), { denied: updateDenial });
-patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32), "paseo.dev/pool": "other" } } }, { denied: updateDenial });
-patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32) },
-  annotations: { "paseo.dev/worktree": profile.worktree.basePath + "/other" } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "workspace-" + "2".repeat(32), "paseo.dev/pool": "other" } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "workspace-" + "2".repeat(32) },
+  annotations: { "paseo.dev/worktree": pool.worktree.basePath + "/other" } } }, { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/reservation": null } } }, { denied: updateDenial });
 // Labels that vCluster or a CNI back-sync may change from any identity; the controller's
 // selector labels and every paseo.dev/* label stay frozen.
@@ -528,12 +534,12 @@ patchWarm({ metadata: { labels: { "topology.example.com/zone": "a" } } }, { user
 patchWarm({ metadata: { labels: { "app.kubernetes.io/managed-by": "other" } } }, { user: "test-author", denied: updateDenial });
 patchWarm({ metadata: { labels: { "app.kubernetes.io/instance": null } } }, { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/extra": "x" } } }, { denied: updateDenial });
-patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32), "topology.example.com/zone": "a" } } });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "workspace-" + "2".repeat(32), "topology.example.com/zone": "a" } } });
 const correlation = {
   "paseo.dev/lifecycle-workspace": "c".repeat(64),
   "paseo.dev/lifecycle-launch": "e8837b8b-7584-4bd5-a772-352500e48cf4",
 };
-const correlatedAssignment = assign("sbx-" + "2".repeat(32));
+const correlatedAssignment = assign("workspace-" + "2".repeat(32));
 correlatedAssignment.metadata.annotations = correlation;
 patchWarm({ metadata: { annotations: correlation } }, { denied: updateDenial });
 patchWarm(correlatedAssignment, { user: "test-author", denied: updateDenial });
@@ -543,7 +549,7 @@ patchWarm(invalidCorrelation, { denied: updateDenial });
 patchWarm(correlatedAssignment, { dryRun: false });
 patchWarm({ metadata: { annotations: { "paseo.dev/lifecycle-workspace": "d".repeat(64) } } }, { denied: updateDenial });
 patchWarm({ metadata: { annotations: { "paseo.dev/lifecycle-launch": null } } }, { denied: updateDenial });
-patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
+patchWarm(assign("workspace-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": null } } }, { denied: updateDenial });
 kubectl(["--as", identity, "-n", guest, "delete", "pod", warmPod.metadata.name, "--wait=false"]);
 // No session writer ever ran in this fixture, so release its finalizer.
@@ -576,7 +582,7 @@ const providerFiles = [".claude/.credentials.json", ".claude/settings.json", ".c
 for (const mount of sharedHome.mounts) {
   if (providerFiles.includes(mount.subPath)) mount.subPath = ".paseo-sandbox/credentials/" + mount.subPath;
 }
-const optedIn = { ...profile, worktree: { ...profile.worktree, pathDepth: 1 }, sharedHome };
+const optedIn = { ...pool, worktree: { ...pool.worktree, pathDepth: 1 }, sharedHome };
 const withHome = () => pod(gitPath, optedIn);
 dryRun(withHome(), { denied: policyDenial });
 const exactMounts = Object.fromEntries(sharedHome.mounts.map(({ mountPath, subPath, access }) => [mountPath, [subPath, access]]));
@@ -584,19 +590,19 @@ const admission = staticGuard(readFileSync(new URL("./admission.yaml", import.me
   .replace('expression: "{}"', "expression: " + JSON.stringify(JSON.stringify(exactMounts)))
   // With a shared home, the example's SSH variables: the key path and the chart's Git config name.
   .replace(/(- name: sshPath\n(?: +#.*\n)*) +expression: "''"/, `$1      expression: "'.ssh'"`)
-  .replace(/(- name: gitConfigMap\n(?: +#.*\n)*) +expression: "''"/, `$1      expression: "'${controller}-sandbox-git'"`);
+  .replace(/(- name: gitConfigMap\n(?: +#.*\n)*) +expression: "''"/, `$1      expression: "'${controller}-workspace-git'"`);
 if (generated) {
   installChart({ ...optedIn, sharedHome: {
     claimName: sharedHome.claimName, providers: { codex: true, claude: true }, mounts: [sharedHome.mounts[1]],
   } });
-  const storage = helm(profile, "--show-only", "templates/storage.yaml",
+  const storage = helm(pool, "--show-only", "templates/storage.yaml",
     "--set", "namespace.create=true,namespace.labels.pod-security\\.kubernetes\\.io/enforce=baseline",
     "--set-json", 'persistentVolumeClaims={"paseo-home":{"size":"5Gi","volumeName":"home-alias","storageClassName":"","accessModes":["ReadWriteMany"]}}');
   assert.equal(storage.status, 0, storage.stderr);
   assert.match(storage.stdout, /pod-security.kubernetes.io\/enforce: baseline/);
   assert.match(storage.stdout, /storageClassName: ""/);
   assert.match(storage.stdout, /volumeName: "home-alias"/);
-  const unsafe = helm(profile, "--set", "namespace.create=true,namespace.labels.pod-security\\.kubernetes\\.io/enforce=privileged");
+  const unsafe = helm(pool, "--set", "namespace.create=true,namespace.labels.pod-security\\.kubernetes\\.io/enforce=privileged");
   assert.notEqual(unsafe.status, 0);
   assert.match(unsafe.stderr, /after verifying its Deny binding/);
 } else {
@@ -617,10 +623,10 @@ for (const change of [
   dryRun(changed, { denied: policyDenial });
 }
 // SSH keys: read-only shared-home files under ~/.ssh and the generated Git config, in main only.
-const sshSpec = { ...optedIn, ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: `${controller}-sandbox-git` } };
+const sshSpec = { ...optedIn, ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: `${controller}-workspace-git` } };
 const sshFiles = ["config", "id_ed25519", "id_ed25519.pub", "known_hosts"];
-const withSsh = () => buildPod("sbx-" + "0".repeat(32), "testing", profileName, sshSpec,
-  { root: profile.worktree.basePath + "/example", gitDir: gitPath, git: { layout: "linked", admin: "example" }, ssh: sshFiles },
+const withSsh = () => buildPod("workspace-" + "0".repeat(32), "testing", poolName, sshSpec,
+  { root: pool.worktree.basePath + "/example", gitDir: gitPath, git: { layout: "linked", admin: "example" }, ssh: sshFiles },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 dryRun(withSsh());
 const sshMount = (p, name) => p.spec.containers[0].volumeMounts.find((m) => m.mountPath === `/home/paseo/.ssh/${name}`);
@@ -663,7 +669,7 @@ function checkSessionStorage() {
   }
   for (const change of [
     (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
-    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data/slots/sbx-" + "1".repeat(32),
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data/slots/workspace-" + "1".repeat(32),
     (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "slots/" + p.metadata.name,
     (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data/workspaces/" + p.metadata.name,
     (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data",
@@ -682,7 +688,7 @@ function checkSessionStorage() {
   }
 
   // The controller removes only its session finalizer after the main container stops.
-  // That metadata update stays allowed, while other metadata on sandbox pods stays frozen.
+  // That metadata update stays allowed, while other metadata on workspace pods stays frozen.
   const writer = transcriptPod();
   kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(writer) });
   const patch = (body, options) => kubectl(["--as", identity, "-n", guest, "patch", "pod", writer.metadata.name,
@@ -717,7 +723,7 @@ if (!generated) {
   const alteredController = structuredClone(storedController);
   alteredController.spec.containers[0].env = [];
   await eventually(() => dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) }));
-  // During the guard migration both policies admit the session-enabled sandbox pod.
+  // During the guard migration both policies admit the session-enabled workspace pod.
   dryRun(withHome());
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
   await eventually(() => dryRun(pod(gitPath, withSessionStorage(optedIn))));
@@ -725,11 +731,11 @@ if (!generated) {
   leaseController.spec.containers[0].env.push(...leaseEnvironment);
   dryRun(leaseController, { user: replicasetController });
 }
-// The relay sidecar is required on every sandbox pod and pinned exactly.
+// The relay sidecar is required on every workspace pod and pinned exactly.
 {
   const relayed = withHome;
   dryRun(relayed());
-  // A sandbox pod without the relay sidecar is denied.
+  // A workspace pod without the relay sidecar is denied.
   const withoutRelay = relayed();
   withoutRelay.spec.containers = withoutRelay.spec.containers.filter(({ name }) => name !== "mcp-relay");
   withoutRelay.spec.volumes = withoutRelay.spec.volumes.filter(({ name }) => name !== "mcp-relay");
@@ -786,7 +792,7 @@ if (generated) {
   stamped.spec.containers[0].env.push({ name: "PASEO_SANDBOX_POD_REVISION", value: "a".repeat(64) });
   dryRun(stamped, { user: replicasetController });
   // Both active policies independently deny these Pod shapes. Kubernetes can report either one first.
-  const overlappingDenial = /The Docker guest admits only|Only Paseo sandbox pods, the Paseo controller/;
+  const overlappingDenial = /The Docker guest admits only|Only Paseo workspace pods, the Paseo controller/;
   const wrongRevision = structuredClone(stamped);
   wrongRevision.spec.containers[0].env.at(-1).value = "not-a-chart-revision";
   dryRun(wrongRevision, { user: replicasetController, denied: overlappingDenial });

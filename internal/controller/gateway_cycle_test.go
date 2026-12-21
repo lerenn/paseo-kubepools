@@ -13,15 +13,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/gateway"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/gateway"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 // Use the real Gateway transport and controller with a local mTLS endpoint.
 func TestManualGatewayCycle(t *testing.T) {
 	for _, delayed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delayed=%v", delayed), func(t *testing.T) {
-			f := newManual(t, parkingProfile)
+			f := newManual(t, parkingPool)
 			directory, roots := parkingIdentity(t)
 			server := httptest.NewUnstartedServer(f.h)
 			server.EnableHTTP2 = true
@@ -37,8 +37,8 @@ func TestManualGatewayCycle(t *testing.T) {
 			no := false
 			policy, err := gateway.NewPolicy(gateway.Config{
 				Backends:   map[string]gateway.BackendConfig{"basic": {URL: "https://standard.example.test"}, "workspace": {URL: server.URL, CAFile: &ca}},
-				Profiles:   map[string]gateway.ProfileConfig{"standard": {Backend: "basic", Profile: "standard", Privileged: &no}, "tools": {Backend: "workspace", Profile: "tools", Privileged: &no}},
-				Principals: map[string]gateway.PrincipalConfig{"client": {TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"tools"}, BackendPrincipals: map[string]string{"workspace": "worker"}, ManualParking: map[string]string{"demo": "tools"}}}})
+				Pools:      map[string]gateway.PoolConfig{"standard": {Backend: "basic", Pool: "standard", Privileged: &no}, "tools": {Backend: "workspace", Pool: "tools", Privileged: &no}},
+				Principals: map[string]gateway.PrincipalConfig{"client": {TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"tools"}, BackendPrincipals: map[string]string{"workspace": "worker"}, ManualParking: map[string]string{"demo": "tools"}}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,7 +48,7 @@ func TestManualGatewayCycle(t *testing.T) {
 				r.Header.Set("Authorization", "Bearer "+token)
 				r.Header.Set(apiHeader, "2")
 				r.Header.Set("Content-Type", "application/json")
-				r.Header.Set("X-Paseo-Parking-Target", strings.TrimPrefix(gateway.SandboxPath(gateway.WorkspaceKey("client", "ordinary"), "tools"), "/v1/sandboxes/"))
+				r.Header.Set("X-Paseo-Parking-Target", strings.TrimPrefix(gateway.WorkspacePath(gateway.WorkspaceKey("client", "ordinary"), "tools"), "/v1/sandboxes/"))
 				w := httptest.NewRecorder()
 				g.ServeHTTP(w, r)
 				if w.Code/100 != 2 {

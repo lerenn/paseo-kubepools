@@ -18,14 +18,14 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
 const rolloutRetryHeader = "X-Paseo-Rollout-Retry"
 
 var (
-	mountEndpoint   = regexp.MustCompile(`^/v1/profiles/([a-z0-9-]{1,63})/mounts$`)
-	sandboxEndpoint = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec|/port-forward/[1-9][0-9]{0,4})?$`)
+	mountEndpoint    = regexp.MustCompile(`^/v1/profiles/([a-z0-9-]{1,63})/mounts$`)
+	instanceEndpoint = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec|/port-forward/[1-9][0-9]{0,4})?$`)
 )
 
 type MutationLeader interface {
@@ -81,13 +81,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = "/v1" + strings.TrimPrefix(path, "/v1/gateway")
 	}
 	if r.ProtoMajor == 2 && r.Method == http.MethodPost {
-		if match := sandboxEndpoint.FindStringSubmatch(path); match != nil && match[2] == "/exec" {
+		if match := instanceEndpoint.FindStringSubmatch(path); match != nil && match[2] == "/exec" {
 			// Track the ingress request through authorization, route resolution, and relay cleanup.
 			g.openExec.Add(1)
 			defer g.openExec.Add(-1)
 		}
 	}
-	w.Header().Set(sandboxAPISupportedHeader, initialSandboxAPI)
+	w.Header().Set(workspaceAPISupportedHeader, initialWorkspaceAPI)
 	if r.Method == http.MethodGet && (path == "/healthz" || path == "/readyz" || r.URL.RequestURI() == "/v1/gateway/healthz") {
 		isReady := g.ready()
 		status := http.StatusOK
@@ -98,14 +98,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, status, map[string]any{"ok": isReady, "type": "gateway"})
 		return
 	}
-	if levels := r.Header.Values(sandboxAPIHeader); len(levels) != 0 && (len(levels) != 1 || levels[0] != initialSandboxAPI) {
+	if levels := r.Header.Values(workspaceAPIHeader); len(levels) != 0 && (len(levels) != 1 || levels[0] != initialWorkspaceAPI) {
 		sendJSON(w, http.StatusConflict, map[string]any{
 			"error":      incompatible("Paseo plugin", strings.Join(levels, ", ")).Error(),
 			"sandboxApi": map[string][]int{"supported": {2}},
 		})
 		return
 	}
-	w.Header().Set(sandboxAPIHeader, initialSandboxAPI)
+	w.Header().Set(workspaceAPIHeader, initialWorkspaceAPI)
 	if r.Method == http.MethodGet && path == "/v1/exec-status" {
 		if _, ok := g.policy.Authenticate(r.Header.Get("Authorization")); !ok {
 			sendError(w, http.StatusUnauthorized, "Authentication required.")
@@ -154,14 +154,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/v1/pods" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		err = g.listPods(w, r, principal)
 	case path == "/v1/profiles" && r.Method == http.MethodGet:
-		err = g.listProfiles(w, r, principal)
+		err = g.listPools(w, r, principal)
 	case path == "/v1/warm-pool" && r.Method == http.MethodPut:
 		err = g.warmPool(w, r, principal)
 	default:
 		if match := mountEndpoint.FindStringSubmatch(path); match != nil && (r.Method == http.MethodGet || r.Method == http.MethodPut) {
-			err = g.profileMounts(w, r, principal, match[1])
+			err = g.poolMounts(w, r, principal, match[1])
 		} else {
-			err = g.sandbox(w, r, principal, path, release)
+			err = g.instance(w, r, principal, path, release)
 		}
 	}
 	if err != nil {
@@ -169,11 +169,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) listProfiles(w http.ResponseWriter, r *http.Request, principal Principal) error {
+func (g *Gateway) listPools(w http.ResponseWriter, r *http.Request, principal Principal) error {
 	type discovery struct {
-		backend  string
-		profiles []jsonObject
-		err      error
+		backend string
+		pools   []jsonObject
+		err     error
 	}
 	queries := make(map[string]Route)
 	for _, alias := range principal.aliases {
@@ -185,8 +185,8 @@ func (g *Gateway) listProfiles(w http.ResponseWriter, r *http.Request, principal
 	results := make(chan discovery, len(queries))
 	for _, route := range queries {
 		go func(route Route) {
-			profiles, err := g.authorizedProfiles(r.Context(), route)
-			results <- discovery{route.Backend, profiles, err}
+			pools, err := g.authorizedPools(r.Context(), route)
+			results <- discovery{route.Backend, pools, err}
 		}(route)
 	}
 	discovered := make(map[string][]jsonObject)
@@ -194,7 +194,7 @@ func (g *Gateway) listProfiles(w http.ResponseWriter, r *http.Request, principal
 	for range queries {
 		result := <-results
 		if result.err == nil {
-			discovered[result.backend] = result.profiles
+			discovered[result.backend] = result.pools
 			continue
 		}
 		var backend *backendError
@@ -216,36 +216,36 @@ func (g *Gateway) listProfiles(w http.ResponseWriter, r *http.Request, principal
 			return fmt.Errorf("controller discovery failed")
 		}
 	}
-	profiles := make([]jsonObject, 0)
+	pools := make([]jsonObject, 0)
 	for _, alias := range principal.aliases {
 		route := principal.routes[alias]
-		if profile := listed(discovered[route.Backend], route); profile != nil {
-			profile["id"] = quoted(route.Alias)
-			profile["controller"] = quoted(route.Backend)
-			delete(profile, "clusterDisplayName")
+		if pool := listed(discovered[route.Backend], route); pool != nil {
+			pool["id"] = quoted(route.Alias)
+			pool["controller"] = quoted(route.Backend)
+			delete(pool, "clusterDisplayName")
 			if route.ClusterDisplayName != nil {
-				profile["clusterDisplayName"] = quoted(*route.ClusterDisplayName)
+				pool["clusterDisplayName"] = quoted(*route.ClusterDisplayName)
 			}
-			profiles = append(profiles, profile)
+			pools = append(pools, pool)
 		}
 	}
-	sendJSON(w, http.StatusOK, map[string][]jsonObject{"profiles": profiles})
+	sendJSON(w, http.StatusOK, map[string][]jsonObject{"profiles": pools})
 	return nil
 }
 
-func (g *Gateway) profileMounts(w http.ResponseWriter, r *http.Request, principal Principal, alias string) error {
+func (g *Gateway) poolMounts(w http.ResponseWriter, r *http.Request, principal Principal, alias string) error {
 	route, ok := principal.Route(alias)
 	if ok && !(r.Method == http.MethodPut && route.Privileged) {
-		profiles, err := g.authorizedProfiles(r.Context(), route)
+		pools, err := g.authorizedPools(r.Context(), route)
 		if err != nil {
 			return err
 		}
-		ok = listed(profiles, route) != nil
+		ok = listed(pools, route) != nil
 	} else {
 		ok = false
 	}
 	if !ok {
-		sendError(w, http.StatusForbidden, "Profile is unavailable for this credential.")
+		sendError(w, http.StatusForbidden, "Pool is unavailable for this credential.")
 		return nil
 	}
 	var data jsonObject
@@ -260,7 +260,7 @@ func (g *Gateway) profileMounts(w http.ResponseWriter, r *http.Request, principa
 		}
 		data = keep(input, "id", "enabled", "revision")
 	}
-	status, result, err := g.backendJSON(r.Context(), route, r.Method, "/v1/profiles/"+route.Profile+"/mounts", data)
+	status, result, err := g.backendJSON(r.Context(), route, r.Method, "/v1/profiles/"+route.Pool+"/mounts", data)
 	if err != nil {
 		return err
 	}
@@ -282,7 +282,7 @@ func (g *Gateway) warmPool(w http.ResponseWriter, r *http.Request, principal Pri
 		return nil
 	}
 	data := keep(input, "reservations", "credentialRevision", "ssh", "standbyTarget")
-	data["profile"] = quoted(route.Profile)
+	data["profile"] = quoted(route.Pool)
 	status, result, err := g.backendJSON(r.Context(), route, r.Method, "/v1/warm-pool", data)
 	if err != nil {
 		return err
@@ -291,8 +291,8 @@ func (g *Gateway) warmPool(w http.ResponseWriter, r *http.Request, principal Pri
 	return nil
 }
 
-func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Principal, path string, release func()) error {
-	match := sandboxEndpoint.FindStringSubmatch(path)
+func (g *Gateway) instance(w http.ResponseWriter, r *http.Request, principal Principal, path string, release func()) error {
+	match := instanceEndpoint.FindStringSubmatch(path)
 	if match == nil || len(match[1]) > 2400 {
 		sendError(w, http.StatusNotFound, "Unknown endpoint.")
 		return nil
@@ -306,7 +306,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 		return nil
 	}
 	if stream && r.ProtoMajor != 2 {
-		sendError(w, http.StatusHTTPVersionNotSupported, "Sandbox streaming requires HTTP/2.")
+		sendError(w, http.StatusHTTPVersionNotSupported, "Workspace streaming requires HTTP/2.")
 		return nil
 	}
 
@@ -316,20 +316,20 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 	if creating {
 		input, err = requestJSON(w, r, 32768)
 		if err != nil || input == nil {
-			sendError(w, http.StatusBadRequest, "Invalid sandbox request.")
+			sendError(w, http.StatusBadRequest, "Invalid workspace request.")
 			return nil
 		}
-		profile, _ := stringField(input, "profile")
+		pool, _ := stringField(input, "profile")
 		var ok bool
-		desired, ok = principal.Route(profile)
+		desired, ok = principal.Route(pool)
 		if !ok {
-			sendError(w, http.StatusForbidden, "Profile is unavailable for this credential.")
+			sendError(w, http.StatusForbidden, "Pool is unavailable for this credential.")
 			return nil
 		}
 		if _, exists := input["privileged"]; exists {
 			privileged, valid := boolField(input, "privileged")
 			if !valid || privileged != desired.Privileged {
-				sendError(w, http.StatusConflict, "Sandbox profile privilege changed.")
+				sendError(w, http.StatusConflict, "Pool privilege changed.")
 				return nil
 			}
 		}
@@ -352,34 +352,34 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 		var ok bool
 		route, ok = principal.Route(record.Alias)
 		if !ok || route.Record != record {
-			sendError(w, http.StatusForbidden, "Access to the sandbox route is unavailable.")
+			sendError(w, http.StatusForbidden, "Access to the workspace route is unavailable.")
 			return nil
 		}
-		profiles, err := g.authorizedProfiles(r.Context(), route)
+		pools, err := g.authorizedPools(r.Context(), route)
 		if err != nil {
 			return err
 		}
-		if listed(profiles, route) == nil {
-			sendError(w, http.StatusForbidden, "Access to the sandbox profile is unavailable.")
+		if listed(pools, route) == nil {
+			sendError(w, http.StatusForbidden, "Access to the pool is unavailable.")
 			return nil
 		}
 	}
 	if creating && desired.Record != route.Record {
-		profiles, err := g.authorizedProfiles(r.Context(), desired)
+		pools, err := g.authorizedPools(r.Context(), desired)
 		if err != nil {
 			return err
 		}
-		if listed(profiles, desired) == nil {
-			sendError(w, http.StatusForbidden, "Access to the requested profile is unavailable.")
+		if listed(pools, desired) == nil {
+			sendError(w, http.StatusForbidden, "Access to the requested pool is unavailable.")
 			return nil
 		}
 		if route.Alias != "" {
-			status, current, err := g.backendJSON(r.Context(), route, http.MethodGet, SandboxPath(key, route.Alias), nil)
+			status, current, err := g.backendJSON(r.Context(), route, http.MethodGet, WorkspacePath(key, route.Alias), nil)
 			if err != nil {
 				return err
 			}
 			if status != http.StatusOK || string(current["sandbox"]) != "null" {
-				sendError(w, http.StatusConflict, "Stop the existing sandbox before changing its profile.")
+				sendError(w, http.StatusConflict, "Stop the existing workspace before changing its pool.")
 				return nil
 			}
 		}
@@ -393,7 +393,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 	if route.Alias == "" {
 		switch {
 		case stream:
-			sendError(w, http.StatusConflict, "Sandbox is not ready.")
+			sendError(w, http.StatusConflict, "Sandbox is not ready.") // Legacy launcher retry signal.
 		case r.Method == http.MethodDelete:
 			sendJSON(w, http.StatusAccepted, jsonObject{"sandbox": json.RawMessage("null")})
 		default:
@@ -402,11 +402,11 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 		return nil
 	}
 
-	backendPath := SandboxPath(key, route.Alias)
+	backendPath := WorkspacePath(key, route.Alias)
 	if stream {
 		if !matchesHeader(r.Header, "X-Paseo-Sandbox-Profile", route.Alias) ||
 			!matchesHeader(r.Header, "X-Paseo-Sandbox-Privileged", fmt.Sprint(route.Privileged)) {
-			sendError(w, http.StatusConflict, "Sandbox profile changed. Reopen the session in Paseo.")
+			sendError(w, http.StatusConflict, "Pool changed. Reopen the session in Paseo.")
 			return nil
 		}
 		return g.stream(w, r, route, backendPath+match[2], identity, func() {
@@ -422,7 +422,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 			route.parkingTarget = strings.TrimPrefix(backendPath, "/v1/sandboxes/")
 		}
 		data = keep(input, "root", "gitDir", "git", "ssh")
-		data["profile"] = quoted(route.Profile)
+		data["profile"] = quoted(route.Pool)
 		data["privileged"] = json.RawMessage(fmt.Sprint(route.Privileged))
 		if _, ok := stringField(input, "credentialRevision"); ok {
 			data["credentialRevision"] = input["credentialRevision"]
@@ -433,15 +433,15 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 		return err
 	}
 	if status >= 200 && status < 300 && len(result["sandbox"]) != 0 && string(result["sandbox"]) != "null" {
-		var sandbox jsonObject
-		if err := json.Unmarshal(result["sandbox"], &sandbox); err != nil {
+		var instance jsonObject
+		if err := json.Unmarshal(result["sandbox"], &instance); err != nil {
 			return err
 		}
-		if profile, ok := stringField(sandbox, "profile"); !ok || profile != route.Profile {
-			return fmt.Errorf("controller sandbox profile mismatch")
+		if pool, ok := stringField(instance, "profile"); !ok || pool != route.Pool {
+			return fmt.Errorf("controller pool mismatch")
 		}
-		sandbox["profile"] = quoted(route.Alias)
-		result["sandbox"], err = json.Marshal(sandbox)
+		instance["profile"] = quoted(route.Alias)
+		result["sandbox"], err = json.Marshal(instance)
 		if err != nil {
 			return err
 		}
@@ -542,7 +542,7 @@ func (g *Gateway) lockWorkspace(ctx context.Context, key string) (func(), error)
 	}
 }
 
-func (g *Gateway) authorizedProfiles(ctx context.Context, route Route) ([]jsonObject, error) {
+func (g *Gateway) authorizedPools(ctx context.Context, route Route) ([]jsonObject, error) {
 	status, result, err := g.backendJSON(ctx, route, http.MethodGet, "/v1/profiles", nil)
 	var transport *transportError
 	if errors.As(err, &transport) {
@@ -559,20 +559,20 @@ func (g *Gateway) authorizedProfiles(ctx context.Context, route Route) ([]jsonOb
 			return nil, &backendError{http.StatusBadGateway, message, false}
 		}
 	}
-	var profiles []jsonObject
-	if status != http.StatusOK || json.Unmarshal(result["profiles"], &profiles) != nil || profiles == nil {
-		return nil, fmt.Errorf("invalid controller profile response")
+	var pools []jsonObject
+	if status != http.StatusOK || json.Unmarshal(result["profiles"], &pools) != nil || pools == nil {
+		return nil, fmt.Errorf("invalid controller pool response")
 	}
-	return profiles, nil
+	return pools, nil
 }
 
-func listed(profiles []jsonObject, route Route) jsonObject {
-	for _, profile := range profiles {
-		id, ok := stringField(profile, "id")
-		privileged, valid := boolField(profile, "privileged")
-		_, labeled := stringField(profile, "label")
-		if ok && valid && labeled && id == route.Profile && privileged == route.Privileged {
-			return keepAll(profile)
+func listed(pools []jsonObject, route Route) jsonObject {
+	for _, pool := range pools {
+		id, ok := stringField(pool, "id")
+		privileged, valid := boolField(pool, "privileged")
+		_, labeled := stringField(pool, "label")
+		if ok && valid && labeled && id == route.Pool && privileged == route.Privileged {
+			return keepAll(pool)
 		}
 	}
 	return nil
@@ -620,9 +620,9 @@ func unsupported(data jsonObject) bool {
 }
 
 func responseVersionError(route Route, resp *http.Response) error {
-	version := resp.Header.Get(sandboxAPISupportedHeader)
-	echoed := resp.Header.Get(sandboxAPIHeader)
-	if resp.StatusCode != http.StatusConflict && echoed != "" && echoed != initialSandboxAPI {
+	version := resp.Header.Get(workspaceAPISupportedHeader)
+	echoed := resp.Header.Get(workspaceAPIHeader)
+	if resp.StatusCode != http.StatusConflict && echoed != "" && echoed != initialWorkspaceAPI {
 		version = echoed
 	}
 	return incompatible("controller for backend "+route.Backend, version)
@@ -630,7 +630,7 @@ func responseVersionError(route Route, resp *http.Response) error {
 
 func incompatible(peer, version string) *backendError {
 	return &backendError{http.StatusBadGateway,
-		fmt.Sprintf("The %s speaks sandbox API %s, but this Gateway supports 2. Upgrade the Gateway, every backend and the Paseo plugin to the same release.", peer, version), false}
+		fmt.Sprintf("The %s speaks workspace API %s, but this Gateway supports 2. Upgrade the Gateway, every backend and the Paseo plugin to the same release.", peer, version), false}
 }
 
 func requestJSON(w http.ResponseWriter, r *http.Request, max int64) (jsonObject, error) {
@@ -706,7 +706,7 @@ func reportError(w http.ResponseWriter, err error) {
 		sendError(w, backend.status, backend.message)
 		return
 	}
-	sendError(w, http.StatusServiceUnavailable, "Sandbox gateway operation failed. Check backend and storage availability.")
+	sendError(w, http.StatusServiceUnavailable, "Workspace gateway operation failed. Check backend and storage availability.")
 }
 
 func sendError(w http.ResponseWriter, status int, message string) {

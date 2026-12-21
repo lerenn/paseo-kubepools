@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 	"sync"
@@ -28,10 +29,8 @@ type Mapping struct {
 	Directory string
 }
 
-var identity = regexp.MustCompile(`^sbx-[0-9a-f]{32}$`)
-
 func child(parent, name string) (string, error) {
-	if !identity.MatchString(name) {
+	if !workspaceid.Valid(name) {
 		return "", errors.New("invalid session storage identity")
 	}
 	return filepath.Join(parent, name), nil
@@ -89,7 +88,7 @@ func Open(root string, uid, gid uint32, mode DirectorySync) (*Store, error) {
 		return nil, err
 	}
 	if !ownedDirectory(info, uid, gid) || fileMode(info.Mode()) != os.ModeSetgid|0700 {
-		return nil, errors.New("the session PVC data directory must belong to the controller UID and sandbox GID, with mode 2700")
+		return nil, errors.New("the session PVC data directory must belong to the controller UID and workspace GID, with mode 2700")
 	}
 	return &Store{
 		root: root, slots: filepath.Join(root, "slots"),
@@ -116,7 +115,7 @@ func (s *Store) ensureDirectory(path string, mode os.FileMode) error {
 		return err
 	}
 	if !ownedDirectory(info, s.uid, s.gid) {
-		return errors.New("expected a controller-owned session storage directory with the sandbox GID")
+		return errors.New("expected a controller-owned session storage directory with the workspace GID")
 	}
 	if fileMode(info.Mode()) != mode {
 		return os.Chmod(path, mode)
@@ -160,13 +159,13 @@ func (s *Store) BoundPod(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !identity.MatchString(pod) {
+	if !workspaceid.Valid(pod) {
 		return "", errors.New("invalid session storage binding")
 	}
 	return pod, nil
 }
 
-var ErrBound = errors.New("session storage is still bound to a previous sandbox pod")
+var ErrBound = errors.New("session storage is still bound to a previous workspace pod")
 
 func (s *Store) RequireUnbound(name string) error {
 	pod, err := s.BoundPod(name)
@@ -284,7 +283,7 @@ func (s *Store) Activate(pod, name string, mappings []Mapping) error {
 		return err
 	}
 	if !exists {
-		return errors.New("session storage has no slot for this sandbox pod")
+		return errors.New("session storage has no slot for this workspace pod")
 	}
 	// The durable binding precedes the state move, including retry after interruption.
 	if active == "" {
@@ -364,7 +363,7 @@ func (s *Store) UnboundOrphans(live map[string]bool) ([]string, error) {
 	bound := make(map[string]bool)
 	for _, entry := range bindings {
 		name := entry.Name()
-		if !identity.MatchString(name) {
+		if !workspaceid.Valid(name) {
 			continue
 		}
 		pod, err := s.BoundPod(name)
@@ -380,7 +379,7 @@ func (s *Store) UnboundOrphans(live map[string]bool) ([]string, error) {
 	var orphans []string
 	for _, entry := range slots {
 		name := entry.Name()
-		if identity.MatchString(name) && !bound[name] && !live[name] && !s.IsCreating(name) {
+		if workspaceid.Valid(name) && !bound[name] && !live[name] && !s.IsCreating(name) {
 			orphans = append(orphans, name)
 		}
 	}
@@ -428,4 +427,20 @@ func (s *Store) ClearHandoff() error {
 		return err
 	}
 	return s.syncDirectory(s.root)
+}
+
+// HasWorkspace also recognizes retired sessions and parked instances with
+// no live pod or binding. Do not initialize a second tree after an upgrade.
+func (s *Store) HasWorkspace(name string) (bool, error) {
+	path, err := child(s.workspaces, name)
+	if err != nil {
+		return false, err
+	}
+	for _, dir := range []string{path, filepath.Join(s.root, "parking-"+name), filepath.Join(s.slots, name)} {
+		exists, err := directoryExists(dir)
+		if err != nil || exists {
+			return exists, err
+		}
+	}
+	return false, nil
 }

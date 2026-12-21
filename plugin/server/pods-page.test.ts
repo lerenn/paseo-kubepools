@@ -14,39 +14,39 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
   const result = {
     observedAt,
     pods: [
-      { name: "warm-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "standard", profile: "standard", warmPool: true, state: "starting", phase: "Pending", reason: "ContainerCreating", createdAt: "2026-12-07T09:59:47Z" },
-      { name: "ready-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "standard", profile: "standard", warmPool: true, state: "ready", phase: "Running", createdAt: "2026-12-07T09:59:39Z" },
-      { name: "used-pod", namespace: "docker-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed",
+      { name: "warm-pod", namespace: "standard-ns", connectionId: "demo", connectionName: "Demo",
+        controller: "standard", pool: "standard", warmPool: true, state: "starting", phase: "Pending", reason: "ContainerCreating", createdAt: "2026-12-07T09:59:47Z" },
+      { name: "ready-pod", namespace: "standard-ns", connectionId: "demo", connectionName: "Demo",
+        controller: "standard", pool: "standard", warmPool: true, state: "ready", phase: "Running", createdAt: "2026-12-07T09:59:39Z" },
+      { name: "used-pod", namespace: "docker-ns", connectionId: "demo", connectionName: "Demo",
+        controller: "docker", pool: "docker", warmPool: false, state: "terminated", phase: "Failed",
         workspace: { name: "Docker workspace", setup: "done" } },
-      { name: "no-phase-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "standard", profile: "standard", warmPool: false, state: "unknown", phase: "" },
+      { name: "no-phase-pod", namespace: "standard-ns", connectionId: "demo", connectionName: "Demo",
+        controller: "standard", pool: "standard", warmPool: false, state: "unknown", phase: "" },
     ],
     preparations: [{
-      reservationId: "a".repeat(32), connectionId: "lab", connectionName: "Lab",
-      profile: "standard", status: "submodules", startedAt: observedAt - 9_000,
+      reservationId: "a".repeat(32), connectionId: "demo", connectionName: "Demo",
+      pool: "standard", status: "submodules", startedAt: observedAt - 9_000,
     }],
-    waiting: [{ id: "test-id", name: "test", profile: "standard", setup: "pending" }],
-    unavailable: ["Lab · alternate"],
+    waiting: [{ id: "test-id", name: "test", pool: "standard", setup: "pending" }],
+    unavailable: ["Demo · alternate"],
   };
   t.mock.module("@getpaseo/plugin/client", { namedExports: { useRpc: () => async () => result } });
   const { PodsPage } = await import("../client/pods.js");
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
-  client.setQueryData(["paseo-sandboxes.pods", "lab", "r"], result);
+  client.setQueryData(["paseo-kubepools.pods", "demo", "r"], result);
   let view!: ReactTestRenderer;
   await act(async () => {
     view = create(createElement(QueryClientProvider, { client }, createElement(PodsPage as ElementType, {
-      hostId: "lab", revision: "r", configured: true, theme,
+      hostId: "demo", revision: "r", configured: true, theme,
     })));
   });
   try {
     const display = JSON.stringify(view.toJSON());
     for (const label of ["Preparing submodules", "Unassigned warm slot", "warm-pod", "standard-ns", "Standby", "Starting", "ContainerCreating",
       "used-pod", "docker-ns", "Assigned", "Terminated", "Workspace", "Docker workspace", "Setup complete", "Workspace setup · no linked pod",
-      "test · standard", "Setup pending", "Pod inventory unavailable for Lab · alternate."]) {
+      "test · standard", "Setup pending", "Pod inventory unavailable for Demo · alternate."]) {
       assert.ok(display.includes(label), label);
     }
     const badgeRow = (name: string) => {

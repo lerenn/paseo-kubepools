@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 func wireJSON(value any) []byte {
@@ -44,6 +44,6 @@ func revision(value any) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func sandboxName(service, principal, workspace string) string {
-	return podspec.SandboxName(principal, workspace, service)
+func instanceName(service, principal, workspace string) string {
+	return podspec.WorkspaceName(principal, workspace, service)
 }

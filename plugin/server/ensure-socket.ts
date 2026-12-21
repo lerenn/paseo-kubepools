@@ -19,7 +19,7 @@ const tmpfsMagic = 0x01021994;
 
 
 // A launcher started by Paseo without the launch hook (a harness respawned with its saved wrap) finds
-// no sandbox: it asks here, and the plugin runs the same launch as the hook, with all its checks.
+// no workspace: it asks here, and the plugin runs the same launch as the hook, with all its checks.
 // The socket lives in a directory only the daemon user can enter. One daemon per PASEO_HOME: a second
 // daemon sharing it would remove the first one's socket.
 //
@@ -43,7 +43,7 @@ export async function serveEnsureSocket(
   if (onNFS) {
     const runtimeRoot = "/dev/shm";
     if ((await statfs(runtimeRoot).catch(() => undefined))?.type !== tmpfsMagic) {
-      log("Kubernetes Sandbox: a local /dev/shm tmpfs is required for launch sockets when Paseo home is on NFS.");
+      log("KubePools: a local /dev/shm tmpfs is required for launch sockets when Paseo home is on NFS.");
       return undefined;
     }
     localDirectory = await mkdtemp(join(runtimeRoot, "paseo-ensure-"));
@@ -54,7 +54,7 @@ export async function serveEnsureSocket(
   const tooLong = [own, path, capacityPath].find((candidate) => Buffer.byteLength(candidate) > 100);
   if (tooLong) {
     if (localDirectory) await rmdir(localDirectory);
-    log(`Kubernetes Sandbox: ${tooLong} is too long for a socket; respawned agents won't restart a missing sandbox.`);
+    log(`KubePools: ${tooLong} is too long for a socket; respawned agents won't restart a missing workspace.`);
     return undefined;
   }
   const server: Server = createServer((socket) => {

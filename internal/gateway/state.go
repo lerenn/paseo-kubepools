@@ -19,18 +19,18 @@ var routeFilename = regexp.MustCompile(`^[a-f0-9]{64}\.json$`)
 type Record struct {
 	Alias      string `json:"alias"`
 	Backend    string `json:"backend"`
-	Profile    string `json:"profile"`
+	Pool       string `json:"profile"`
 	Origin     string `json:"origin"`
 	Privileged bool   `json:"privileged"`
 	Principal  string `json:"principal"`
 }
 
-// WorkspaceKey and SandboxPath preserve the identifiers of existing sandboxes.
+// WorkspaceKey and WorkspacePath preserve the identifiers of existing workspaces.
 func WorkspaceKey(principal, workspace string) string {
 	return pairHash(principal, workspace)
 }
 
-func SandboxPath(key, alias string) string {
+func WorkspacePath(key, alias string) string {
 	return "/v1/sandboxes/gw-" + pairHash(key, alias)
 }
 
@@ -99,7 +99,7 @@ func (s RouteStore) Check() error {
 }
 
 // Load reads and validates a route. A missing route returns os.ErrNotExist.
-// Callers authorize the result against the current principal and profile.
+// Callers authorize the result against the current principal and pool.
 func (s RouteStore) Load(key string) (Record, error) {
 	if !tokenHash.MatchString(key) {
 		return Record{}, fmt.Errorf("invalid route key")
@@ -131,7 +131,7 @@ func (s RouteStore) Load(key string) (Record, error) {
 	return record, nil
 }
 
-// Save persists the record before the Gateway dispatches a sandbox creation.
+// Save persists the record before the Gateway dispatches a workspace creation.
 // The deployment must serialize callers across both workspaces and Lease holders.
 func (s RouteStore) Save(key string, record Record) (retErr error) {
 	if !tokenHash.MatchString(key) {

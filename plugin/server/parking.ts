@@ -1,11 +1,11 @@
 import type { PluginHandlerContext, PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { withWorkspaceExecution } from "../shared/execution.js";
 import {
-  parkingLookup, parkSandbox, requeueSandbox, checkReceipt, type ParkingAction, type ParkingChange,
+  parkingLookup, parkWorkspace, requeueWorkspace, checkReceipt, type ParkingAction, type ParkingChange,
   type ParkingQuery, type ParkingStatus,
 } from "../shared/parking.js";
 import { isConfigured, workspaceRoute, type settingsSchema } from "../shared/settings.js";
-import { parkingRequest, profiles } from "./controller.js";
+import { parkingRequest, pools } from "./controller.js";
 
 type Routing = {
   settings: PluginSettings<typeof settingsSchema>;
@@ -32,13 +32,13 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       throw new Error("Workspace routing is unavailable.");
     }
     const route = workspaceRoute(withWorkspaceExecution(current.values, [workspace]), id);
-    if (!route || !isConfigured(route.connection) || !route.workspace.profile || typeof route.workspace.privileged !== "boolean") {
-      throw new Error("An assigned Gateway profile and privilege are required.");
+    if (!route || !isConfigured(route.connection) || !route.workspace.pool || typeof route.workspace.privileged !== "boolean") {
+      throw new Error("An assigned Gateway pool and privilege are required.");
     }
-    const { profile, privileged } = route.workspace;
+    const { pool, privileged } = route.workspace;
     return {
-      pin: JSON.stringify([current.revision, route.connection.id, profile, privileged]),
-      connection: { ...route.connection, expected: { profile, privileged } },
+      pin: JSON.stringify([current.revision, route.connection.id, pool, privileged]),
+      connection: { ...route.connection, expected: { pool, privileged } },
     };
   }
 
@@ -76,13 +76,13 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
     if (action !== "status") changing.set(id, input.operationId);
     try {
       const { connection, pin } = await resolve(id, context);
-      const { profile, privileged } = connection.expected;
+      const { pool, privileged } = connection.expected;
       if (previous && previous.route !== pin) throw new Error("The original parking route is unavailable.");
-      const allowed = await profiles(connection, 5_000).catch(() => {
-        throw new Error("Could not verify the assigned Gateway profile.");
+      const allowed = await pools(connection, 5_000).catch(() => {
+        throw new Error("Could not verify the assigned Gateway pool.");
       });
-      if (!allowed.some(p => p.id === profile && p.privileged === privileged)) {
-        throw new Error("The assigned profile or its privilege is no longer authorized.");
+      if (!allowed.some(p => p.id === pool && p.privileged === privileged)) {
+        throw new Error("The assigned pool or its privilege is no longer authorized.");
       }
       if ((await resolve(id, context)).pin !== pin) throw new Error("Workspace routing changed. Refresh parking status.");
       const lookup = (query: ParkingQuery) => parkingRequest(connection, "status", query).catch(() => {
@@ -123,8 +123,8 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   }
 
   server.handle(parkingLookup, (input, context) => request(context, "status", input));
-  server.handle(parkSandbox, (input, context) => request(context, "park", input));
-  server.handle(requeueSandbox, (input, context) => request(context, "requeue", input));
+  server.handle(parkWorkspace, (input, context) => request(context, "park", input));
+  server.handle(requeueWorkspace, (input, context) => request(context, "requeue", input));
 
   const protectedWorkspace = (id: string) => changing.has(id) || pending.has(id) || parked.has(id);
   return {
@@ -134,7 +134,7 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       if (op || parked.has(id)) return { parked: parked.has(id), pending: op && { ...op } };
     },
     beginStop(id: string) {
-      if (protectedWorkspace(id) || stopping.has(id)) throw new Error("Check parking status before stopping this sandbox.");
+      if (protectedWorkspace(id) || stopping.has(id)) throw new Error("Check parking status before stopping this workspace.");
       stopping.add(id);
       return () => stopping.delete(id);
     },

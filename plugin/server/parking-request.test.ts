@@ -93,7 +93,7 @@ test("manual parking sends one validated request after the final local check", a
   await assert.rejects(parkingRequest(c, "park", change));
   statusCode = 409;
   headers = { "x-paseo-sandbox-api-supported": "2" };
-  body = JSON.stringify({ sandboxApi: { supported: [2] } });
+  body = JSON.stringify({ workspaceApi: { supported: [2] } });
   await assert.rejects(parkingRequest(c, "park", change));
   statusCode = 200;
   body = JSON.stringify(parked);

@@ -1,0 +1,59 @@
+{{- if or (hasKey .Values "releases") (hasKey .Values "controllers") }}
+{{- fail "Select one release from the shared installation values with scripts/helm-installation before invoking Helm." }}
+{{- end }}
+{{- if not (has (include "kubepools.installationRole" .) (list "gateway" "backend")) }}
+{{- fail "installation.role must be gateway or backend. Each installation requires a Gateway release." }}
+{{- end }}
+{{- if or (hasKey .Values.gateway "enabled") (hasKey (default dict .Values.controller) "enabled") }}
+{{- fail "Replace legacy gateway.enabled and controller.enabled with installation.role." }}
+{{- end }}
+{{- if and (eq (include "kubepools.installationRole" .) "gateway") (kindIs "map" .Values.docker) (kindIs "map" .Values.docker.admission) .Values.docker.admission.enabled }}
+{{- fail "An enabled legacy docker.admission guard must be installed by its backend release." }}
+{{- end }}
+{{- $internalTLS := .Values.internalTLS }}
+{{- $bootstrap := deepCopy (default dict .Values.gateway.internalTLS) }}
+{{- /* Chart defaults fill gateway.internalTLS even when upgrading old values. */}}
+{{- range $key := list "bootstrap" "clusterResourceNamespace" }}
+{{- if hasKey $internalTLS $key }}
+{{- $_ := set $bootstrap $key (get $internalTLS $key) }}
+{{- end }}
+{{- end }}
+{{- if $bootstrap.bootstrap }}
+{{- if ne (include "kubepools.installationRole" .) "gateway" }}
+{{- fail "Bootstrap internal TLS from the Gateway release only." }}
+{{- end }}
+{{- $issuer := required "Set internalTLS.issuerName to bootstrap internal TLS." .Values.internalTLS.issuerName }}
+{{- $ns := required "Set gateway.internalTLS.clusterResourceNamespace for the bootstrapped issuer." $bootstrap.clusterResourceNamespace }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuer }}-bootstrap
+  namespace: {{ $ns }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $issuer }}-root
+  namespace: {{ $ns }}
+spec:
+  secretName: {{ $issuer }}-root
+  commonName: {{ $issuer }}
+  isCA: true
+  duration: 87600h
+  renewBefore: 720h
+  privateKey:
+    rotationPolicy: Never
+  issuerRef:
+    name: {{ $issuer }}-bootstrap
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: {{ $issuer }}
+spec:
+  ca:
+    secretName: {{ $issuer }}-root
+{{- end }}

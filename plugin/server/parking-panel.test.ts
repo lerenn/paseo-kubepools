@@ -5,7 +5,7 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { z } from "zod";
-import { controllerCheck, podsList, portForwards, sandboxStop, workspacesList } from "../shared/contracts.js";
+import { controllerCheck, podsList, portForwards, instanceStop, workspacesList } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
 import type { ParkingChange, ParkingQuery } from "../shared/parking.js";
 
@@ -22,15 +22,15 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   const revision = "a".repeat(64), next = "b".repeat(64);
   const values = settingsSchema.parse({ connections: [{ id: "remote", name: "Remote", gateway: true,
     controllerUrl: "https://gateway.example.test", tokenFile: "/token" }],
-    workspaces: [{ id: workspaceId, connectionId: "remote", profile: "compute", privileged: true }] });
+    workspaces: [{ id: workspaceId, connectionId: "remote", pool: "compute", privileged: true }] });
   const row = { id: workspaceId, name: "Sample", directory: "/sample", sandbox: "running",
-    assignedConnection: "remote", assignedProfile: "compute", assignedPrivilege: true, createdWithProfile: true };
+    assignedConnection: "remote", assignedPool: "compute", assignedPrivilege: true, createdWithPool: true };
   const granted = [{ id: "compute", label: "Compute", privileged: true }];
   const changes: ParkingChange[] = [];
   const reads: ParkingQuery[] = [];
   let stops = 0, discover = true, lose = true, refuseReturn = true, includeRecovery = true;
   t.mock.module(new URL("./controller.ts", import.meta.url), { namedExports: {
-    profiles: async () => {
+    pools: async () => {
       if (!discover) throw new Error("Discovery unavailable");
       return granted;
     },
@@ -76,21 +76,21 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
       if (rpc === workspacesList) return workspacesList.output.parse({
         workspaces: [{ ...row, parking: includeRecovery ? guard.recovery(workspaceId) : undefined }],
       });
-      if (rpc === controllerCheck) return { checks: [], profiles: granted };
+      if (rpc === controllerCheck) return { checks: [], pools: granted };
       if (rpc === podsList) return { pods: [], waiting: [], unavailable: [] };
       if (rpc === portForwards) return { forwards: [] };
-      if (rpc === sandboxStop) { stops++; return {}; }
+      if (rpc === instanceStop) { stops++; return {}; }
       return handlers.get(rpc)!(input);
     },
   } });
-  const { SandboxScreen } = await import("../client/screen.js");
+  const { KubePoolsScreen } = await import("../client/screen.js");
   const { Button } = await import("../client/components.js");
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
   const client = new QueryClient();
   let view!: ReactTestRenderer;
   const open = async () => act(async () => {
     view = create(createElement(QueryClientProvider, { client },
-      createElement(SandboxScreen as ElementType, { theme, host: { id: "remote" }, layout: { compact: true } })));
+      createElement(KubePoolsScreen as ElementType, { theme, host: { id: "remote" }, layout: { compact: true } })));
   });
   await open();
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
@@ -106,18 +106,18 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   assert.equal(reads.length, 0);
   await press("Parking status");
   discover = false;
-  await press("Park sandbox");
+  await press("Park workspace");
   assert.equal(changes.length, 0);
   assert.ok(!labels().includes("Check operation"));
   assert.equal(guard.recovery(workspaceId), undefined);
   discover = true;
   await press("Forward ports");
   await press("Close");
-  await press("Stop sandbox");
-  assert.ok(!labels().includes("Park sandbox"));
+  await press("Stop workspace");
+  assert.ok(!labels().includes("Park workspace"));
   await press("Cancel");
   await press("Parking status");
-  await press("Park sandbox");
+  await press("Park workspace");
   const first = changes[0].operationId;
   assert.ok(first);
   assert.deepEqual(changes[0], { workspaceId, operationId: first, expectedRevision: revision });
@@ -134,20 +134,20 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   }
   await tab("Pods");
   await tab("Workspaces");
-  assert.ok(!labels().some(l => ["Stop sandbox", "Forward ports", "Park sandbox"].includes(l)));
+  assert.ok(!labels().some(l => ["Stop workspace", "Forward ports", "Park workspace"].includes(l)));
   await press("Check operation");
   assert.deepEqual(reads.at(-1), { workspaceId, operationId: first });
-  assert.ok(!labels().includes("Requeue sandbox"));
+  assert.ok(!labels().includes("Requeue workspace"));
   await press("Parking status");
   assert.deepEqual(reads.at(-1), { workspaceId });
-  assert.ok(!labels().includes("Stop sandbox"));
-  await press("Requeue sandbox");
-  assert.ok(!labels().some(l => ["Stop sandbox", "Forward ports", "Check operation", "Requeue sandbox"].includes(l)));
+  assert.ok(!labels().includes("Stop workspace"));
+  await press("Requeue workspace");
+  assert.ok(!labels().some(l => ["Stop workspace", "Forward ports", "Check operation", "Requeue workspace"].includes(l)));
   assert.match(JSON.stringify(view.toJSON()), /Parked/);
   assert.throws(() => guard.beginStop(workspaceId));
   await press("Parking status");
   assert.deepEqual(reads.at(-1), { workspaceId });
-  await press("Requeue sandbox");
+  await press("Requeue workspace");
   const second = changes[2].operationId;
   assert.ok(second && second !== first && second !== changes[1].operationId);
   assert.deepEqual(changes[2], { workspaceId, operationId: second, expectedRevision: next });

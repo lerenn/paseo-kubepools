@@ -32,5 +32,5 @@ export function warmMissReason(text: string | undefined, outcome?: string): Reas
   if (text === "the Paseo daemon has not refreshed its warm pool recently") return "stale-inventory";
   if (text?.startsWith("the warm pod was built before its ")) return "revision-mismatch";
   if (outcome === "empty" || outcome === "incompatible" || outcome === "unavailable") return outcome;
-  return text === "no warm pod was available for this profile" ? "empty" : "other";
+  return /^no warm pod was available for this (?:pool|profile)$/.test(text ?? "") ? "empty" : "other";
 }

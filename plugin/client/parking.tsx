@@ -1,7 +1,7 @@
 import { useRef } from "react";
 import { Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { checkReceipt, parkingLookup, parkSandbox, requeueSandbox,
+import { checkReceipt, parkingLookup, parkWorkspace, requeueWorkspace,
   type ParkingAction, type ParkingChange, type ParkingStatus } from "../shared/parking.js";
 import { Button, type Theme } from "./components.js";
 
@@ -35,8 +35,8 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
   run(task: () => Promise<void>): Promise<void>;
 }) {
   const lookup = useRpc(parkingLookup);
-  const park = useRpc(parkSandbox);
-  const requeue = useRpc(requeueSandbox);
+  const park = useRpc(parkWorkspace);
+  const requeue = useRpc(requeueWorkspace);
   const active = useRef(false);
   const current = row?.current;
   const receipt = row?.receipt;
@@ -86,8 +86,8 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
       {reason && <Text style={style}>{reason.replaceAll("_", " ")}</Text>}
       {id && <Text selectable style={style}>Operation {id}</Text>}
       {current?.canPark && <Text style={style}>Park stops temporary jobs and discards local files on temporary storage. Persistent mounts and sessions are kept.</Text>}
-      {current?.canRequeue && <Text style={style}>Requeue restores the sandbox. Paused jobs stay paused.</Text>}
-      {(current?.canPark || current?.canRequeue) && <Button theme={theme} label={current.canPark ? "Park sandbox" : "Requeue sandbox"}
+      {current?.canRequeue && <Text style={style}>Requeue restores the workspace. Paused jobs stay paused.</Text>}
+      {(current?.canPark || current?.canRequeue) && <Button theme={theme} label={current.canPark ? "Park workspace" : "Requeue workspace"}
         danger={current.canPark} disabled={disabled || !!pending} onPress={() => submit(true)} />}
     </View>
   );

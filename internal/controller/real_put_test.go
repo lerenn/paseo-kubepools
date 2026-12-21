@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
+	"github.com/lerenn/paseo-kubepools/internal/execstream"
 )
 
 type delayedInput struct{ *recordInput }

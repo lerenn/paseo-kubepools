@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 type jobClient interface {
@@ -29,7 +29,7 @@ func (p jobPin) owns(job *leadership.TemporaryJob) bool {
 	return m.UID != "" && (p.UID == "" || p.UID == m.UID) && m.Name == p.Name && m.Labels[p.Label] == p.ParentUID && len(m.Owners) == 1 && m.Owners[0].APIVersion == "v1" && m.Owners[0].Kind == "Pod" && m.Owners[0].Name == p.Pod && m.Owners[0].UID == p.ParentUID
 }
 
-func (p jobPin) ownsWorker(worker *leadership.SandboxPod) bool {
+func (p jobPin) ownsWorker(worker *leadership.WorkspacePod) bool {
 	m := worker.Metadata
 	if p.UID == "" || m.Name == "" || m.UID == "" || m.Labels[p.Label] != p.ParentUID || m.Labels["batch.kubernetes.io/controller-uid"] != p.UID || len(m.Owners) != 1 {
 		return false
@@ -53,7 +53,7 @@ func (c *Controller) record(ctx context.Context, key string, seq int, r parkingR
 
 // Called under the workspace lock. An uncertain create stays fenced. Never
 // substitute a later object with the same name for a previously recorded UID.
-func (a *workloadAPI) create(ctx context.Context, p *leadership.SandboxPod, t jobTemplate, id string, pin jobPin) (jobPin, error) {
+func (a *workloadAPI) create(ctx context.Context, p *leadership.WorkspacePod, t jobTemplate, id string, pin jobPin) (jobPin, error) {
 	c := a.c
 	key := slotWorkspace(p)
 	r, seq, err := c.parkingRecord(key)
@@ -62,7 +62,7 @@ func (a *workloadAPI) create(ctx context.Context, p *leadership.SandboxPod, t jo
 	}
 	if seq == 0 {
 		r.State = "running"
-		r.Launch = coldLaunch{Sandbox: key, PodUID: p.Metadata.UID, Principal: p.Metadata.Labels[principalLabel], ServiceUID: c.writers.serviceUID, Profile: p.Metadata.Annotations[profileAnnotation]}
+		r.Launch = coldLaunch{Sandbox: key, PodUID: p.Metadata.UID, Principal: p.Metadata.Labels[principalLabel], ServiceUID: c.writers.serviceUID, Pool: p.Metadata.Annotations[poolAnnotation]}
 	}
 	if r.State != "running" || r.Launch.Principal != p.Metadata.Labels[principalLabel] || !r.reconcileJobs(ctx, c, p) {
 		return pin, errParkingUnavailable
@@ -102,7 +102,7 @@ func (a *workloadAPI) create(ctx context.Context, p *leadership.SandboxPod, t jo
 // name. Under the workspace lock, reconcile only the previous incarnation.
 // Lookup operates on a copy. The next admitted mutation journals the result
 // together with its own intent, leaving prior operation receipts untouched.
-func (r *parkingRecord) reconcileJobs(ctx context.Context, c *Controller, p *leadership.SandboxPod) bool {
+func (r *parkingRecord) reconcileJobs(ctx context.Context, c *Controller, p *leadership.WorkspacePod) bool {
 	if len(r.Jobs) == 0 {
 		return true
 	}
@@ -143,7 +143,7 @@ func (c *Controller) jobsGone(ctx context.Context, pins []jobPin) bool {
 	}
 	// Check the complete, paginated Pod inventory. A removed label must not
 	// hide an orphan worker. No worker is ever deleted by selector or by name.
-	pods, err := c.client.ListSandboxPods(ctx, "")
+	pods, err := c.client.ListWorkspacePods(ctx, "")
 	if err != nil {
 		return false
 	}

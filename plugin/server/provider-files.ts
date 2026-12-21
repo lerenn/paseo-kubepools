@@ -4,8 +4,8 @@ import { homedir } from "node:os";
 import { join, posix } from "node:path";
 import { z } from "zod";
 
-// The provider files the chart's sharedHome.providers mounts into sandboxes, relative to the
-// daemon's home directory. Mirrors the provider list in charts/paseo-sandboxes/templates/_helpers.tpl.
+// The provider files the chart's sharedHome.providers mounts into workspaces, relative to the
+// daemon's home directory. Mirrors the provider list in charts/paseo-workspaces/templates/_helpers.tpl.
 export const providerFiles = Object.freeze([
   ".claude/.credentials.json", ".claude/settings.json",
   ".codex/auth.json", ".codex/config.toml", ".codex/.credentials.json",
@@ -21,8 +21,8 @@ async function regularFile(path: string) {
 }
 
 // The daemon-side files whose changes must replace warm pods: every provider file that exists in the
-// daemon's home, plus any extra paths in PASEO_SANDBOX_PROVIDER_FILES and per-profile Git credentials.
-export async function trackedProviderFiles(connectionId: string, profile: string, home = homedir()) {
+// daemon's home, plus any extra paths in PASEO_SANDBOX_PROVIDER_FILES and per-pool Git credentials.
+export async function trackedProviderFiles(connectionId: string, pool: string, home = homedir()) {
   const extra = z.array(z.string().startsWith("/")).parse(JSON.parse(process.env.PASEO_SANDBOX_PROVIDER_FILES ?? "[]"));
   const gitByConnection = z.record(z.string(), z.record(z.string(), z.array(z.string().startsWith("/"))))
     .parse(JSON.parse(process.env.PASEO_SANDBOX_GIT_CREDENTIAL_FILES ?? "{}"));
@@ -34,13 +34,13 @@ export async function trackedProviderFiles(connectionId: string, profile: string
     const path = await regularFile(join(root, file));
     if (path) defaults.push(path);
   }
-  return [...new Set([...defaults, ...extra, ...(gitByConnection[connectionId]?.[profile] ?? [])])].sort();
+  return [...new Set([...defaults, ...extra, ...(gitByConnection[connectionId]?.[pool] ?? [])])].sort();
 }
 
 // A digest of the tracked files' identity and timestamps. It changes whenever a file is rewritten,
 // in place or by rename, so warm pods built from older credentials are replaced and never claimed.
-export async function credentialRevision(connectionId: string, profile: string, home = homedir()) {
-  const tracked = await trackedProviderFiles(connectionId, profile, home);
+export async function credentialRevision(connectionId: string, pool: string, home = homedir()) {
+  const tracked = await trackedProviderFiles(connectionId, pool, home);
   const changed = await Promise.all(tracked.map(async (path) => {
     if (posix.normalize(path) !== path || await realpath(path) !== path) throw new Error("Invalid provider path.");
     const info = await stat(path, { bigint: true });

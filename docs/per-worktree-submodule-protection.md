@@ -38,7 +38,7 @@ while giving Git writable object, ref, and index paths and pod-local reflogs.
 Verify each module checkout's `.git` pointer and the admin `commondir` and
 `gitdir` files. Bind the checkout pointer read-only or establish an equivalent
 daemon-side trust check for every consumer of that pointer. Shared module config
-and its includes must resolve outside sandbox-writable storage. Where
+and its includes must resolve outside workspace-writable storage. Where
 `extensions.worktreeConfig` is active, protect each applicable
 `config.worktree` file as part of the mount contract, including an empty
 daemon-created file when Git would otherwise see an absent path. Verify that
@@ -63,5 +63,5 @@ mounts are established.
   check admission cost at the 128-module limit. Exercise claim from a parked
   reservation and verify old warm pods are replaced.
 - After rollout, verify existing supported workspaces and the daemon's
-  submodule status and diff behavior before removing Lab's interim
+  submodule status and diff behavior before removing the interim
   `diff.ignoreSubmodules=all` setting in a separate change.

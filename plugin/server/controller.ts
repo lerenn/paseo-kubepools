@@ -2,8 +2,8 @@ import type { GitLayout } from "./git.js";
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
-import { compatibleSandboxApi, initialSandboxApi, levelForPeer, sandboxApiHeader, sandboxApiSupportedHeader, sandboxProfile,
-  supportedSandboxApis } from "../shared/contracts.js";
+import { compatibleWorkspaceApi, initialWorkspaceApi, levelForPeer, workspaceApiHeader, workspaceApiSupportedHeader, executionPool,
+  supportedWorkspaceApis } from "../shared/contracts.js";
 
 // The level to write each Gateway's requests at: the oldest level until the Gateway advertises
 // its levels, then the highest shared one.
@@ -19,14 +19,14 @@ export class ControllerError extends Error {
   constructor(
     public readonly status: number,
     message: string,
-    // The rest of the error response, such as a crash-looping sandbox's failure.
+    // The rest of the error response, such as a crash-looping workspace's failure.
     public readonly body?: Record<string, unknown>,
   ) {
     super(message);
   }
 }
 
-const sandboxStatus = z.object({
+const instanceStatus = z.object({
   profile: z.string(),
   phase: z.string(),
   ready: z.boolean(),
@@ -36,13 +36,13 @@ const sandboxStatus = z.object({
   gitLayout: z.enum(["none", "standalone", "linked"]).optional(),
   // Submodules (module paths under .git/modules) whose Git metadata the pod mounts writable (v0.8.14 and later).
   gitSubmodules: z.array(z.string().max(1024)).max(128).optional(),
-  // Set when the sandbox has been stopping for over 10 minutes without a confirmed writer stop.
+  // Set when the workspace has been stopping for over 10 minutes without a confirmed writer stop.
   stuckTerminatingSeconds: z.number().int().nonnegative().optional(),
-}).nullable();
-const statusResponse = z.object({ sandbox: sandboxStatus });
-// How a launch's sandbox was started: a claimed warm pod, or cold and why.
-// Why a sandbox pod died, as the controller reports it.
-const sandboxFailure = z.object({
+}).transform(({profile, ...value}) => ({...value, pool: profile})).nullable();
+const statusResponse = z.object({ sandbox: instanceStatus });
+// How a launch's workspace was started: a claimed warm pod, or cold and why.
+// Why a workspace pod died, as the controller reports it.
+const instanceFailure = z.object({
   container: z.string().max(63).optional(),
   reason: z.string().max(100),
   exitCode: z.number().int().optional(),
@@ -55,16 +55,16 @@ const sandboxFailure = z.object({
   podUid: z.string().max(64).optional(),
   replaced: z.boolean().optional(),
 });
-export type SandboxFailure = z.infer<typeof sandboxFailure>;
-// How a launch's sandbox was started: a claimed warm pod, or cold and why, and the dead pod it replaces.
-const sandboxStart = z.object({
+export type InstanceFailure = z.infer<typeof instanceFailure>;
+// How a launch's workspace was started: a claimed warm pod, or cold and why, and the dead pod it replaces.
+const instanceStart = z.object({
   warmOutcome: z.enum(["hit", "empty", "incompatible", "unavailable"]).optional(),
-  warm: z.literal(true).optional(), cold: z.string().max(500).optional(), replaced: sandboxFailure.optional(),
+  warm: z.literal(true).optional(), cold: z.string().max(500).optional(), replaced: instanceFailure.optional(),
 }).refine((start) => start.warm || start.cold !== undefined || start.replaced);
-export type SandboxStart = z.infer<typeof sandboxStart>;
-export type SandboxStatus = z.infer<typeof sandboxStatus>;
+export type InstanceStart = z.infer<typeof instanceStart>;
+export type InstanceStatus = z.infer<typeof instanceStatus>;
 
-// Retry only a named refusal before the sandbox operation was dispatched, using a fresh connection.
+// Retry only a named refusal before the workspace operation was dispatched, using a fresh connection.
 export async function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, beforeRequest?: () => void, handoffTimeoutMs = timeoutMs): Promise<T> {
   const started = Date.now();
   const handoffDeadline = started + handoffTimeoutMs;
@@ -92,7 +92,7 @@ class RolloutRefusal extends GatewayUnavailable {}
 
 // The Stack release emits a retry-marked 503 with this capacity message.
 // Surface it immediately so the launcher can wait outside the hook deadline.
-export class SandboxCapacityUnavailable extends GatewayUnavailable {}
+export class InstanceCapacityUnavailable extends GatewayUnavailable {}
 
 const transientNetworkCodes = new Set(["EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT"]);
 
@@ -106,7 +106,7 @@ function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
 function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false, beforeRequest?: () => void): Promise<T> {
   const parking = path.startsWith("/v1/parking/");
-  const level = parking ? 2 : gatewayLevels.get(c.controllerUrl) ?? initialSandboxApi;
+  const level = parking ? 2 : gatewayLevels.get(c.controllerUrl) ?? initialWorkspaceApi;
   return new Promise((resolve, reject) => {
     let token = "";
     let ca: Buffer | undefined;
@@ -139,7 +139,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
         rejectUnauthorized: true,
         timeout: timeoutMs,
         headers: {
-          [sandboxApiHeader]: String(level),
+          [workspaceApiHeader]: String(level),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
         },
@@ -157,7 +157,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
           const status = res.statusCode ?? 0;
           if (parking) {
             // No version negotiation, rollout retries or error body forwarding.
-            if (size > 4096 || status !== 200 || res.headers[sandboxApiHeader] !== "2" ||
+            if (size > 4096 || status !== 200 || res.headers[workspaceApiHeader] !== "2" ||
                 res.headers["content-type"] !== "application/json" || res.headers["content-encoding"] !== undefined ||
                 res.headers[rolloutRetryHeader] !== undefined) {
               return reject(new Error("Parking response unavailable."));
@@ -174,14 +174,14 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
           }
           // An ingress can answer before a Gateway is reachable. A Gateway's own 502 may instead
           // report an API mismatch, and 503 without the rollout marker can indicate a storage error.
-          if (method === "GET" && res.headers[sandboxApiHeader] === undefined && [502, 503, 504].includes(status)) {
+          if (method === "GET" && res.headers[workspaceApiHeader] === undefined && [502, 503, 504].includes(status)) {
             return reject(new GatewayUnavailable(status, `The Gateway answered ${status}.`));
           }
-          const next = levelForPeer(res.headers[sandboxApiSupportedHeader]);
+          const next = levelForPeer(res.headers[workspaceApiSupportedHeader]);
           if (next !== undefined) gatewayLevels.set(c.controllerUrl, next);
-          if (status !== 409 && !compatibleSandboxApi(res.headers[sandboxApiHeader])) {
-            return reject(new ControllerError(status, `The Gateway speaks sandbox API ${String(res.headers[sandboxApiHeader])}, ` +
-              `but this plugin supports ${supportedSandboxApis.join(", ")}. Install the plugin release that matches the Gateway.`));
+          if (status !== 409 && !compatibleWorkspaceApi(res.headers[workspaceApiHeader])) {
+            return reject(new ControllerError(status, `The Gateway speaks workspace API ${String(res.headers[workspaceApiHeader])}, ` +
+              `but this plugin supports ${supportedWorkspaceApis.join(", ")}. Install the plugin release that matches the Gateway.`));
           }
           let parsed;
           try {
@@ -190,9 +190,9 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
             return reject(new ControllerError(status, "The Gateway returned an invalid response."));
           }
           if (status === 503 && res.headers[rolloutRetryHeader] === "1") {
-            const message = String(parsed?.error ?? "Sandbox leadership is changing.");
-            if (message === "Stack Docker state storage is at capacity. Retry after a sandbox retires.") {
-              return reject(new SandboxCapacityUnavailable(status, message));
+            const message = String(parsed?.error ?? "Workspace leadership is changing.");
+            if (/^(?:Stack Docker state storage is at capacity\. Retry after a (?:sandbox|workspace) retires\.)$/.test(message)) {
+              return reject(new InstanceCapacityUnavailable(status, message));
             }
             const previousController = message === "This workspace is still running a command on the previous controller. Retry shortly.";
             return reject(new RolloutRefusal(status, message, previousController));
@@ -223,62 +223,62 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
 // A failed change may have committed. Resolve it by querying its original
 // operation ID. The caller supplies an already authorized Gateway connection.
 export async function parkingRequest(
-  connection: Connection & { expected?: { profile: string; privileged: boolean } },
+  connection: Connection & { expected?: { pool: string; privileged: boolean } },
   ...[action, input, beforeSend]: [action: "status", input: ParkingQuery] |
     [action: ParkingAction, input: ParkingChange, beforeSend?: () => void]
 ): Promise<ParkingStatus> {
   if (action !== "status" && action !== "park" && action !== "requeue") throw new Error("Invalid parking action.");
   const query = action === "status" ? parkingQuery.parse(input) : parkingChange.parse(input);
-  const body = connection.expected ? { ...query, expectedProfile: connection.expected.profile,
+  const body = connection.expected ? { ...query, expectedProfile: connection.expected.pool,
     expectedPrivileged: connection.expected.privileged } : query;
   const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, body, 15_000, false,
     action === "status" ? undefined : beforeSend);
   return readParkingResult(action, query, result);
 }
 
-const sandboxPath = (workspaceId: string) => `/v1/sandboxes/${encodeURIComponent(workspaceId)}`;
+const instancePath = (workspaceId: string) => `/v1/sandboxes/${encodeURIComponent(workspaceId)}`;
 
 export const health = async (c: Connection) =>
   z.object({ ok: z.literal(true), type: z.literal("gateway") }).parse(await call(c, "GET", "/healthz"));
-export const profiles = async (c: Connection, timeoutMs?: number) =>
-  z.object({ profiles: z.array(sandboxProfile) }).parse(await call(c, "GET", "/v1/profiles", undefined, timeoutMs)).profiles;
-export const getSandbox = async (c: Connection, workspaceId: string) =>
-  statusResponse.parse(await call(c, "GET", sandboxPath(workspaceId))).sandbox;
+export const pools = async (c: Connection, timeoutMs?: number) =>
+  z.object({ profiles: z.array(executionPool) }).parse(await call(c, "GET", "/v1/profiles", undefined, timeoutMs)).profiles;
+export const getInstance = async (c: Connection, workspaceId: string) =>
+  statusResponse.parse(await call(c, "GET", instancePath(workspaceId))).sandbox;
 // Progress is polled by the client. Return the current refusal before the status RPC times out.
-export const getSandboxProgress = async (c: Connection, workspaceId: string) =>
-  statusResponse.parse(await requestGateway(c, "GET", sandboxPath(workspaceId), undefined, 4_000, false)).sandbox;
+export const getInstanceProgress = async (c: Connection, workspaceId: string) =>
+  statusResponse.parse(await requestGateway(c, "GET", instancePath(workspaceId), undefined, 4_000, false)).sandbox;
 // The failure in a crash-loop error from a launch: the replacement died too and was kept.
-export function keptFailure(error: unknown): SandboxFailure | undefined {
+export function keptFailure(error: unknown): InstanceFailure | undefined {
   if (!(error instanceof ControllerError) || error.status !== 409) return undefined;
-  const parsed = sandboxFailure.safeParse(error.body?.failure);
+  const parsed = instanceFailure.safeParse(error.body?.failure);
   return parsed.success ? { ...parsed.data, replaced: false } : undefined;
 }
 
-// The workspace's last sandbox failure, if its pod died recently (controllers from v0.8.15).
-export const getSandboxFailure = async (c: Connection, workspaceId: string) => {
-  const result = await call<{ lastFailure?: unknown }>(c, "GET", sandboxPath(workspaceId), undefined, 5_000);
-  const parsed = sandboxFailure.safeParse(result.lastFailure);
+// The most recent Pod failure for this workspace (controllers from v0.8.15).
+export const getInstanceFailure = async (c: Connection, workspaceId: string) => {
+  const result = await call<{ lastFailure?: unknown }>(c, "GET", instancePath(workspaceId), undefined, 5_000);
+  const parsed = instanceFailure.safeParse(result.lastFailure);
   return parsed.success ? parsed.data : undefined;
 };
-export const stopSandbox = (c: Connection, workspaceId: string) => call(c, "DELETE", sandboxPath(workspaceId));
+export const stopInstance = (c: Connection, workspaceId: string) => call(c, "DELETE", instancePath(workspaceId));
 
-export class SandboxProvisioningPending extends Error {
+export class InstanceProvisioningPending extends Error {
   constructor() {
-    super("The sandbox is still provisioning. When it shows ready, use the launch retry for your original message.");
+    super("The workspace is still provisioning. When it shows ready, use the launch retry for your original message.");
   }
 }
 
-// Creates the sandbox if needed and waits until it is ready (the Gateway answers immediately).
-export async function ensureSandbox(
-  c: Connection & { profile: string; privileged?: boolean },
+// Creates the workspace if needed and waits until it is ready (the Gateway answers immediately).
+export async function ensureInstance(
+  c: Connection & { pool: string; privileged?: boolean },
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
-  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart, beforeRequest, deferHandoff }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: SandboxStart) => void; beforeRequest?: () => void; deferHandoff?: boolean } = {},
-): Promise<(SandboxStart & { gitSubmodules?: string[]; podUid?: string }) | undefined> {
-  let start: SandboxStart | undefined;
+  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart, beforeRequest, deferHandoff }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: InstanceStart) => void; beforeRequest?: () => void; deferHandoff?: boolean } = {},
+): Promise<(InstanceStart & { gitSubmodules?: string[]; podUid?: string }) | undefined> {
+  let start: InstanceStart | undefined;
   const deadline = Date.now() + timeoutMs;
   const body = {
-    profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
+    profile: c.pool, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
     // The pod mounts this layout's code-execution paths read-only; the controller refuses launches without it.
     git: paths.git,
     // SSH file names only (never contents), which the pod mounts read-only from the shared home.
@@ -289,33 +289,33 @@ export async function ensureSandbox(
   };
   for (;;) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new SandboxProvisioningPending();
-    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest, deferHandoff ? 0 : remaining);
+    if (remaining <= 0) throw new InstanceProvisioningPending();
+    const response = await call<{ sandbox: InstanceStatus; start?: unknown }>(c, "PUT", instancePath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest, deferHandoff ? 0 : remaining);
     beforeRequest?.();
-    const { sandbox } = response;
-    // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).
-    const parsed = sandboxStart.safeParse(response.start);
+    const { sandbox: instance } = response;
+    // The request that started the workspace says whether it claimed a warm pod (newer controllers; older ones omit it).
+    const parsed = instanceStart.safeParse(response.start);
     if (!start && parsed.success) {
       start = parsed.data;
       onStart?.(start);
     }
-    if (!sandbox?.deleting && (sandbox?.phase === "Failed" || sandbox?.phase === "Succeeded")) {
-      throw new Error("The sandbox stopped before it became ready. Stop it in Paseo and retry.");
+    if (!instance?.deleting && (instance?.phase === "Failed" || instance?.phase === "Succeeded")) {
+      throw new Error("The workspace stopped before it became ready. Stop it in Paseo and retry.");
     }
-    if (sandbox?.ready && !sandbox.deleting) {
+    if (instance?.ready && !instance.deleting) {
       // An older Gateway drops the layout and an older controller ignores it; either way the pod would
       // leave Git metadata writable that the daemon runs. Don't use it.
-      if (sandbox.gitLayout !== paths.git.layout) {
-        throw new Error("The sandbox doesn't protect this workspace's Git metadata. Upgrade the Gateway and the " +
-          "controllers to v0.8.10 or later, and stop any sandbox started before that.");
+      if (instance.gitLayout !== paths.git.layout) {
+        throw new Error("The running pod lacks Git metadata protection. Upgrade the Gateway and the " +
+          "controllers to v0.8.10 or later, and stop any workspace started before that.");
       }
       // With the submodules the pod mounts writable, when the controller reports them.
-      return start || sandbox.gitSubmodules || sandbox.podUid ? { ...start,
-        ...(sandbox.gitSubmodules && { gitSubmodules: sandbox.gitSubmodules }),
-        ...(sandbox.podUid && { podUid: sandbox.podUid }),
+      return start || instance.gitSubmodules || instance.podUid ? { ...start,
+        ...(instance.gitSubmodules && { gitSubmodules: instance.gitSubmodules }),
+        ...(instance.podUid && { podUid: instance.podUid }),
       } : undefined;
     }
-    if (Date.now() + intervalMs > deadline) throw new SandboxProvisioningPending();
+    if (Date.now() + intervalMs > deadline) throw new InstanceProvisioningPending();
     await new Promise((r) => setTimeout(r, intervalMs));
   }
 }

@@ -12,27 +12,27 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 func TestManualParkingRoute(t *testing.T) {
 	token := strings.Repeat("Z", 48)
 	hash := sha256.Sum256([]byte(token))
 	privileged := false
-	front := PrincipalConfig{TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"standard"}, BackendPrincipals: map[string]string{"pool": "worker"}}
-	config := Config{Backends: map[string]BackendConfig{"pool": {URL: "https://pool.example.test"}}, Profiles: map[string]ProfileConfig{"standard": {Backend: "pool", Profile: "small", Privileged: &privileged}}, Principals: map[string]PrincipalConfig{"client": front}}
+	front := PrincipalConfig{TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"standard"}, BackendPrincipals: map[string]string{"pool": "worker"}}
+	config := Config{Backends: map[string]BackendConfig{"pool": {URL: "https://pool.example.test"}}, Pools: map[string]PoolConfig{"standard": {Backend: "pool", Pool: "small", Privileged: &privileged}}, Principals: map[string]PrincipalConfig{"client": front}}
 	store := RouteStore{Directory: t.TempDir()}
 	key := WorkspaceKey("client", "sample")
-	mapped := strings.TrimPrefix(SandboxPath(key, "standard"), "/v1/sandboxes/")
+	mapped := strings.TrimPrefix(WorkspacePath(key, "standard"), "/v1/sandboxes/")
 	var calls, posts int
 	var mode string
 	backend := backendFunc(func(ctx context.Context, r Route, method, path string, body io.Reader, ct string) (*http.Response, error) {
 		calls++
-		if r.Principal != "worker" || r.Alias != "standard" || r.Profile != "small" {
+		if r.Principal != "worker" || r.Alias != "standard" || r.Pool != "small" {
 			t.Fatal("wrong route")
 		}
 		resp := &http.Response{StatusCode: 200, Header: make(http.Header)}
-		resp.Header.Set(sandboxAPIHeader, "2")
+		resp.Header.Set(workspaceAPIHeader, "2")
 		resp.Header.Set("Content-Type", "application/json")
 		if path == "/v1/profiles" && method == "GET" {
 			resp.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"small","label":"Small","privileged":false}]}`))
@@ -63,7 +63,7 @@ func TestManualParkingRoute(t *testing.T) {
 		case "retry":
 			resp.Header.Set(rolloutRetryHeader, "1")
 		case "no API":
-			resp.Header.Del(sandboxAPIHeader)
+			resp.Header.Del(workspaceAPIHeader)
 		case "wrong operation":
 			result.OperationID = "wrong"
 		case "stale":
@@ -89,7 +89,7 @@ func TestManualParkingRoute(t *testing.T) {
 	call := func(action, input string, code int) parking.Result {
 		req := httptest.NewRequest("POST", "/v1/gateway/parking/"+action, strings.NewReader(input))
 		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set(sandboxAPIHeader, "2")
+		req.Header.Set(workspaceAPIHeader, "2")
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		g.ServeHTTP(w, req)
@@ -107,7 +107,7 @@ func TestManualParkingRoute(t *testing.T) {
 	front.ManualParking = map[string]string{"sample": "other"}
 	config.Principals["client"] = front
 	if _, err := NewPolicy(config); err == nil {
-		t.Fatal("ungranted profile")
+		t.Fatal("ungranted pool")
 	}
 	front.ManualParking["sample"] = "standard"
 	g = makeGateway()
@@ -146,12 +146,12 @@ func TestManualParkingRoute(t *testing.T) {
 	if got := call("requeue", back, 200); got.State != "queued" || got.OperationID != "second" {
 		t.Fatal(got)
 	}
-	// Two granted aliases can even share a backend profile. Check the
+	// Two granted aliases can even share a backend pool. Check the
 	// assignment against the enrollment, including while the Pod is absent.
 	elevated := true
-	config.Profiles["other"] = ProfileConfig{Backend: "pool", Profile: "small", Privileged: &privileged}
-	config.Profiles["elevated"] = ProfileConfig{Backend: "pool", Profile: "large", Privileged: &elevated}
-	front.Profiles = []string{"standard", "other", "elevated"}
+	config.Pools["other"] = PoolConfig{Backend: "pool", Pool: "small", Privileged: &privileged}
+	config.Pools["elevated"] = PoolConfig{Backend: "pool", Pool: "large", Privileged: &elevated}
+	front.Pools = []string{"standard", "other", "elevated"}
 	config.Principals["client"] = front
 	g = makeGateway()
 	assigned := func(body, fields string) string { return strings.TrimSuffix(body, "}") + "," + fields + "}" }

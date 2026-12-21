@@ -3,7 +3,7 @@ import type { Connection } from "../shared/settings.js";
 
 export type Wrap = [string, ...string[]];
 
-// The plugin's socket a launcher asks to start the sandbox again when Paseo respawns a harness
+// The plugin's socket a launcher asks to start the workspace again when Paseo respawns a harness
 // without running the launch hook (server/ensure-socket.ts). Unset where it couldn't be opened.
 let ensureSocket: { path: string; owner: string; capacityPath?: string } | undefined;
 export function setEnsureSocket(path: string, owner: string, capacityPath?: string) { ensureSocket = { path, owner, capacityPath }; }
@@ -17,7 +17,7 @@ export function clearEnsureSocket(owner: string) { if (ensureSocket?.owner === o
 export function buildWrap(
   c: Connection,
   workspaceId: string,
-  opts: { connectionId?: string; cwd: string; envNames: string[]; profile: string; privileged?: boolean;
+  opts: { connectionId?: string; cwd: string; envNames: string[]; pool: string; privileged?: boolean;
     // The workspace's daemon-side setup state, which the launcher waits for and then marks touched.
     setup?: { stateFile: string; timeoutSeconds: number }; waitForHandoff?: boolean; waitForCapacity?: boolean },
 ): Wrap {
@@ -38,8 +38,8 @@ export function buildWrap(
     ...(c.caFile ? ["--ca-file", c.caFile] : []),
     "--workspace",
     workspaceId,
-    "--profile",
-    opts.profile,
+    "--pool",
+    opts.pool,
     ...(opts.privileged === undefined ? [] : ["--privileged", String(opts.privileged)]),
     "--cwd",
     opts.cwd,

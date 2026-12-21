@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
 type mountMapping struct {
@@ -107,7 +107,7 @@ func (s *mountSelections) effective(principal, name string, approved []approvedM
 
 func (s *mountSelections) set(ctx context.Context, call Request, approved []approvedMount, editable bool) error {
 	if !editable {
-		return &Refusal{Status: 403, Message: "This credential cannot edit mounts for this profile."}
+		return &Refusal{Status: 403, Message: "This credential cannot edit mounts for this pool."}
 	}
 	var id, rev string
 	var enabled *bool
@@ -133,7 +133,7 @@ func (s *mountSelections) set(ctx context.Context, call Request, approved []appr
 	if s.record == nil || s.name == "" {
 		return &Refusal{Status: 503, Message: "Mount settings storage is unavailable."}
 	}
-	key := revision([]string{call.Principal, call.Profile})
+	key := revision([]string{call.Principal, call.Pool})
 	if (s.selected[key][id] == rev) == *enabled {
 		return nil
 	}
@@ -155,7 +155,7 @@ func (s *mountSelections) set(ctx context.Context, call Request, approved []appr
 	updated, err := s.client.UpdateConfigMap(ctx, s.record, map[string]string{"selections.json": string(wireJSON(next))})
 	if err != nil {
 		_ = s.load(ctx)
-		return &Refusal{Status: 503, Message: "Could not read or save profile mounts."}
+		return &Refusal{Status: 503, Message: "Could not read or save pool mounts."}
 	}
 	s.record, s.selected = updated, next
 	return nil

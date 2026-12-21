@@ -17,7 +17,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
     tokenFile: join(temp, "identity"), caFile: join(temp, "trust") };
   writeFileSync(gateway.tokenFile, "synthetic");
   writeFileSync(gateway.caFile, "trust");
-  const assignment = { connectionId: gateway.id, profile: "compute", privileged: true };
+  const assignment = { connectionId: gateway.id, pool: "compute", privileged: true };
   const id = "target";
   const park = { workspaceId: id, operationId: "63000000-0000-4000-8000-000000000001", expectedRevision: "a".repeat(64) };
   const back = { ...park, operationId: "63000000-0000-4000-8000-000000000002", expectedRevision: "b".repeat(64) };
@@ -84,7 +84,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   const status = handlers.get("parking.status")!, submit = handlers.get("parking.park")!, requeue = handlers.get("parking.requeue")!;
   assert.equal((await status({ workspaceId: id })).canPark, true);
   calls.length = 0;
-  for (const key of ["controllerUrl", "authorization", "connectionId", "profile", "privileged", "expectedProfile", "expectedPrivileged", "tokenFile", "caFile"]) {
+  for (const key of ["controllerUrl", "authorization", "connectionId", "pool", "profile", "privileged", "expectedProfile", "expectedPrivileged", "tokenFile", "caFile"]) {
     await assert.rejects(submit({ ...park, [key]: "other" }));
   }
   await assert.rejects(status(park));

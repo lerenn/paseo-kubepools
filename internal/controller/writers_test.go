@@ -7,23 +7,23 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
-type stubSandboxClient struct {
-	items     []leadership.SandboxPod
-	current   *leadership.SandboxPod
+type stubWorkspaceClient struct {
+	items     []leadership.WorkspacePod
+	current   *leadership.WorkspacePod
 	finalized bool
 }
 
-func (s *stubSandboxClient) GetSandbox(context.Context, string) (*leadership.SandboxPod, error) {
+func (s *stubWorkspaceClient) GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error) {
 	return s.current, nil
 }
-func (s *stubSandboxClient) ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error) {
+func (s *stubWorkspaceClient) ListWorkspacePods(context.Context, string) ([]leadership.WorkspacePod, error) {
 	return s.items, nil
 }
-func (s *stubSandboxClient) RemoveSandboxFinalizer(_ context.Context, _ *leadership.SandboxPod, finalizer string) error {
+func (s *stubWorkspaceClient) RemoveWorkspaceFinalizer(_ context.Context, _ *leadership.WorkspacePod, finalizer string) error {
 	s.finalized = finalizer == sessionstorage.Finalizer
 	return nil
 }
@@ -35,7 +35,7 @@ func (*stubSessionSlots) UnboundOrphans(map[string]bool) ([]string, error) { ret
 func (*stubSessionSlots) IsCreating(string) bool                           { return false }
 
 func TestWriterRetirementRequiresFreshStoppedPod(t *testing.T) {
-	var pod leadership.SandboxPod
+	var pod leadership.WorkspacePod
 	err := json.Unmarshal([]byte(`{
 		"metadata":{
 			"name":"sandbox", "uid":"uid-1", "deletionTimestamp":"2026-12-01T12:00:00Z",
@@ -55,7 +55,7 @@ func TestWriterRetirementRequiresFreshStoppedPod(t *testing.T) {
 	changedIdentity.Metadata.UID = "uid-2"
 	for _, tc := range []struct {
 		name     string
-		current  *leadership.SandboxPod
+		current  *leadership.WorkspacePod
 		draining bool
 		want     bool
 	}{
@@ -66,7 +66,7 @@ func TestWriterRetirementRequiresFreshStoppedPod(t *testing.T) {
 		{name: "cross-controller active stream", current: &pod, draining: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &stubSandboxClient{items: []leadership.SandboxPod{pod}, current: tc.current}
+			client := &stubWorkspaceClient{items: []leadership.WorkspacePod{pod}, current: tc.current}
 			slots := &stubSessionSlots{}
 			manager := &writerManager{
 				client: client, slots: slots, locks: &workspaceLocks{}, serviceName: "service", serviceUID: "service-uid",
@@ -83,7 +83,7 @@ func TestWriterRetirementRequiresFreshStoppedPod(t *testing.T) {
 }
 
 func TestWriterRetirementWithHostProof(t *testing.T) {
-	var pod leadership.SandboxPod
+	var pod leadership.WorkspacePod
 	if err := json.Unmarshal([]byte(`{
 		"metadata":{
 			"name":"sandbox", "namespace":"sandbox-ns", "uid":"uid-1", "resourceVersion":"42",
@@ -109,7 +109,7 @@ func TestWriterRetirementWithHostProof(t *testing.T) {
 			}
 			w.WriteHeader(status)
 		}))
-		client := &stubSandboxClient{items: []leadership.SandboxPod{pod}, current: &pod}
+		client := &stubWorkspaceClient{items: []leadership.WorkspacePod{pod}, current: &pod}
 		slots := &stubSessionSlots{}
 		manager := &writerManager{
 			client: client, slots: slots, locks: &workspaceLocks{}, serviceName: "service", serviceUID: "service-uid",

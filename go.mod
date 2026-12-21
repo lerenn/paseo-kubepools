@@ -1,4 +1,4 @@
-module github.com/lerenn/paseo-kubernetes-sandboxes
+module github.com/lerenn/paseo-kubepools
 
 go 1.24.0
 

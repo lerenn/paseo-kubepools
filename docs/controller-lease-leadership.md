@@ -51,7 +51,7 @@ The successor reads the records before it serves traffic and protects the
 recorded workspaces from changes and session retirement until their streams
 close. A drain record stays active while the old Pod can still be serving its
 streams, even if API connectivity temporarily prevents record updates. For a
-stale sandbox Pod, the session finalizer still requires the kubelet's writer
+stale workspace Pod, the session finalizer still requires the kubelet's writer
 termination evidence before the controller moves session data. A successful
 DELETE request only starts termination.
 
@@ -65,18 +65,18 @@ default, within the one-hour Pod termination grace period. Set `drainGraceMs`
 under each component to tune that deadline.
 
 Traffic arriving before the new Service endpoint propagates can receive a 503
-marked `x-paseo-rollout-retry: 1` before the sandbox operation is dispatched.
+marked `x-paseo-rollout-retry: 1` before the workspace operation is dispatched.
 The plugin reconnects and retries those responses within its existing launch
 deadline. The exec launcher retries those marked refusals on fresh, verified
 TLS connections for up to 30 seconds. A connection reset after exec dispatch
 can have an unknown outcome and the launcher surfaces the connection failure.
 
-## Sandbox pod replacement
+## Workspace pod replacement
 
-A fully enabled backend stamps sandbox pods with the controller image and chart
+A fully enabled backend stamps workspace pods with the controller image and chart
 release revision. Stale assigned pods, including claimed warm pods, keep their
-existing commands until idle. An explicit `profileChange: immediate` can still
-request immediate replacement for a profile-only change on the current controller.
+existing commands until idle. An explicit `poolChange: immediate` can still
+request immediate replacement for a pool-only change on the current controller.
 
 Each backend serializes its workspace writer handoffs. It records the active
 handoff on the controller-owned session PVC before requesting pod deletion. The
@@ -101,8 +101,8 @@ write. The v0.8.19 binaries start serving without consulting the Lease.
    terminating session writers fenced until normal retirement or verified
    operator recovery.
 3. While the Deployments are stopped, stage and verify the paired host and
-   guest Deny policies for the exact v0.8.19 controller, bootstrap and sandbox
-   forms. Verify already-admitted sandbox Pods can still receive retirement
+   guest Deny policies for the exact v0.8.19 controller, bootstrap and workspace
+   forms. Verify already-admitted workspace Pods can still receive retirement
    metadata updates. Keep the guards enforced throughout the change.
 4. Remove the stopped backend and Gateway Deployment objects with foreground
    deletion. Preserve their Services, claims, credentials and admission guards.
@@ -129,21 +129,21 @@ migration separately while workloads are stopped. [Gateway claim migration](setu
 
 Force deletion requires verified process termination or infrastructure fencing
 before Kubernetes removes the holder Pod object. Keep the election Lease
-while the workload is live. [Controller and Gateway force-delete fencing](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/76)
+while the workload is live. [Controller and Gateway force-delete fencing](https://github.com/lerenn/paseo-kubepools/issues/76)
 
 The kind test uses real Kubernetes Deployments, Services, Leases, admission and
 hostPath-backed claims. It exercises an RWX controller and a colocated RWO
 Gateway, a held route mutation across Gateway handoff, a new workspace on the
 successor controller, a long exec through both old Pods, and the session
-transcript after sandbox replacement. RWOP stream preservation and multi-node
+transcript after workspace replacement. RWOP stream preservation and multi-node
 CSI scheduling and mounts have separate coverage requirements.
-[RWOP rollout](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/77), [Multi-node CSI rollout](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/78)
+[RWOP rollout](https://github.com/lerenn/paseo-kubepools/issues/77), [Multi-node CSI rollout](https://github.com/lerenn/paseo-kubepools/issues/78)
 
-Lab requires verifying the paired host and guest Deny policies with the exact
+Verify the paired host and guest Deny policies with the exact
 old and new controller Pod templates and images. Confirm admission of the new
 Pod, continued operation of the already-admitted draining Pod and denial of
 unauthorized Pod shapes. The guest Pod needs the rollout environment variables
 and projected service account credentials. The translated Pod must retain
 its policy-approved identity, credentials and mounts. Check the Leases and
 Service endpoints on the cluster where each Deployment runs before resuming
-launches. [Lab vCluster admission gate](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/79)
+launches. [vCluster admission gate](https://github.com/lerenn/paseo-kubepools/issues/79)

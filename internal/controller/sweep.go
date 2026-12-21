@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
 
-func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod, workspace string, stranded bool) error {
+func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.WorkspacePod, workspace string, stranded bool) error {
 	if c.parked(workspace) {
 		return nil
 	}
@@ -26,7 +26,7 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 		return nil
 	}
 	if stranded {
-		err := c.client.DeleteSandbox(ctx, pod, false)
+		err := c.client.DeleteWorkspace(ctx, pod, false)
 		if errors.Is(err, leadership.ErrConflict) {
 			return nil
 		}
@@ -38,7 +38,7 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 		return err
 	}
 	if failure := podFailure(pod); failure != nil {
-		current, err := c.client.GetSandbox(ctx, pod.Metadata.Name)
+		current, err := c.client.GetWorkspace(ctx, pod.Metadata.Name)
 		if err != nil {
 			return err
 		}
@@ -68,13 +68,13 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 	if activity.last.IsZero() {
 		activity = c.touch(workspace, 0)
 	}
-	profile, exists := c.profile(principal, pod.Metadata.Annotations[profileAnnotation])
+	pool, exists := c.pool(principal, pod.Metadata.Annotations[poolAnnotation])
 	idle := 120 * time.Minute
 	if exists {
-		idle = profile.idle
+		idle = pool.idle
 	}
 	if item == nil && idle > 0 && activity.active == 0 && time.Since(activity.last) >= idle {
-		err := c.client.DeleteSandbox(ctx, pod, false)
+		err := c.client.DeleteWorkspace(ctx, pod, false)
 		if err != nil && !errors.Is(err, leadership.ErrConflict) {
 			c.transition(pod, "deletion", "failed", "idle-timeout")
 			return err
@@ -93,8 +93,8 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 }
 
 func (c *Controller) sweep(ctx context.Context) error {
-	selector := strings.Join([]string{managedLabel + "=" + managedBy, instanceLabel + "=" + c.writers.serviceName}, ",")
-	pods, err := c.client.ListSandboxPods(ctx, selector)
+	selector := strings.Join([]string{managedSelector, instanceLabel + "=" + c.writers.serviceName}, ",")
+	pods, err := c.client.ListWorkspacePods(ctx, selector)
 	if err != nil {
 		return err
 	}
@@ -178,10 +178,10 @@ func (c *Controller) runMaintenance(ctx context.Context, label string, interval 
 }
 
 func (c *Controller) startMaintenance(ctx context.Context) {
-	go c.runMaintenance(ctx, "sandbox sweep", time.Minute, c.sweep)
+	go c.runMaintenance(ctx, "workspace sweep", time.Minute, c.sweep)
 	poolInterval := time.Minute
-	for _, profile := range c.profiles {
-		if profile.warmCount > 0 {
+	for _, pool := range c.pools {
+		if pool.warmCount > 0 {
 			poolInterval = time.Second
 			break
 		}

@@ -1,23 +1,23 @@
 # Opt-in Docker guest admission
 
-For Helm-managed installations, use [chart-generated admission](../../docs/setup.md#optional-docker-profile-for-trusted-workspaces).
+For Helm-managed installations, use [chart-generated admission](../../docs/setup.md#optional-docker-pool-for-trusted-workspaces).
 
 This Kubernetes 1.34+ example is applied separately from Helm. Use an empty,
 dedicated guest namespace called `paseo-docker-guest`, with a Docker-only backend
 Helm release named `paseo-docker`. The policy binds to that exact namespace.
 Keep Standard and other workloads in their existing namespaces with their
 existing Pod Security enforcement. The example admits only the Helm controller
-Pod and the managed Docker sandbox shape in the dedicated namespace.
+Pod and the managed Docker workspace shape in the dedicated namespace.
 
-1. Set the controller chart's `image` and the Docker profile's main and sidecar
+1. Set the controller chart's `image` and the Docker pool's main and sidecar
    images to approved digest references. Replace the three example image
    references in [admission.yaml](admission.yaml) with the same digests. The
    controller digest also pins the `mcp-relay` sidecar, which runs the
    controller image.
-2. Every sandbox pod carries the [MCP relay](../../docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes).
+2. Every workspace pod carries the [MCP relay](../../docs/setup-advanced.md#paseo-mcp-tools-in-workspaces).
    Set the CEL variables `mcpRelayCA` to the CA Secret name and
-   `mcpRelayUpstream` to the exact upstream URL from `sandbox.mcpRelay`. The
-   policy denies sandbox pods without the relay or with any other relay shape.
+   `mcpRelayUpstream` to the exact upstream URL from `controller.poolDefaults.mcpRelay`. The
+   policy denies workspace pods without the relay or with any other relay shape.
 3. Confirm the guest uses per-controller service account credentials. The
    example expects the ReplicaSet controller to authenticate as
    `system:serviceaccount:kube-system:replicaset-controller`. Compare this with
@@ -25,7 +25,7 @@ Pod and the managed Docker sandbox shape in the dedicated namespace.
    writes to the backend Deployment, release configuration, and admission
    resources to trusted operators. The Dockerd socket is available to code in
    the main container, so grant Docker only to trusted workspaces.
-4. Configure the `docker` profile like the sample below. If you change names,
+4. Configure the `docker` pool like the sample below. If you change names,
    paths, digests, storage limit or Docker options, update the policy and
    re-run admission tests. Keep worktree and Git scope explicit.
 5. Apply the policy and its binding as a cluster administrator. Check that the
@@ -42,7 +42,7 @@ Pod and the managed Docker sandbox shape in the dedicated namespace.
 ```yaml
 controller:
   image: registry.example.invalid/paseo-workspace@sha256:<approved-digest>
-  sandbox:                                # shared by every sandbox of this backend
+  poolDefaults:                           # shared by every workspace of this backend
     mcpRelay:
       upstreamURL: https://mcp.internal.example/mcp/agents
       caSecretName: paseo-mcp-ca
@@ -54,13 +54,16 @@ controller:
       claimName: docker-repositories
       basePath: /shared/repositories
       subPath: repositories
+    container:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000}
     podSpec:
       serviceAccountName: default
-  profile:
+  pool:
     id: docker
     docker:
       enabled: true
       image: registry.example.invalid/docker-dind@sha256:<approved-digest>
+      socketGroup: 1000
       sizeLimit: 10Gi
 ```
 
@@ -71,11 +74,11 @@ denials for an alternate identity, unpinned image, wrong claim, wrong mount,
 additional sidecar, a missing or altered MCP relay, and a Docker Pod in the
 Standard namespace.
 
-For a profile using [selective shared home](../../docs/setup.md#optional-shared-daemon-home),
+For a pool using [selective shared home](../../docs/setup.md#optional-shared-daemon-home),
 set the CEL variable `sharedHomeClaim` to the approved claim and replace the
 empty `sharedHomeMounts` map with the approved mount paths mapped to exact
 `[subPath, access]` pairs. Update the worktree path expression to match the
-profile's depth and storage root. The test covers the opt-in policy with exact
+pool's depth and storage root. The test covers the opt-in policy with exact
 mounts and rejects a changed claim, access mode, whole-home target, missing
 subPath and an extra mount in the Docker sidecar.
 

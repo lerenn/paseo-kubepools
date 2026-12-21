@@ -35,7 +35,7 @@ func isPodAuthorizationDenial(data []byte) bool {
 		status.Reason == "Forbidden" && podAuthorizationDenial.MatchString(status.Message)
 }
 
-type SandboxPod struct {
+type WorkspacePod struct {
 	Metadata struct {
 		Metadata
 		Labels     map[string]string `json:"labels"`
@@ -93,7 +93,7 @@ type ContainerStatus struct {
 }
 
 // SessionWriterStopped requires kubelet termination evidence once a Pod was assigned to a node.
-func (p SandboxPod) SessionWriterStopped() bool {
+func (p WorkspacePod) SessionWriterStopped() bool {
 	if p.Metadata.DeletionTimestamp == nil {
 		return false
 	}
@@ -110,8 +110,8 @@ func (p SandboxPod) SessionWriterStopped() bool {
 	return false
 }
 
-func (k *KubeClient) GetSandbox(ctx context.Context, name string) (*SandboxPod, error) {
-	var pod SandboxPod
+func (k *KubeClient) GetWorkspace(ctx context.Context, name string) (*WorkspacePod, error) {
+	var pod WorkspacePod
 	found, err := k.request(ctx, http.MethodGet, k.path("/api/v1", "pods", name), nil, &pod)
 	if !found || err != nil {
 		return nil, err
@@ -119,8 +119,8 @@ func (k *KubeClient) GetSandbox(ctx context.Context, name string) (*SandboxPod, 
 	return &pod, nil
 }
 
-func (k *KubeClient) CreateSandbox(ctx context.Context, manifest any) (*SandboxPod, error) {
-	var pod SandboxPod
+func (k *KubeClient) CreateWorkspace(ctx context.Context, manifest any) (*WorkspacePod, error) {
+	var pod WorkspacePod
 	found, err := k.request(ctx, http.MethodPost, k.path("/api/v1", "pods", ""), manifest, &pod)
 	if err != nil {
 		return nil, err
@@ -131,8 +131,8 @@ func (k *KubeClient) CreateSandbox(ctx context.Context, manifest any) (*SandboxP
 	return &pod, nil
 }
 
-func (k *KubeClient) ListSandboxPods(ctx context.Context, selector string) ([]SandboxPod, error) {
-	return listResource[SandboxPod](ctx, k, k.path("/api/v1", "pods", ""), selector)
+func (k *KubeClient) ListWorkspacePods(ctx context.Context, selector string) ([]WorkspacePod, error) {
+	return listResource[WorkspacePod](ctx, k, k.path("/api/v1", "pods", ""), selector)
 }
 
 func (k *KubeClient) ListLeases(ctx context.Context, selector string) ([]Lease, error) {
@@ -171,7 +171,7 @@ func listResource[T any](ctx context.Context, client *KubeClient, path, selector
 	}
 }
 
-func (k *KubeClient) ClaimSandbox(ctx context.Context, pod *SandboxPod, labels, annotations map[string]string) (*SandboxPod, error) {
+func (k *KubeClient) ClaimWorkspace(ctx context.Context, pod *WorkspacePod, labels, annotations map[string]string) (*WorkspacePod, error) {
 	metadata := map[string]any{}
 	if labels != nil {
 		metadata["labels"] = labels
@@ -179,22 +179,22 @@ func (k *KubeClient) ClaimSandbox(ctx context.Context, pod *SandboxPod, labels, 
 	if annotations != nil {
 		metadata["annotations"] = annotations
 	}
-	return k.patchSandbox(ctx, pod, metadata)
+	return k.patchWorkspace(ctx, pod, metadata)
 }
 
-func (k *KubeClient) RemoveSandboxFinalizer(ctx context.Context, pod *SandboxPod, finalizer string) error {
+func (k *KubeClient) RemoveWorkspaceFinalizer(ctx context.Context, pod *WorkspacePod, finalizer string) error {
 	remaining := slices.DeleteFunc(slices.Clone(pod.Metadata.Finalizers), func(value string) bool { return value == finalizer })
-	_, err := k.patchSandbox(ctx, pod, map[string]any{"finalizers": remaining})
+	_, err := k.patchWorkspace(ctx, pod, map[string]any{"finalizers": remaining})
 	return err
 }
 
-func (k *KubeClient) patchSandbox(ctx context.Context, pod *SandboxPod, metadata map[string]any) (*SandboxPod, error) {
+func (k *KubeClient) patchWorkspace(ctx context.Context, pod *WorkspacePod, metadata map[string]any) (*WorkspacePod, error) {
 	if pod.Metadata.Name == "" || pod.Metadata.UID == "" || pod.Metadata.ResourceVersion == "" {
 		return nil, errors.New("missing Kubernetes Pod identity for update")
 	}
 	metadata["uid"] = pod.Metadata.UID
 	metadata["resourceVersion"] = pod.Metadata.ResourceVersion
-	var updated SandboxPod
+	var updated WorkspacePod
 	found, err := k.requestWithType(ctx, http.MethodPatch, k.path("/api/v1", "pods", pod.Metadata.Name),
 		map[string]any{"metadata": metadata}, &updated, "application/merge-patch+json")
 	if !found || err != nil {
@@ -203,7 +203,7 @@ func (k *KubeClient) patchSandbox(ctx context.Context, pod *SandboxPod, metadata
 	return &updated, nil
 }
 
-func (k *KubeClient) DeleteSandbox(ctx context.Context, pod *SandboxPod, compareVersion bool) error {
+func (k *KubeClient) DeleteWorkspace(ctx context.Context, pod *WorkspacePod, compareVersion bool) error {
 	meta := pod.Metadata.Metadata
 	if meta.Name == "" || meta.UID == "" || (compareVersion && meta.ResourceVersion == "") {
 		return errors.New("missing Kubernetes Pod identity for deletion")
@@ -279,7 +279,7 @@ func (k *KubeClient) Service(ctx context.Context, name string) (Metadata, error)
 	return service.Metadata, nil
 }
 
-func (k *KubeClient) CreateEvent(ctx context.Context, pod *SandboxPod, controller, reason, message, eventType string) error {
+func (k *KubeClient) CreateEvent(ctx context.Context, pod *WorkspacePod, controller, reason, message, eventType string) error {
 	target := map[string]string{"apiVersion": "apps/v1", "kind": "Deployment", "name": controller, "namespace": k.namespace}
 	if pod != nil {
 		target = map[string]string{"apiVersion": "v1", "kind": "Pod", "name": pod.Metadata.Name, "uid": pod.Metadata.UID, "namespace": k.namespace}
@@ -288,7 +288,7 @@ func (k *KubeClient) CreateEvent(ctx context.Context, pod *SandboxPod, controlle
 	event := map[string]any{
 		"apiVersion": "v1", "kind": "Event", "metadata": map[string]string{"generateName": target["name"] + "."},
 		"involvedObject": target, "type": eventType, "reason": reason, "message": message,
-		"firstTimestamp": now, "lastTimestamp": now, "count": 1, "source": map[string]string{"component": "paseo-sandbox-controller"},
+		"firstTimestamp": now, "lastTimestamp": now, "count": 1, "source": map[string]string{"component": "paseo-pool-controller"},
 	}
 	var result json.RawMessage
 	_, err := k.request(ctx, http.MethodPost, k.path("/api/v1", "events", ""), event, &result)

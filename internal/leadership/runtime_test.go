@@ -41,7 +41,7 @@ func TestHandoffWaitsForMutationAndConfirmsNewHolder(t *testing.T) {
 	stamp := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
 	for index, name := range []string{"old", "new"} {
 		set := &ReplicaSet{Metadata: Metadata{Name: "set-" + name, UID: "rs-" + name,
-			Owners:      []Owner{{Name: "gateway", UID: "deployment", Kind: "Deployment", Controller: true}},
+			Owners:      []Owner{{Name: "pool-deployment", UID: "deployment", Kind: "Deployment", Controller: true}},
 			Annotations: map[string]string{revisionAnnotation: strconv.Itoa(index + 1)}}}
 		client.sets[set.Metadata.Name] = set
 		var pod Pod
@@ -55,7 +55,7 @@ func TestHandoffWaitsForMutationAndConfirmsNewHolder(t *testing.T) {
 	var oldPreparations, newPreparations int
 	create := func(name string, count *int) *Runtime {
 		t.Helper()
-		runtime, err := New(Config{Client: client, LeaseName: "gateway", PodName: name, PodUID: "uid-" + name,
+		runtime, err := New(Config{Client: client, LeaseName: "gateway", DeploymentName: "pool-deployment", PodName: name, PodUID: "uid-" + name,
 			PrepareToLead: func() error { *count++; return nil }, Now: func() time.Time { return stamp }})
 		if err != nil {
 			t.Fatal(err)

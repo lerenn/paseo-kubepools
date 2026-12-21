@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/gateway"
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/gateway"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 // Original and Snapshot are immutable authenticated factory inputs. The
@@ -76,8 +76,8 @@ func resolve(ctx context.Context, s Snapshot, source owner) (*selection, error) 
 			return nil, errHeld
 		}
 		route := gateway.WorkspaceKey(a.FrontPrincipal, a.Workspace)
-		component, ok := strings.CutPrefix(gateway.SandboxPath(route, a.Alias), "/v1/sandboxes/")
-		if !ok || podspec.SandboxName(a.Principal, component, o.Service) != o.Sandbox {
+		component, ok := strings.CutPrefix(gateway.WorkspacePath(route, a.Alias), "/v1/sandboxes/")
+		if !ok || podspec.EnrollmentKey(a.Principal, component, o.Service) != o.Sandbox {
 			return nil, errHeld
 		}
 		raw, e := json.Marshal([]any{"parking.enrollment.v1", o.Service, o.Sandbox, a})

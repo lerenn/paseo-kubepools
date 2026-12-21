@@ -13,7 +13,7 @@ export type RepoInfo = {
   git: GitLayout;
 };
 
-// Hardened like every daemon-side Git call: the workspace's repository is writable by sandboxes.
+// Hardened like every daemon-side Git call: the workspace's repository is writable by workspaces.
 const git = (cwd: string, args: string[]) => runSafeGit(cwd, args, { timeoutMs: 10_000 });
 
 // `gitdir: /repo/.git/worktrees/name` -> `/repo/.git`; null when the text is not such a pointer.
@@ -72,7 +72,7 @@ async function inspectRepo(cwd: string): Promise<RepoInfo> {
   } catch (e) {
     if (e instanceof Error && /unexpected format/.test(e.message)) throw e;
   }
-  // Verified against the admin directory's back-pointer: a sandbox can rewrite the .git file.
+  // Verified against the admin directory's back-pointer: a workspace can rewrite the .git file.
   const layout = await gitLayout(root, gitDir);
   await prepareGitProtection({
     root, commonDir: layout.layout === "standalone" ? join(root, ".git") : gitDir ?? "", layout: layout.layout,

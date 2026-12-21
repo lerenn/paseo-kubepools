@@ -1,0 +1,92 @@
+imageRepository: ghcr.io/lerenn/paseo-kubepools
+
+namespace:
+  # Optional expected release namespace. Set the same namespace on Helm or GitOps.
+  name: paseo-kubepools
+  # Set false when the namespace already exists under another manager.
+  create: true
+  labels: {}
+
+gateway:
+  # Pin the current Service name before switching charts on an existing Gateway.
+  serviceName: ""
+  internalTLS:
+    # Bootstrap the dedicated ClusterIssuer from the Gateway release.
+    bootstrap: false
+    clusterResourceNamespace: cert-manager
+  # Operator-managed Secret with tls.crt and tls.key for the gateway hostname.
+  tlsSecretName: ""
+  # Existing client TLS Secret (tls.crt, tls.key, ca.crt); empty uses cert-manager.
+  credentialsSecretName: ""
+  # Optional Secret with extra serving CAs, mounted at /backend-trust.
+  backendTrustSecretName: ""
+  # DNS SAN on the dedicated client certificate. Set the same identity in backend principal grants.
+  clientIdentity: ""
+  # Existing dedicated RWX or RWO claim. Leave empty to let the Gateway chart create a retained RWX claim.
+  stateClaimName: ""
+  stateStorage:
+    # Defaults to <release>-kubepools-gateway-state. Choose a new name when migrating an existing claim.
+    claimName: ""
+    # Required for chart-managed state. Select a StorageClass that supports ReadWriteMany.
+    storageClassName: ""
+    size: 1Gi
+  # Set for an external claim when rendering offline. Live Helm also checks the actual claim.
+  stateAccessMode: ""
+  # Set to zero before staging an offline state copy.
+  replicas: 1
+  # Recreate with Lease leadership is reserved for the one-time maintenance bootstrap.
+  rollingUpdate:
+    enabled: true
+    bootstrap: false
+  # Leave a one-minute kubelet termination margin after the application drain deadline.
+  drainGraceMs: null
+  # The install helper generates this map from controllers in the shared installation values.
+  # For a direct Gateway install, set one route per controller with its HTTPS origin (url).
+  # The key defaults to the public alias and controller pool ID. Optional overrides:
+  # alias, pool, privileged (default false), caFile, and clusterDisplayName.
+  backends: {}
+  # gateway principal -> {tokenSha256, pools: [public aliases], backendPrincipals: {backend ID: controller principal name}}
+  principals: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# Define at least one backend under `controllers` in config/installation-values.example.yaml.
+# Each controller is a separate Helm release and exposes one execution pool.
+# See docs/setup.md#install-controllers for the installation steps.
+
+controller:
+  # Default Service, Lease, owner and Deployment name is <release>-pool-controller.
+  # For migration, follow docs/naming.md before switching the Service.
+  suspended: false
+  requireOwner: false
+  serviceName: ""
+  deploymentName: ""
+  # Only for a planned rollback to a version that cannot read workspace- names.
+  legacyWorkspaceNames: false
+  # Local parking is opt-in. Enroll individual IDs separately at the Gateway.
+  manualParking:
+    enabled: false
+  # Normal upgrades require RWX or colocated RWO session storage.
+  # Recreate with Lease leadership is reserved for the one-time maintenance bootstrap.
+  rollingUpdate:
+    enabled: true
+    bootstrap: false
+    # Explicitly approve one audited runtime transition for overlapping warm standbys.
+    # Use {from: "<previous revision>", to: "<target revision>"} with the
+    # PASEO_SANDBOX_POD_REVISION hashes rendered for the two releases.
+    warmCompatibility: null
+  drainGraceMs: null
+  # Optional cutoff after a healthy successor takes leadership. Keep drainGraceMs longer.
+  drainDeadlineMs: null
+
+# Use a dedicated private issuer restricted to this installation. Set issuerName on all releases
+# for cert-manager-managed leaf certificates, or provide existing Secrets below.
+internalTLS:
+  issuerName: ""
+
+# Opt-in claims keyed by name. Reference them through the existing claimName values.
+persistentVolumeClaims: {}

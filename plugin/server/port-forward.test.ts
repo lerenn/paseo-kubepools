@@ -63,7 +63,7 @@ test("workspace forwards isolate identical pod ports, survive replacement, and c
   gateway.listen(0, "127.0.0.1");
   try {
     await once(gateway, "listening");
-    const resolveRoute = async () => ({ controllerUrl: `https://127.0.0.1:${(gateway.address() as AddressInfo).port}`, tokenFile, caFile, profile: "standard" });
+    const resolveRoute = async () => ({ controllerUrl: `https://127.0.0.1:${(gateway.address() as AddressInfo).port}`, tokenFile, caFile, pool: "standard" });
     const [[first, extra], [second]] = await Promise.all([
       manager.configure("team/first", [{ podPort: 3000 }, { podPort: 8080 }], resolveRoute),
       manager.configure("second", [{ podPort: 3000 }], resolveRoute),

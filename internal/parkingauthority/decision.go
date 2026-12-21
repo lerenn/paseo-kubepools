@@ -6,7 +6,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 // Projection is private. The decision digest commits to the original

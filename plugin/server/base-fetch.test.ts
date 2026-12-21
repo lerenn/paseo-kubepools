@@ -218,7 +218,7 @@ test("a remote URL changed after it was first seen, or rewritten with url.*, is 
     const logs: string[] = [];
     await createBaseFetcher({ urlFile, log: (m: string) => logs.push(m) }).tick([target]);
     assert.equal(logs.length, 0, logs.join("\n"));
-    // A sandbox points the remote at another local repository.
+    // A workspace points the remote at another local repository.
     const other = join(f.root, "other.git");
     execFileSync("git", ["init", "-q", "--bare", other]);
     run(f.repo, "remote", "set-url", "origin", other);

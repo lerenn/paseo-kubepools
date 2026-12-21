@@ -11,22 +11,27 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
-func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
+func TestGatewayPodInventoryScopesBackendPools(t *testing.T) {
+	for _, prefix := range []string{"workspace-", "sbx-"} {
+		t.Run(prefix, func(t *testing.T) { checkPodInventory(t, prefix) })
+	}
+}
+func checkPodInventory(t *testing.T, prefix string) {
 	token := strings.Repeat("X", 43)
 	hash := sha256.Sum256([]byte(token))
 	unprivileged := false
 	policy, err := NewPolicy(Config{
 		Backends: map[string]BackendConfig{"standard": {URL: "https://standard.test"}, "offline": {URL: "https://offline.test"}},
-		Profiles: map[string]ProfileConfig{
-			"standard":  {Backend: "standard", Profile: "pod", Privileged: &unprivileged},
-			"alternate": {Backend: "offline", Profile: "alt", Privileged: &unprivileged},
-			"hidden":    {Backend: "standard", Profile: "hidden", Privileged: &unprivileged},
+		Pools: map[string]PoolConfig{
+			"standard":  {Backend: "standard", Pool: "pod", Privileged: &unprivileged},
+			"alternate": {Backend: "offline", Pool: "alt", Privileged: &unprivileged},
+			"hidden":    {Backend: "standard", Pool: "hidden", Privileged: &unprivileged},
 		},
 		Principals: map[string]PrincipalConfig{"daemon": {
-			TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"standard", "alternate"},
+			TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"standard", "alternate"},
 			BackendPrincipals: map[string]string{"standard": "agent", "offline": "unused"},
 		}},
 	})
@@ -48,7 +53,7 @@ func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	slot := func(key string) string {
-		return podspec.SandboxName(route.Principal, strings.TrimPrefix(SandboxPath(key, route.Alias), "/v1/sandboxes/"), "instance")
+		return prefix + strings.TrimPrefix(podspec.WorkspaceName(route.Principal, strings.TrimPrefix(WorkspacePath(key, route.Alias), "/v1/sandboxes/"), "instance"), "workspace-")
 	}
 	upstream := backendFunc(func(_ context.Context, route Route, method, path string, _ io.Reader, _ string) (*http.Response, error) {
 		if method != http.MethodGet || path != "/v1/pods" {

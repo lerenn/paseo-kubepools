@@ -1,17 +1,17 @@
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { SandboxScreen } from "./client/screen.js";
+import { KubePoolsScreen } from "./client/screen.js";
 import { ExecutionField } from "./client/execution.js";
 
-import { kubernetesIcon, SandboxWorkspaceBadge } from "./client/workspace-badge.js";
+import { kubernetesIcon, PoolWorkspaceBadge } from "./client/workspace-badge.js";
 
-const sandboxTitle = "Kubernetes Sandboxes";
+const productTitle = "KubePools";
 
 function Sidebar(props: PluginSidebarItemProps) {
   return (
     <SidebarRow
       icon="Boxes"
-      label={sandboxTitle}
+      label={productTitle}
       active={props.currentScreen?.screenId === "sandbox"}
       onPress={() => props.openScreen({ screenId: "sandbox" })}
     />
@@ -20,10 +20,10 @@ function Sidebar(props: PluginSidebarItemProps) {
 
 export default function contribute(client: PluginClientContext) {
   const execution = client.addNewWorkspaceItem({ id: "execution", Component: ExecutionField });
-  const screen = client.addScreen({ id: "sandbox", title: sandboxTitle, Component: SandboxScreen });
-  const sidebar = client.addSidebarHeaderItem({ id: "sandbox", title: sandboxTitle, Component: Sidebar });
+  const screen = client.addScreen({ id: "sandbox", title: productTitle, Component: KubePoolsScreen });
+  const sidebar = client.addSidebarHeaderItem({ id: "sandbox", title: productTitle, Component: Sidebar });
   const badge = client.addWorkspaceRowBadgeItem({
-    id: "sandbox-profile", title: "Kubernetes profile", icon: kubernetesIcon, Component: SandboxWorkspaceBadge,
+    id: "sandbox-profile", title: "Pool", icon: kubernetesIcon, Component: PoolWorkspaceBadge,
   });
   return () => {
     badge();

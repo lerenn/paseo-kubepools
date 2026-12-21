@@ -4,10 +4,10 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { providerFiles } from "./provider-files.js";
 
-// Sandboxes never mount the daemon's provider files directly. The plugin keeps a mirror of them under
+// Workspaces never mount the daemon's provider files directly. The plugin keeps a mirror of them under
 // the daemon's home, on the same shared-home volume, and the chart mounts each mirror file read-only
-// into the sandbox's main container. The daemon stays the only process that refreshes credentials:
-// mapped files lose their refresh tokens, so a sandbox can use the current access token but can never
+// into the workspace's main container. The daemon stays the only process that refreshes credentials:
+// mapped files lose their refresh tokens, so a workspace can use the current access token but can never
 // rotate the shared refresh token and revoke the daemon's credentials.
 export const mirrorRoot = ".paseo-sandbox/credentials";
 
@@ -56,11 +56,11 @@ export function mirrorContent(file: string, source: Buffer, log: (message: strin
   if (!redact) return source;
   let parsed: unknown;
   try { parsed = JSON.parse(source.toString("utf8")); } catch {
-    log(`Kubernetes Sandbox did not mirror ${file}: it is not valid JSON, and a mapped credentials file is never copied with its refresh token.`);
+    log(`KubePools did not mirror ${file}: it is not valid JSON, and a mapped credentials file is never copied with its refresh token.`);
     return undefined;
   }
   if (!isObject(parsed)) {
-    log(`Kubernetes Sandbox did not mirror ${file}: expected a JSON object.`);
+    log(`KubePools did not mirror ${file}: expected a JSON object.`);
     return undefined;
   }
   return Buffer.from(JSON.stringify(redact(parsed)));
@@ -82,7 +82,7 @@ async function mirrorDirectory(home: string, file: string) {
   }
 }
 
-// A logged-out file for a mapped provider whose daemon file is gone, so sandboxes stop using it.
+// A logged-out file for a mapped provider whose daemon file is gone, so workspaces stop using it.
 const loggedOut = Buffer.from("{}");
 const codexMcpCredentials = ".codex/.credentials.json";
 
@@ -107,20 +107,20 @@ async function mirrorFile(home: string, file: string, log: (message: string) => 
   await mirrorDirectory(home, file);
   const existing = await entry(target);
   if (existing?.isSymbolicLink()) {
-    log(`Kubernetes Sandbox did not mirror ${file}: ${target} is a symlink.`);
+    log(`KubePools did not mirror ${file}: ${target} is a symlink.`);
     return { file, state: "refused" };
   }
   if (existing?.isDirectory()) {
     // kubelet creates a directory for a missing subPath. Replace that empty placeholder.
     if ((await readdir(target)).length) {
-      log(`Kubernetes Sandbox did not mirror ${file}: ${target} is a non-empty directory.`);
+      log(`KubePools did not mirror ${file}: ${target} is a non-empty directory.`);
       return { file, state: "refused" };
     }
     await rmdir(target);
   } else if (existing?.isFile() && content.equals(await readFile(target))) {
     return { file, state: "unchanged" };
   }
-  // In place, so the inode that running sandboxes have mounted stays the same, and in one write.
+  // In place, so the inode that running workspaces have mounted stays the same, and in one write.
   const handle = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
     file === codexMcpCredentials ? 0o600 : (sourceEntry?.mode ?? 0o600) & 0o777);
   try {
@@ -143,7 +143,7 @@ export function syncCredentialMirror(home = homedir(), log: (message: string) =>
       try {
         results.push(await mirrorFile(root, file, log));
       } catch (error) {
-        log(`Kubernetes Sandbox could not mirror ${file}: ${error instanceof Error ? error.message : String(error)}`);
+        log(`KubePools could not mirror ${file}: ${error instanceof Error ? error.message : String(error)}`);
         results.push({ file, state: "refused" });
       }
     }

@@ -14,7 +14,7 @@ COPY --from=build /out/gateway /paseo-gateway
 COPY --from=build /out/mcp-relay /paseo-mcp-relay
 COPY --from=build /out/session-bootstrap /paseo-session-bootstrap
 COPY --from=build /out/retire-fenced /paseo-retire-fenced
-COPY charts/paseo-sandboxes/files/docker-sidecar.json /charts/paseo-sandboxes/files/docker-sidecar.json
-COPY charts/paseo-sandboxes/files/mcp-relay.json /charts/paseo-sandboxes/files/mcp-relay.json
+COPY charts/paseo-kubepools/files/docker-sidecar.json /charts/paseo-kubepools/files/docker-sidecar.json
+COPY charts/paseo-kubepools/files/mcp-relay.json /charts/paseo-kubepools/files/mcp-relay.json
 USER 1000:1000
 ENTRYPOINT ["/paseo-controller"]

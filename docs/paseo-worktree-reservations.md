@@ -1,10 +1,10 @@
 # Proposal: native worktree reservations for Paseo worktree managers
 
-Status: proposal for upstream Paseo. Once Paseo ships this API, the Kubernetes Sandbox plugin can stop parking Git metadata.
+Status: proposal for upstream Paseo. Once Paseo ships this API, the KubePools plugin can stop parking Git metadata.
 
 ## Problem
 
-A warm sandbox pod has to mount a workspace's checkout at its final absolute path before any workspace exists. On Kubernetes, the worktree `subPath` and the admission policy are fixed when the pod is created. That means the checkout's path and directory inode must not change between pod creation and the moment Paseo adopts the worktree.
+A warm workspace pod has to mount a workspace's checkout at its final absolute path before any workspace exists. On Kubernetes, the worktree `subPath` and the admission policy are fixed when the pod is created. That means the checkout's path and directory inode must not change between pod creation and the moment Paseo adopts the worktree.
 
 Paseo 0.18 has two limits here:
 

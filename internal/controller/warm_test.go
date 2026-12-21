@@ -9,19 +9,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
 type claimLookup struct {
 	warmClient
 	standbyErr, recheckErr error
-	assigned               *leadership.SandboxPod
-	standbys               []leadership.SandboxPod
+	assigned               *leadership.WorkspacePod
+	standbys               []leadership.WorkspacePod
 	selectors              []string
 }
 
-func (l *claimLookup) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
+func (l *claimLookup) ListWorkspacePods(_ context.Context, selector string) ([]leadership.WorkspacePod, error) {
 	l.selectors = append(l.selectors, selector)
 	switch len(l.selectors) {
 	case 1:
@@ -30,7 +30,7 @@ func (l *claimLookup) ListSandboxPods(_ context.Context, selector string) ([]lea
 		return l.standbys, l.standbyErr
 	case 3:
 		if l.assigned != nil {
-			return []leadership.SandboxPod{*l.assigned}, nil
+			return []leadership.WorkspacePod{*l.assigned}, nil
 		}
 		return nil, l.recheckErr
 	default:
@@ -39,10 +39,10 @@ func (l *claimLookup) ListSandboxPods(_ context.Context, selector string) ([]lea
 }
 
 func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
-	const principal, profile, workspace = "person", "standard", "workspace"
+	const principal, pool, workspace = "person", "standard", "workspace"
 	standbyError := errors.New("standby list unavailable")
 	recheckError := errors.New("assignment recheck unavailable")
-	owned := &leadership.SandboxPod{}
+	owned := &leadership.WorkspacePod{}
 	owned.Metadata.Name = "warm-pod"
 	owned.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
 	owned.Metadata.Labels = map[string]string{
@@ -50,7 +50,7 @@ func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name       string
-		assignment *leadership.SandboxPod
+		assignment *leadership.WorkspacePod
 		err        error
 		cold       string
 	}{
@@ -61,9 +61,9 @@ func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lookup := &claimLookup{assigned: tc.assignment, standbyErr: standbyError, recheckErr: tc.err}
 			controller := &Controller{writers: writerManager{serviceName: "service", serviceUID: "owner"}}
-			pool := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
-			pool.set(&warmInventory{principal: principal, name: profile, until: time.Now().Add(time.Minute)})
-			pod, cold, _, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile}, controllerProfile{}, workspace, podManifest{}, "")
+			standbys := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
+			standbys.set(&warmInventory{principal: principal, name: pool, until: time.Now().Add(time.Minute)})
+			pod, cold, _, err := standbys.claim(context.Background(), Request{Principal: principal, Pool: pool}, controllerPool{}, workspace, podManifest{}, "")
 			if !errors.Is(err, tc.err) || cold != tc.cold {
 				t.Fatalf("claim = %+v, %q, %v; want %q and %v", pod, cold, err, tc.cold, tc.err)
 			}
@@ -72,7 +72,7 @@ func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
 			}
 			if len(lookup.selectors) != 3 ||
 				!strings.Contains(lookup.selectors[0], assignmentLabel+"="+workspace) ||
-				!strings.Contains(lookup.selectors[1], poolLabel+"="+profile) ||
+				!strings.Contains(lookup.selectors[1], poolLabel+"="+pool) ||
 				lookup.selectors[2] != lookup.selectors[0] {
 				t.Fatalf("assignment was not rechecked after standby lookup failed: %v", lookup.selectors)
 			}
@@ -82,18 +82,18 @@ func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
 
 type standbyLookup struct {
 	warmClient
-	pod    leadership.SandboxPod
+	pod    leadership.WorkspacePod
 	claims int
 }
 
-func (l *standbyLookup) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
+func (l *standbyLookup) ListWorkspacePods(_ context.Context, selector string) ([]leadership.WorkspacePod, error) {
 	if strings.Contains(selector, poolLabel+"=") {
-		return []leadership.SandboxPod{l.pod}, nil
+		return []leadership.WorkspacePod{l.pod}, nil
 	}
 	return nil, nil
 }
 
-func (l *standbyLookup) ClaimSandbox(_ context.Context, pod *leadership.SandboxPod, labels, annotations map[string]string) (*leadership.SandboxPod, error) {
+func (l *standbyLookup) ClaimWorkspace(_ context.Context, pod *leadership.WorkspacePod, labels, annotations map[string]string) (*leadership.WorkspacePod, error) {
 	l.claims++
 	for name, value := range labels {
 		pod.Metadata.Labels[name] = value
@@ -105,7 +105,7 @@ func (l *standbyLookup) ClaimSandbox(_ context.Context, pod *leadership.SandboxP
 }
 
 func TestWarmClaimRequiresReadyPodAndMatchingPublishedSubmoduleMounts(t *testing.T) {
-	const principal, profile, workspace, id = "person", "standard", "workspace", "prepared"
+	const principal, pool, workspace, id = "person", "standard", "workspace", "prepared"
 	submodules := make([]string, 46)
 	for i := range submodules {
 		submodules[i] = fmt.Sprintf("module%02d:admin%02d", i, i)
@@ -139,22 +139,22 @@ func TestWarmClaimRequiresReadyPodAndMatchingPublishedSubmoduleMounts(t *testing
 				}
 			}
 			controller := &Controller{writers: writerManager{serviceName: "service", serviceUID: "owner"}}
-			pool := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
-			inventory := &warmInventory{principal: principal, name: profile, until: time.Now().Add(time.Minute),
+			standbys := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
+			inventory := &warmInventory{principal: principal, name: pool, until: time.Now().Add(time.Minute),
 				reservations: []reservation{{id: id, staged: manifest(tc.staged)}}}
-			pool.set(inventory)
+			standbys.set(inventory)
 			lookup.pod.Metadata.Annotations = manifest(tc.actual).annotations
-			revision, _, _ := pool.revision(inventory, "")
+			revision, _, _ := standbys.revision(inventory, "")
 			lookup.pod.Metadata.Annotations[poolRevision] = revision
 			identity := lifecycle.Identity{WorkspaceKey: lifecycle.WorkspaceKey(workspace), LaunchID: "8aa49f2f-5cd9-4c30-94c8-eebcb0228482"}
-			pod, cold, outcome, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile, Identity: identity},
-				controllerProfile{}, workspace, manifest(tc.want), "")
+			pod, cold, outcome, err := standbys.claim(context.Background(), Request{Principal: principal, Pool: pool, Identity: identity},
+				controllerPool{}, workspace, manifest(tc.want), "")
 			if pod != nil {
 				persisted, err := json.Marshal(pod)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var loaded leadership.SandboxPod
+				var loaded leadership.WorkspacePod
 				if err := json.Unmarshal(persisted, &loaded); err != nil {
 					t.Fatal(err)
 				}
@@ -171,7 +171,7 @@ func TestWarmClaimRequiresReadyPodAndMatchingPublishedSubmoduleMounts(t *testing
 }
 
 func TestWarmMissSeparatesCapacityAndMountCompatibility(t *testing.T) {
-	const principal, profile, workspace, reservationName = "person", "standard", "workspace", "reservation"
+	const principal, pool, workspace, reservationName = "person", "standard", "workspace", "reservation"
 	desired := podManifest{annotations: map[string]string{
 		worktreeAnnotation: "/worktrees/current", repositoryAnnotation: "/repo/.git",
 		gitLayoutAnnotation: "linked", gitAdminAnnotation: "worktrees/current",
@@ -190,7 +190,7 @@ func TestWarmMissSeparatesCapacityAndMountCompatibility(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lookup := &claimLookup{}
 			if tc.standby {
-				pod := leadership.SandboxPod{}
+				pod := leadership.WorkspacePod{}
 				pod.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
 				pod.Metadata.Labels = map[string]string{
 					managedLabel: managedBy, instanceLabel: "service", principalLabel: principal, reservationLabel: reservationName,
@@ -203,16 +203,16 @@ func TestWarmMissSeparatesCapacityAndMountCompatibility(t *testing.T) {
 				if tc.otherPath {
 					pod.Metadata.Annotations[worktreeAnnotation] = "/worktrees/other"
 				}
-				lookup.standbys = []leadership.SandboxPod{pod}
+				lookup.standbys = []leadership.WorkspacePod{pod}
 			}
 			controller := &Controller{
 				writers: writerManager{serviceName: "service", serviceUID: "owner"},
 			}
-			pool := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
-			pool.set(&warmInventory{principal: principal, name: profile, until: time.Now().Add(time.Minute),
+			standbys := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
+			standbys.set(&warmInventory{principal: principal, name: pool, until: time.Now().Add(time.Minute),
 				reservations: []reservation{{id: reservationName}}})
-			_, _, outcome, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile},
-				controllerProfile{}, workspace, desired, "")
+			_, _, outcome, err := standbys.claim(context.Background(), Request{Principal: principal, Pool: pool},
+				controllerPool{}, workspace, desired, "")
 			if err != nil || outcome != tc.outcome {
 				t.Fatalf("outcome = %q, err = %v; want %q", outcome, err, tc.outcome)
 			}
@@ -221,14 +221,14 @@ func TestWarmMissSeparatesCapacityAndMountCompatibility(t *testing.T) {
 }
 
 type rotationClient struct {
-	pods      map[string]leadership.SandboxPod
+	pods      map[string]leadership.WorkspacePod
 	created   int
 	deleted   []string
 	createErr error
 }
 
-func (f *rotationClient) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
-	var pods []leadership.SandboxPod
+func (f *rotationClient) ListWorkspacePods(_ context.Context, selector string) ([]leadership.WorkspacePod, error) {
+	var pods []leadership.WorkspacePod
 	for _, pod := range f.pods {
 		if _, workspace, assignmentLookup := strings.Cut(selector, assignmentLabel+"="); assignmentLookup &&
 			pod.Metadata.Labels[assignmentLabel] != workspace {
@@ -239,7 +239,7 @@ func (f *rotationClient) ListSandboxPods(_ context.Context, selector string) ([]
 	return pods, nil
 }
 
-func (f *rotationClient) ClaimSandbox(_ context.Context, pod *leadership.SandboxPod, labels, _ map[string]string) (*leadership.SandboxPod, error) {
+func (f *rotationClient) ClaimWorkspace(_ context.Context, pod *leadership.WorkspacePod, labels, _ map[string]string) (*leadership.WorkspacePod, error) {
 	current := f.pods[pod.Metadata.Name]
 	if current.Metadata.DeletionTimestamp != nil || current.Metadata.Labels[assignmentLabel] != "" {
 		return nil, leadership.ErrConflict
@@ -249,7 +249,7 @@ func (f *rotationClient) ClaimSandbox(_ context.Context, pod *leadership.Sandbox
 	return &current, nil
 }
 
-func (f *rotationClient) DeleteSandbox(_ context.Context, pod *leadership.SandboxPod, compareVersion bool) error {
+func (f *rotationClient) DeleteWorkspace(_ context.Context, pod *leadership.WorkspacePod, compareVersion bool) error {
 	current := f.pods[pod.Metadata.Name]
 	if !compareVersion || current.Metadata.Labels[assignmentLabel] != "" {
 		return leadership.ErrConflict
@@ -267,8 +267,8 @@ func rotationManifest(name, _ string, request map[string]json.RawMessage, _ []mo
 	}}, nil
 }
 
-func rotationPod(manifest podManifest, id string, ready bool) leadership.SandboxPod {
-	var pod leadership.SandboxPod
+func rotationPod(manifest podManifest, id string, ready bool) leadership.WorkspacePod {
+	var pod leadership.WorkspacePod
 	pod.Metadata.Name = manifest.name
 	pod.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
 	pod.Metadata.Annotations = manifest.annotations
@@ -291,10 +291,10 @@ func rotationFixture(t *testing.T, target int, entries ...string) (*warmPool, *w
 		releaseRevision:      strings.Repeat("b", 64),
 		warmPreviousRevision: strings.Repeat("a", 64),
 	}
-	f := &rotationClient{pods: map[string]leadership.SandboxPod{}}
+	f := &rotationClient{pods: map[string]leadership.WorkspacePod{}}
 	w := &warmPool{client: f, controller: c, inventory: map[string]*warmInventory{},
-		report: func(*leadership.SandboxPod, string, string) {},
-		create: func(_ context.Context, manifest podManifest) (*leadership.SandboxPod, error) {
+		report: func(*leadership.WorkspacePod, string, string) {},
+		create: func(_ context.Context, manifest podManifest) (*leadership.WorkspacePod, error) {
 			if f.createErr != nil {
 				return nil, f.createErr
 			}
@@ -306,7 +306,7 @@ func rotationFixture(t *testing.T, target int, entries ...string) (*warmPool, *w
 	}
 	current := &warmInventory{
 		principal: "person", name: "standard", target: target, until: time.Now().Add(time.Minute),
-		profile:   controllerProfile{build: rotationManifest, warmCount: 8},
+		pool:      controllerPool{build: rotationManifest, warmCount: 8},
 		discarded: map[string]warmProblem{}, replaced: map[string]warmProblem{}, retries: map[string]warmRetry{},
 	}
 	for _, id := range entries {
@@ -391,13 +391,13 @@ func TestWarmRevisionSurgeBackoffAndClaimTakesPriority(t *testing.T) {
 		}
 	}
 	type result struct {
-		pod *leadership.SandboxPod
+		pod *leadership.WorkspacePod
 		err error
 	}
 	results := make(chan result, 2)
 	for _, workspace := range []string{"a", "b"} {
 		go func() {
-			pod, _, _, err := w.claim(context.Background(), Request{Principal: "person", Profile: "standard"}, current.profile, workspace, current.reservations[1].staged, "")
+			pod, _, _, err := w.claim(context.Background(), Request{Principal: "person", Pool: "standard"}, current.pool, workspace, current.reservations[1].staged, "")
 			results <- result{pod, err}
 		}()
 	}
@@ -456,7 +456,7 @@ func TestWarmUnsafeStandbyCannotBridgeRollout(t *testing.T) {
 	}{
 		{name: "unapproved revision", annotation: "paseo.dev/rev-shape", reason: "revision-mismatch"},
 		{name: "revoked credentials", annotation: "paseo.dev/rev-credentials", reason: "revision-mismatch"},
-		{name: "changed profile policy", annotation: "paseo.dev/rev-profile", reason: "revision-mismatch"},
+		{name: "changed pool policy", annotation: "paseo.dev/rev-profile", reason: "revision-mismatch"},
 		{name: "changed optional mount", annotation: "paseo.dev/rev-mounts", reason: "revision-mismatch"},
 		{name: "changed checkout mount", annotation: submodulesAnnotation, reason: "checkout-mismatch"},
 		{name: "missing reservation", missing: true, reason: "reservation-gone"},
@@ -470,12 +470,12 @@ func TestWarmUnsafeStandbyCannotBridgeRollout(t *testing.T) {
 			} else {
 				f.pods["one-old"].Metadata.Annotations[tc.annotation] = "changed"
 			}
-			pod, _, _, err := w.claim(context.Background(), Request{Principal: "person", Profile: "standard"}, current.profile, "a", entry.staged, "")
+			pod, _, _, err := w.claim(context.Background(), Request{Principal: "person", Pool: "standard"}, current.pool, "a", entry.staged, "")
 			if err != nil || pod != nil {
 				t.Fatalf("unsafe claim = %v, %v", pod, err)
 			}
 			var reason string
-			w.report = func(_ *leadership.SandboxPod, got, _ string) { reason = got }
+			w.report = func(_ *leadership.WorkspacePod, got, _ string) { reason = got }
 			rotationReconcile(t, w, current)
 			if reason != tc.reason || len(f.deleted) != 1 {
 				t.Fatalf("deletions %v for %q, want %q", f.deleted, reason, tc.reason)
@@ -489,8 +489,8 @@ func TestWarmClaimCanTakeLastCompatibleStandbyDuringRotation(t *testing.T) {
 	entry := current.reservations[0]
 	rotationSeed(w, current, f, entry, true, true)
 	rotationReconcile(t, w, current)
-	call := Request{Principal: "person", Profile: "standard"}
-	claimed, _, _, err := w.claim(context.Background(), call, current.profile, "first", entry.staged, "")
+	call := Request{Principal: "person", Pool: "standard"}
+	claimed, _, _, err := w.claim(context.Background(), call, current.pool, "first", entry.staged, "")
 	if err != nil || claimed == nil || claimed.Metadata.Name != "one-old" {
 		t.Fatalf("last Ready standby did not serve claim: %v, %v", claimed, err)
 	}
@@ -500,7 +500,7 @@ func TestWarmClaimCanTakeLastCompatibleStandbyDuringRotation(t *testing.T) {
 			f.pods[name] = pod
 		}
 	}
-	duplicate, _, _, err := w.claim(context.Background(), call, current.profile, "second", entry.staged, "")
+	duplicate, _, _, err := w.claim(context.Background(), call, current.pool, "second", entry.staged, "")
 	if err != nil || duplicate != nil {
 		t.Fatalf("replacement must not reuse the assigned checkout: %v, %v", duplicate, err)
 	}
@@ -527,8 +527,8 @@ func TestWarmReconcilePreservesReadyPodDuringClaim(t *testing.T) {
 	if states := rotationReconcile(t, w, current); states["one"] != "ready" || len(f.deleted) != 0 || f.created != 0 {
 		t.Fatalf("in-flight claim disturbed standby: states %v, deleted %v, created %d", states, f.deleted, f.created)
 	}
-	call := Request{Principal: "person", Profile: "standard"}
-	claimed, _, _, err := w.claim(context.Background(), call, current.profile, "workspace", entry.staged, "")
+	call := Request{Principal: "person", Pool: "standard"}
+	claimed, _, _, err := w.claim(context.Background(), call, current.pool, "workspace", entry.staged, "")
 	if err != nil || claimed == nil || claimed.Metadata.UID != standby.Metadata.UID {
 		t.Fatalf("claim did not reuse Ready pod %q: %v, %v", standby.Metadata.UID, claimed, err)
 	}
@@ -550,7 +550,7 @@ func TestWarmReconcileRemovesUnassignedPodWhenClaimHoldEnds(t *testing.T) {
 	}
 
 	var reason string
-	w.report = func(_ *leadership.SandboxPod, got, _ string) { reason = got }
+	w.report = func(_ *leadership.WorkspacePod, got, _ string) { reason = got }
 	current.reservations = nil
 	rotationReconcile(t, w, current)
 	if len(f.deleted) != 1 || f.deleted[0] != "one" || reason != "reservation-gone" {
@@ -564,8 +564,8 @@ func TestWarmInventoryRefreshDelayDoesNotRecreateStandby(t *testing.T) {
 	rotationSeed(w, current, f, entry, false, true)
 	current.until = time.Now().Add(-time.Second)
 	rotationReconcile(t, w, current)
-	call := Request{Principal: current.principal, Profile: current.name}
-	pod, _, outcome, err := w.claim(context.Background(), call, current.profile, "workspace", entry.staged, "")
+	call := Request{Principal: current.principal, Pool: current.name}
+	pod, _, outcome, err := w.claim(context.Background(), call, current.pool, "workspace", entry.staged, "")
 	if err != nil || pod != nil || outcome != "unavailable" || len(f.deleted) != 0 || f.created != 0 {
 		t.Fatalf("expired inventory changed or assigned its standby: outcome %q, pod %v, error %v, deleted %v, created %d", outcome, pod, err, f.deleted, f.created)
 	}

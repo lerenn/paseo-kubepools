@@ -6,8 +6,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
 type replacementItem struct {
@@ -89,7 +89,7 @@ func (q *replacementQueue) handoff() (*replacementItem, error) {
 		return nil, err
 	}
 	if item.Workspace == "" || item.PodName == "" || item.PodUID == "" {
-		return nil, errors.New("invalid sandbox replacement handoff")
+		return nil, errors.New("invalid workspace replacement handoff")
 	}
 	return &item, nil
 }
@@ -182,7 +182,7 @@ func (q *replacementQueue) next(workspace string, eligible func(replacementItem)
 	return nil
 }
 
-func handoffComplete(item replacementItem, current *leadership.SandboxPod, boundPod func(string) (string, error)) (bool, error) {
+func handoffComplete(item replacementItem, current *leadership.WorkspacePod, boundPod func(string) (string, error)) (bool, error) {
 	if current != nil && current.Metadata.UID == item.PodUID {
 		return false, nil
 	}

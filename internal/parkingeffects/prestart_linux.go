@@ -4,7 +4,7 @@ package parkingeffects
 
 import (
 	"context"
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
 )
 
 // PreStart is a passive authenticated observation before release. It does

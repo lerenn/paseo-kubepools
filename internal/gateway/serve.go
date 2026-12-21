@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/tlsfiles"
+	"github.com/lerenn/paseo-kubepools/internal/tlsfiles"
 )
 
 func ValidateUpstream(cfg Config, directory string) error {

@@ -2,13 +2,13 @@ import { readFileSync } from "node:fs";
 import { connect } from "node:http2";
 import { createServer, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { compatibleSandboxApi, initialSandboxApi, maxPortForwards, sandboxApiHeader } from "../shared/contracts.js";
+import { compatibleWorkspaceApi, initialWorkspaceApi, maxPortForwards, workspaceApiHeader } from "../shared/contracts.js";
 import type { Connection } from "../shared/settings.js";
 
 export const forwardHost = "127.0.0.1";
 type RequestedPort = { podPort: number; hostPort?: number };
 type Mapping = { host: typeof forwardHost; podPort: number; hostPort: number };
-type Route = Connection & { profile?: string; privileged?: boolean };
+type Route = Connection & { pool?: string; privileged?: boolean };
 type ResolveRoute = () => Promise<Route>;
 type Listener = { mapping: Mapping; close(): Promise<void>; activate(): void };
 
@@ -40,16 +40,16 @@ function tunnel(socket: Socket, route: Route, workspaceId: string, port: number,
       ":method": "POST",
       ":path": `/v1/gateway/sandboxes/${encodeURIComponent(workspaceId)}/port-forward/${port}`,
       authorization: `Bearer ${token}`,
-      [sandboxApiHeader]: String(initialSandboxApi),
+      [workspaceApiHeader]: String(initialWorkspaceApi),
       "content-type": "application/octet-stream",
-      ...(route.profile && { "x-paseo-sandbox-profile": route.profile }),
+      ...(route.pool && { "x-paseo-sandbox-profile": route.pool }),
       ...(route.privileged !== undefined && { "x-paseo-sandbox-privileged": String(route.privileged) }),
     });
     stream.on("error", finish);
     stream.once("close", finish);
     stream.once("response", (headers) => {
       const status = headers[":status"];
-      if (status !== 200 || !compatibleSandboxApi(headers[sandboxApiHeader])) {
+      if (status !== 200 || !compatibleWorkspaceApi(headers[workspaceApiHeader])) {
         retry = status === 409 || status === 502 || status === 503 || status === 504;
         finish();
         return;
@@ -135,7 +135,7 @@ export function createPortForwards() {
   }
 
   async function configure(workspaceId: string, ports: RequestedPort[], resolveRoute: ResolveRoute): Promise<Mapping[]> {
-    if (closed) throw new Error("Kubernetes Sandbox is shutting down.");
+    if (closed) throw new Error("KubePools is shutting down.");
     const workspace = workspaces.get(workspaceId) ?? { listeners: new Map<number, Listener>(), staged: new Set<Promise<Listener>>(), configuring: false };
     if (workspace.configuring) throw new Error("Port forwarding is already being configured for this workspace.");
     workspace.configuring = true;

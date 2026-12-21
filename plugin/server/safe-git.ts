@@ -4,9 +4,9 @@ import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-// Git run by the daemon in repositories a sandbox can write.
+// Git run by the daemon in repositories a workspace can write.
 //
-// A sandbox pod can write the repository's Git directory, so it can plant configuration that makes
+// A workspace pod can write the repository's Git directory, so it can plant configuration that makes
 // the daemon's Git execute commands or leak credentials: hooks (files or `hook.*` config),
 // fsmonitor, credential helpers, SSH/askpass/proxy commands, filter, merge, diff and LFS programs,
 // upload-pack overrides, extra transports, TLS and proxy settings. Before every command, the
@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 // system value. Filter, diff, merge and LFS programs a repository legitimately uses (git-crypt,
 // nbstripout, LFS) are kept only if they match what the repository had the first time the plugin
 // saw it. This is defence in depth: the configuration can change between the read and the run, so
-// the sandbox's read-only view of .git (config, hooks, refs) remains the primary protection.
+// the workspace's read-only view of .git (config, hooks, refs) remains the primary protection.
 
 type Options = { timeoutMs?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv;
   // Written to Git's stdin, which is otherwise closed.
@@ -99,7 +99,7 @@ function baseEnv(): NodeJS.ProcessEnv {
     GIT_PROXY_COMMAND: "",
     // No on-demand fetch from a partial-clone promisor remote the repository names.
     GIT_NO_LAZY_FETCH: "1",
-    // refs/replace is under the refs a sandbox can write: a replace ref would swap any commit, tree or
+    // refs/replace is under the refs a workspace can write: a replace ref would swap any commit, tree or
     // blob the daemon's Git reads.
     GIT_NO_REPLACE_OBJECTS: "1",
   };
@@ -122,7 +122,7 @@ const fixed = [
   "-c", "protocol.git.allow=never", "-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never",
   "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "safe.bareRepository=explicit",
   "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "http.sslVerify=true",
-  // Sandboxes can write objects/info/commit-graph, which Git trusts for a commit's tree and parents.
+  // Workspaces can write objects/info/commit-graph, which Git trusts for a commit's tree and parents.
   "-c", "core.commitGraph=false",
   "-c", "fetch.bundleURI=", "-c", "transfer.bundleURI=false",
 ];
@@ -155,7 +155,7 @@ async function trustedPrograms(commonDir: string, local: Entry[]) {
 
 // Git writes some files in place, following symlinks: reflogs (appended), FETCH_HEAD, COMMIT_EDITMSG,
 // MERGE_MSG and the sequencer's files (truncated), and it creates ref and object files inside linked
-// directories. A sandbox can write a worktree's admin directory, refs and objects, so a symlink there
+// directories. A workspace can write a worktree's admin directory, refs and objects, so a symlink there
 // would make the daemon's Git write into any file the daemon can write. Refuse to run Git while one is
 // present; Git itself never creates them.
 async function plantedLink(gitDir: string, commonDir: string): Promise<string | undefined> {
@@ -207,7 +207,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   const local = entries.filter(({ scope }) => scope === "local" || scope === "worktree");
   const trusted = entries.filter(({ scope }) => scope === "global" || scope === "system");
   // Programs are trusted only for a repository the caller identified itself: Git's own answer comes
-  // from metadata files (commondir, .git) a sandbox can rewrite to point at a repository it planted.
+  // from metadata files (commondir, .git) a workspace can rewrite to point at a repository it planted.
   let known: Record<string, string[]> = {};
   // Without an explicit --git-dir a failed lookup means no repository, and the Git command fails too.
   const dirs = await run(cwd, [...fixed, ...location, "rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"],
@@ -215,7 +215,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   const [gitDir, commonDirectory] = dirs.split("\n");
   if (gitDir && commonDirectory) {
     const planted = await plantedLink(gitDir, commonDirectory);
-    if (planted) throw new Error(`${planted} is a symlink in Git metadata a sandbox can write; not running Git there. Check it and remove it on the daemon.`);
+    if (planted) throw new Error(`${planted} is a symlink in Git metadata a workspace can write; not running Git there. Check it and remove it on the daemon.`);
   }
   if (expectedCommonDir) {
     const commonDir = await run(cwd, [...fixed, ...location, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 10_000 });

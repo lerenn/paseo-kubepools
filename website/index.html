@@ -1,37 +1,56 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Run workspaces in a pod · Paseo Kubernetes Sandbox</title>
-<meta name="description" content="Run a Paseo workspace's agents, terminals and commands in a Kubernetes pod.">
+<title>Launch workspaces from pools · KubePools</title>
+<meta name="description" content="Launch a Paseo workspace from an authorized pool. Configure warm capacity to keep workspaces ready for assignment.">
 <meta name="theme-color" content="#101615">
 <link rel="icon" href="assets/favicon.png" type="image/png"><link rel="apple-touch-icon" href="assets/favicon.png">
 <link rel="stylesheet" href="style.css">
 </head><body>
 <a class="skip" href="#content">Skip to content</a>
-<header class="site"><div class="inner"><a class="brand" href="index.html"><img src="assets/favicon.png" width="28" height="28" alt="">Kubernetes Sandbox</a>
-<nav aria-label="Main navigation"><a href="index.html" aria-current="page">Home</a><a href="getting-started.html">Getting started</a><a href="reference.html">Reference</a><a href="how-it-works.html">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-kubernetes-sandboxes" aria-label="GitHub repository" title="GitHub repository"><svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav></div></header>
+<header class="site"><div class="inner"><a class="brand" href="index.html"><img src="assets/favicon.png" width="28" height="28" alt="">KubePools</a>
+<nav aria-label="Main navigation"><a href="index.html" aria-current="page">Home</a><a href="getting-started.html">Getting started</a><a href="reference.html">Reference</a><a href="how-it-works.html">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-kubepools" aria-label="GitHub repository" title="GitHub repository"><svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav></div></header>
 <main id="content">
+<p class="preview"><strong>Unreleased preview.</strong> Pool settings and new workspace names apply to the next release. For installed versions, follow the <a href="https://github.com/lerenn/paseo-kubepools/releases">documentation for your tag</a>.</p>
 <section class="hero">
   <img class="hero-logo" src="assets/favicon.png" width="64" height="64" alt="">
-  <h1>Run a Paseo workspace in a pod</h1>
-  <p class="lead">Run agents, terminals and commands in Kubernetes while Paseo keeps the worktree and file views in sync through shared storage.</p>
-  <div class="actions"><a class="button" href="getting-started.html">Set up Kubernetes Sandbox</a><a class="button secondary" href="https://github.com/lerenn/paseo-kubernetes-sandboxes">View on GitHub</a></div>
+  <h1>Launch a workspace from a pool</h1>
+  <p class="lead">Choose a pool in Paseo. The KubePools Gateway checks your access and routes the request to the controller that manages that pool.</p>
+  <div class="actions"><a class="button" href="getting-started.html">Set up KubePools</a><a class="button secondary" href="https://github.com/lerenn/paseo-kubepools">View on GitHub</a></div>
 </section>
-<figure class="architecture" aria-label="The Paseo daemon connects to the Gateway over HTTPS. The Gateway routes profiles over mutual TLS to controllers, which manage workspace pods.">
-  <div class="main-daemon"><strong>Paseo daemon</strong><small>Kubernetes Sandbox plugin</small></div>
+<figure class="architecture" aria-labelledby="pool-caption">
+  <div class="main-daemon"><strong>Paseo daemon</strong><small>KubePools plugin</small></div>
   <div class="connector" aria-hidden="true"></div>
-  <div class="main-daemon"><strong>Sandbox Gateway</strong><small>Private HTTPS · One scoped token</small></div>
+  <div class="main-daemon"><strong>KubePools Gateway</strong><small>Access scoped to authorized pools</small></div>
   <div class="connector" aria-hidden="true"></div>
-  <div class="main-daemon"><strong>Standard and Docker controllers</strong><small>Mutual TLS · Scoped profile grants</small></div>
-  <div class="connector" aria-hidden="true"></div>
-  <div class="pods"><div class="pod"><strong>Workspace A</strong><small>Sandbox pod · Shared worktree</small></div><div class="pod"><strong>Workspace B</strong><small>Sandbox pod · Shared worktree</small></div></div>
-  <figcaption>Each opted-in workspace gets a pod when it first runs an agent, terminal or command.</figcaption>
+  <div class="branches">
+    <div class="branch">
+      <strong>Controller A</strong>
+      <div class="connector" aria-hidden="true"></div>
+      <div class="pool">
+        <strong>Pool A</strong>
+        <div class="instance"><strong>Workspace A1</strong><small>Active · Assigned</small></div>
+        <div class="instance warm"><strong>Workspace A2</strong><small>Warm · Ready to assign</small></div>
+      </div>
+    </div>
+    <div class="branch">
+      <strong>Controller B</strong>
+      <div class="connector" aria-hidden="true"></div>
+      <div class="pool">
+        <strong>Pool B</strong>
+        <div class="instance"><strong>Workspace B1</strong><small>Active · Assigned</small></div>
+        <div class="instance warm"><strong>Workspace B2</strong><small>Warm · Ready to assign</small></div>
+      </div>
+    </div>
+  </div>
+  <figcaption id="pool-caption">The Gateway routes requests to the controller for each authorized pool.
+    Each pool can keep warm workspaces ready before assignment. You configure warm capacity separately for each pool.</figcaption>
 </figure>
 <div class="cards">
   <a class="card" href="getting-started.html"><strong>Getting started</strong><span>Install with Helm, connect Paseo and opt in a workspace.</span></a>
-  <a class="card" href="reference.html"><strong>Reference</strong><span>Profile values, plugin settings and workspace status.</span></a>
+  <a class="card" href="reference.html"><strong>Reference</strong><span>Pool values, plugin settings and workspace status.</span></a>
   <a class="card" href="how-it-works.html"><strong>How it works</strong><span>Streaming, shared storage and pod lifecycle.</span></a>
 </div>
 </main>
-<footer class="site"><div class="inner">Kubernetes Sandbox for <a href="https://paseo.sh">Paseo</a>. Source on <a href="https://github.com/lerenn/paseo-kubernetes-sandboxes">GitHub</a>.</div></footer>
+<footer class="site"><div class="inner">KubePools for <a href="https://paseo.sh">Paseo</a>. Source on <a href="https://github.com/lerenn/paseo-kubepools">GitHub</a>.</div></footer>
 </body></html>

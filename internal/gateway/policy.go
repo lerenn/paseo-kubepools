@@ -1,5 +1,5 @@
 // Package gateway contains the configuration and route-state contracts for the
-// Go port of the v0.8.20 sandbox Gateway.
+// Go port of the v0.8.20 KubePools Gateway.
 package gateway
 
 import (
@@ -25,7 +25,7 @@ var (
 
 type Config struct {
 	Backends       map[string]BackendConfig   `json:"backends"`
-	Profiles       map[string]ProfileConfig   `json:"profiles"`
+	Pools          map[string]PoolConfig      `json:"pools"`
 	Principals     map[string]PrincipalConfig `json:"principals"`
 	ClientIdentity string                     `json:"clientIdentity"`
 }
@@ -36,16 +36,16 @@ type BackendConfig struct {
 	ClusterDisplayName *string `json:"clusterDisplayName"`
 }
 
-type ProfileConfig struct {
+type PoolConfig struct {
 	Backend    string `json:"backend"`
-	Profile    string `json:"profile"`
+	Pool       string `json:"pool"`
 	Privileged *bool  `json:"privileged"`
 }
 
 type PrincipalConfig struct {
 	ManualParking     map[string]string `json:"manualParking,omitempty"`
 	TokenSHA256       string            `json:"tokenSha256"`
-	Profiles          []string          `json:"profiles"`
+	Pools             []string          `json:"pools"`
 	BackendPrincipals map[string]string `json:"backendPrincipals"`
 }
 
@@ -95,13 +95,13 @@ func NewPolicy(cfg Config) (*Policy, error) {
 		backends[name] = Route{Record: Record{Backend: name, Origin: origin}, CAFile: ca, ClusterDisplayName: label}
 	}
 
-	routes := make(map[string]Route, len(cfg.Profiles))
-	for alias, profile := range cfg.Profiles {
-		route, found := backends[profile.Backend]
-		if !found || !identifier.MatchString(alias) || !identifier.MatchString(profile.Profile) || profile.Privileged == nil {
-			return nil, fmt.Errorf("invalid profile %q", alias)
+	routes := make(map[string]Route, len(cfg.Pools))
+	for alias, pool := range cfg.Pools {
+		route, found := backends[pool.Backend]
+		if !found || !identifier.MatchString(alias) || !identifier.MatchString(pool.Pool) || pool.Privileged == nil {
+			return nil, fmt.Errorf("invalid pool %q", alias)
 		}
-		route.Alias, route.Profile, route.Privileged = alias, profile.Profile, *profile.Privileged
+		route.Alias, route.Pool, route.Privileged = alias, pool.Pool, *pool.Privileged
 		routes[alias] = route
 	}
 	standard, ok := routes["standard"]
@@ -125,11 +125,11 @@ func NewPolicy(cfg Config) (*Policy, error) {
 			return nil, err
 		}
 		principal := Principal{Name: name, hash: hash, routes: make(map[string]Route)}
-		for _, alias := range config.Profiles {
+		for _, alias := range config.Pools {
 			route, ok := routes[alias]
 			target := config.BackendPrincipals[route.Backend]
 			if !ok || !identifier.MatchString(target) {
-				return nil, fmt.Errorf("principal %q requires an explicit backend principal for profile %q", name, alias)
+				return nil, fmt.Errorf("principal %q requires an explicit backend principal for pool %q", name, alias)
 			}
 			key := [2]string{route.Backend, target}
 			if previous, exists := owners[key]; exists && previous != name {
@@ -143,14 +143,14 @@ func NewPolicy(cfg Config) (*Policy, error) {
 			principal.routes[alias] = route
 		}
 		if len(principal.routes) == 0 {
-			return nil, fmt.Errorf("principal %q needs at least one approved profile", name)
+			return nil, fmt.Errorf("principal %q needs at least one approved pool", name)
 		}
 		if len(config.ManualParking) > 0 {
 			principal.parking = make(map[string]Route)
 			for workspace, alias := range config.ManualParking {
 				route, ok := principal.Route(alias)
 				if !ok || !parkingWorkspace.MatchString(workspace) {
-					return nil, fmt.Errorf("manual parking requires a valid workspace and a granted profile")
+					return nil, fmt.Errorf("manual parking requires a valid workspace and a granted pool")
 				}
 				principal.parking[workspace] = route
 			}

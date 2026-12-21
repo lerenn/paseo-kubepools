@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	pa "github.com/lerenn/paseo-kubernetes-sandboxes/internal/parkingauthority"
+	pa "github.com/lerenn/paseo-kubepools/internal/parkingauthority"
 )
 
 var errHeld = errors.New("parking effect unavailable")

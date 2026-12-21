@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/controller"
+	"github.com/lerenn/paseo-kubepools/internal/controller"
 )
 
 func main() {

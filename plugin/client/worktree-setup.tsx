@@ -17,24 +17,24 @@ export function launchLabel(progress?: WorkspaceProgress, reconnecting = false):
   if (!progress) return undefined;
   if (progress.checkout === "failed") return "Checkout failed";
   if (progress.checkout === "moving") return "Updating checkout…";
-  if (progress.setup?.state === "failed") return progress.setup.provisioning ? "Sandbox provisioning failed" : setupLabels.failed;
-  if (progress.sandboxLookupError === "unauthorized") return "Sandbox access denied";
-  if (progress.setup?.state === "pending") return progress.setup.provisioning ? "Provisioning sandbox…" : setupLabels.pending;
-  if (progress.sandbox === "starting") return "Provisioning sandbox…";
-  if (progress.sandbox === "failed") return "Sandbox failed";
-  if (progress.sandbox === "running") return "Sandbox ready";
+  if (progress.setup?.state === "failed") return progress.setup.provisioning ? "Workspace provisioning failed" : setupLabels.failed;
+  if (progress.instanceLookupError === "unauthorized") return "Workspace access denied";
+  if (progress.setup?.state === "pending") return progress.setup.provisioning ? "Provisioning workspace…" : setupLabels.pending;
+  if (progress.sandbox === "starting") return "Provisioning workspace…";
+  if (progress.sandbox === "failed") return "Workspace failed";
+  if (progress.sandbox === "running") return "Workspace ready";
   if (progress.sandbox === "unknown") {
-    if (progress.sandboxLookupError === "controller-draining") return "Waiting for previous controller";
-    return reconnecting ? "Sandbox reconnecting…" : "Sandbox status unavailable";
+    if (progress.instanceLookupError === "controller-draining") return "Waiting for previous controller";
+    return reconnecting ? "Workspace reconnecting…" : "Workspace status unavailable";
   }
-  if (progress.sandbox === "stopping") return "Sandbox stopping";
-  if (progress.sandbox === "stuck") return "Sandbox stuck stopping";
+  if (progress.sandbox === "stopping") return "Workspace stopping";
+  if (progress.sandbox === "stuck") return "Workspace stuck stopping";
 }
 
 // The argv exactly as it runs: one quoted word per argument, no shell.
 export const argvText = (command: readonly string[]) => command.map((word) => JSON.stringify(word)).join(" ");
 
-type Draft = { repository: string; command: string; profiles: string; timeout: string; baseBranches: string };
+type Draft = { repository: string; command: string; pools: string; timeout: string; baseBranches: string };
 
 function parseEntry(draft: Draft) {
   let command: unknown;
@@ -43,12 +43,12 @@ function parseEntry(draft: Draft) {
   } catch {
     return { error: 'Enter the command as a JSON list of arguments, such as ["asdev", "worktree", "adopt"].' };
   }
-  const profiles = draft.profiles.split(",").map((value) => value.trim()).filter(Boolean);
+  const pools = draft.pools.split(",").map((value) => value.trim()).filter(Boolean);
   const baseBranches = draft.baseBranches.split(",").map((value) => value.trim()).filter(Boolean);
   const parsed = entrySchema.safeParse({
     repository: draft.repository,
     command,
-    ...(profiles.length && { profiles }),
+    ...(pools.length && { pools }),
     ...(baseBranches.length && { baseBranches }),
     ...(draft.timeout.trim() && { timeoutSeconds: Number(draft.timeout) }),
   });
@@ -66,17 +66,17 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
   const result = draft && parseEntry(draft);
   return (
     <Card theme={theme} icon="Terminal" title="Worktree setup"
-      description="Run a command once per new workspace, before the sandbox starts."
+      description="Run a command once per new workspace, before the workspace starts."
       headerActions={!draft && (
         <Button theme={theme} label="Add setup" icon="Plus" primary disabled={disabled || entries.length >= 50}
-          onPress={() => setDraft({ repository: "", command: "", profiles: "", timeout: "600", baseBranches: "" })} />
+          onPress={() => setDraft({ repository: "", command: "", pools: "", timeout: "600", baseBranches: "" })} />
       )}>
       <View style={{ borderLeftWidth: 3, borderColor: theme.colors.statusWarning, paddingLeft: 12, gap: 6 }}>
         <Text style={[text, { color: theme.colors.statusWarning, fontWeight: "600" }]}>
           Setup runs on the daemon with its Git credentials.
         </Text>
         <Text style={text}>
-          Paseo verifies checkout files against the base commit and requires the commit to come from an allowed origin branch’s history. Protect those branches. A wildcard (*) allows any commit origin serves, including commits pushed by a sandbox.
+          Paseo verifies checkout files against the base commit and requires the commit to come from an allowed origin branch’s history. Protect those branches. A wildcard (*) allows any commit origin serves, including commits pushed by a workspace.
         </Text>
       </View>
       {entries.length === 0 && !draft && <Text style={text}>No worktree setup is configured.</Text>}
@@ -93,7 +93,7 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
             {argvText(entry.command)}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Badge theme={theme} label={entry.profiles?.length ? `Profiles: ${entry.profiles.join(", ")}` : "All sandbox profiles"} />
+            <Badge theme={theme} label={entry.pools?.length ? `Pools: ${entry.pools.join(", ")}` : "All pools"} />
             <Badge theme={theme} label={`Timeout: ${entry.timeoutSeconds % 60 === 0 ? `${entry.timeoutSeconds / 60} min` : `${entry.timeoutSeconds} s`}`} />
             <Badge theme={theme} label={entry.baseBranches?.length ? `Base branches: ${entry.baseBranches.join(", ")}` : "Origin’s default branch"}
               tone={entry.baseBranches?.includes("*") ? "warning" : "muted"} />
@@ -109,9 +109,9 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
             placeholder='["asdev", "worktree", "adopt"]'
             hint="A JSON list of arguments; no shell. It runs in the new worktree with PASEO_WORKTREE_PATH and PASEO_SOURCE_CHECKOUT_PATH set."
             onChange={(command) => setDraft({ ...draft, command })} />
-          <Field theme={theme} label="Profiles" value={draft.profiles} disabled={disabled}
-            placeholder="standard/docker" hint="Comma-separated <connection>/<profile>; empty for every sandbox profile."
-            onChange={(profiles) => setDraft({ ...draft, profiles })} />
+          <Field theme={theme} label="Pools" value={draft.pools} disabled={disabled}
+            placeholder="standard/docker" hint="Comma-separated <connection>/<pool>; empty for every pool."
+            onChange={(pools) => setDraft({ ...draft, pools })} />
           <Field theme={theme} label="Timeout (seconds)" value={draft.timeout} disabled={disabled}
             onChange={(timeout) => setDraft({ ...draft, timeout })} />
           <Field theme={theme} label="Base branches" value={draft.baseBranches} disabled={disabled}

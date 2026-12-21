@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 
-export const resumeWorkMessage = "Resume work. A sandbox controller update interrupted your previous turn. " +
+export const resumeWorkMessage = "Resume work. A pool controller update interrupted your previous turn. " +
   "Check the current workspace state before continuing, since some steps may already have completed. " +
   "Verify that any services your task depends on are healthy, and restart them only if needed.";
 
@@ -90,7 +90,7 @@ export function createControllerHandoff(options: {
       if (!entry || !drain || deadlineMs === undefined || !turnId || entry.observedTurn !== turnId ||
           now() - drain.since < deadlineMs - observationLagMs ||
           (drain.clearedAt !== undefined && now() - drain.clearedAt > observationLagMs) ||
-          !/sandbox-exec|closed the stream|lost the connection to the sandbox|app-server.*(exited|closed)/i.test(message)) return false;
+          !/sandbox-exec|KubePools:|closed the stream|lost the connection to the (?:sandbox|workspace)|app-server.*(exited|closed)/i.test(message)) return false;
       entry.interrupted = drain;
       return true;
     },

@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
 func TestPolicyAuthenticatesAndScopesRoutes(t *testing.T) {
@@ -33,12 +33,12 @@ func TestPolicyAuthenticatesAndScopesRoutes(t *testing.T) {
 			"standard": {URL: "https://STANDARD.test:443/"},
 			"docker":   {URL: "https://docker.test"},
 		},
-		Profiles: map[string]ProfileConfig{
-			"standard": {Backend: "standard", Profile: "pod", Privileged: &unprivileged},
-			"docker":   {Backend: "docker", Profile: "pod-docker", Privileged: &privileged},
+		Pools: map[string]PoolConfig{
+			"standard": {Backend: "standard", Pool: "pod", Privileged: &unprivileged},
+			"docker":   {Backend: "docker", Pool: "pod-docker", Privileged: &privileged},
 		},
 		Principals: map[string]PrincipalConfig{
-			"daemon": {TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"standard"},
+			"daemon": {TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"standard"},
 				BackendPrincipals: map[string]string{"standard": "agent"}},
 		},
 	}
@@ -57,11 +57,11 @@ func TestPolicyAuthenticatesAndScopesRoutes(t *testing.T) {
 		t.Fatal("principal inherited an ungranted route")
 	}
 	route, ok := principal.Route("standard")
-	if !ok || route.Origin != "https://standard.test" || route.Principal != "agent" || route.Profile != "pod" ||
+	if !ok || route.Origin != "https://standard.test" || route.Principal != "agent" || route.Pool != "pod" ||
 		route.CAFile != "/credentials/ca.crt" || route.Privileged {
 		t.Fatalf("invalid route: %+v", route)
 	}
-	cfg.Principals["second"] = PrincipalConfig{TokenSHA256: strings.Repeat("a", 64), Profiles: []string{"standard"},
+	cfg.Principals["second"] = PrincipalConfig{TokenSHA256: strings.Repeat("a", 64), Pools: []string{"standard"},
 		BackendPrincipals: map[string]string{"standard": "agent"}}
 	if _, err := NewPolicy(cfg); err == nil {
 		t.Fatal("accepted shared backend principal")
@@ -73,11 +73,11 @@ func TestRouteStateRetainsV0820IdentityAndWireFormat(t *testing.T) {
 	if key != "fa7c1f8c55f383093e81bce04e67ec786a8accb085f836d66405128e20d15e73" {
 		t.Fatalf("route key changed: %s", key)
 	}
-	if path := SandboxPath(key, "standard"); path != "/v1/sandboxes/gw-8ec677709dc2352ec17833b0ed39028d2276bd6316d8f39916417feb7133a838" {
-		t.Fatalf("sandbox backend key changed: %s", path)
+	if path := WorkspacePath(key, "standard"); path != "/v1/sandboxes/gw-8ec677709dc2352ec17833b0ed39028d2276bd6316d8f39916417feb7133a838" {
+		t.Fatalf("workspace backend key changed: %s", path)
 	}
 	s := RouteStore{Directory: t.TempDir()}
-	record := Record{Alias: "standard", Backend: "std", Profile: "pod", Origin: "https://standard.test", Principal: "agent"}
+	record := Record{Alias: "standard", Backend: "std", Pool: "pod", Origin: "https://standard.test", Principal: "agent"}
 	path := filepath.Join(s.Directory, key+".json")
 	reference := `{"alias":"standard","backend":"std","profile":"pod","origin":"https://standard.test","privileged":false,"principal":"agent"}`
 	if err := os.WriteFile(path, []byte(reference), 0600); err != nil {
@@ -117,8 +117,8 @@ func TestUpstreamKeepsHTTP2DuplexStreamOpen(t *testing.T) {
 			return
 		}
 		reader := bufio.NewReader(r.Body)
-		w.Header().Set(sandboxAPIHeader, "2")
-		w.Header().Set(sandboxAPISupportedHeader, "1, 2")
+		w.Header().Set(workspaceAPIHeader, "2")
+		w.Header().Set(workspaceAPISupportedHeader, "1, 2")
 		for i := 0; i < 2; i++ {
 			line, err := reader.ReadString('\n')
 			if err != nil {
@@ -188,8 +188,8 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 	unprivileged := false
 	policy, err := NewPolicy(Config{
 		Backends: map[string]BackendConfig{"standard": {URL: "https://standard.test"}},
-		Profiles: map[string]ProfileConfig{"standard": {Backend: "standard", Profile: "pod", Privileged: &unprivileged}},
-		Principals: map[string]PrincipalConfig{"daemon": {TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"standard"},
+		Pools:    map[string]PoolConfig{"standard": {Backend: "standard", Pool: "pod", Privileged: &unprivileged}},
+		Principals: map[string]PrincipalConfig{"daemon": {TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"standard"},
 			BackendPrincipals: map[string]string{"standard": "agent"}}},
 	})
 	if err != nil {
@@ -214,7 +214,7 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 		switch path {
 		case "/v1/profiles":
 			result.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"pod","privileged":false,"label":"Pod"}]}`))
-		case SandboxPath(key, "standard"):
+		case WorkspacePath(key, "standard"):
 			if method == http.MethodPut {
 				if identity.WorkspaceKey != lifecycle.WorkspaceKey("repo/feature") || identity.LaunchID != launchID {
 					t.Errorf("missing Gateway launch correlation: %+v", identity)
@@ -228,7 +228,7 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 				}
 			}
 			result.Body = io.NopCloser(strings.NewReader(`{"sandbox":{"profile":"pod"}}`))
-		case SandboxPath(key, "standard") + "/exec":
+		case WorkspacePath(key, "standard") + "/exec":
 			if contentType != "application/octet-stream" || route.Principal != "agent" {
 				t.Errorf("unexpected exec route: %+v", route)
 			}
@@ -391,7 +391,7 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 func TestGatewayRejectsIncompatibleVersionBeforeAccess(t *testing.T) {
 	g := NewGateway(nil, RouteStore{}, nil, nil)
 	req := httptest.NewRequest(http.MethodPut, "/v1/sandboxes/w", strings.NewReader("{}"))
-	req.Header.Set(sandboxAPIHeader, "1")
+	req.Header.Set(workspaceAPIHeader, "1")
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"supported":[2]`) {
@@ -472,7 +472,7 @@ func TestOriginRetainsStoredV0820Spelling(t *testing.T) {
 }
 
 func TestWarmPoolForwardsSurgeTargetAndLargeMountPlans(t *testing.T) {
-	route := Route{Record: Record{Alias: "standard", Profile: "pod"}}
+	route := Route{Record: Record{Alias: "standard", Pool: "pod"}}
 	principal := Principal{routes: map[string]Route{"standard": route}}
 	var forwarded jsonObject
 	g := &Gateway{upstream: backendFunc(func(_ context.Context, got Route, method, path string, body io.Reader, _ string) (*http.Response, error) {
@@ -483,8 +483,8 @@ func TestWarmPoolForwardsSurgeTargetAndLargeMountPlans(t *testing.T) {
 			t.Fatal(err)
 		}
 		headers := http.Header{}
-		headers.Set(sandboxAPIHeader, "2")
-		headers.Set(sandboxAPISupportedHeader, "1, 2")
+		headers.Set(workspaceAPIHeader, "2")
+		headers.Set(workspaceAPISupportedHeader, "1, 2")
 		return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(`{"reservations":[]}`))}, nil
 	})}
 	// The exact plan is validated by the controller. Exercise a publish that
@@ -506,7 +506,7 @@ func TestWarmPoolForwardsSurgeTargetAndLargeMountPlans(t *testing.T) {
 	}
 	if string(forwarded["standbyTarget"]) != "2" || string(forwarded["profile"]) != `"pod"` ||
 		string(forwarded["reservations"]) != reservations || forwarded["unexpected"] != nil {
-		t.Fatalf("surge publish was filtered incorrectly: target %s, profile %s, reservations length %d",
+		t.Fatalf("surge publish was filtered incorrectly: target %s, pool %s, reservations length %d",
 			forwarded["standbyTarget"], forwarded["profile"], len(forwarded["reservations"]))
 	}
 }
@@ -521,10 +521,10 @@ func TestPortForwardUsesCredentialScopedWorkspaceRoute(t *testing.T) {
 	unprivileged := false
 	policy, err := NewPolicy(Config{
 		Backends: map[string]BackendConfig{"standard": {URL: "https://standard.test"}},
-		Profiles: map[string]ProfileConfig{"standard": {Backend: "standard", Profile: "pod", Privileged: &unprivileged}},
+		Pools:    map[string]PoolConfig{"standard": {Backend: "standard", Pool: "pod", Privileged: &unprivileged}},
 		Principals: map[string]PrincipalConfig{
-			"first":  {TokenSHA256: hash(first), Profiles: []string{"standard"}, BackendPrincipals: map[string]string{"standard": "agent"}},
-			"second": {TokenSHA256: hash(second), Profiles: []string{"standard"}, BackendPrincipals: map[string]string{"standard": "agent-second"}},
+			"first":  {TokenSHA256: hash(first), Pools: []string{"standard"}, BackendPrincipals: map[string]string{"standard": "agent"}},
+			"second": {TokenSHA256: hash(second), Pools: []string{"standard"}, BackendPrincipals: map[string]string{"standard": "agent-second"}},
 		},
 	})
 	if err != nil {
@@ -543,7 +543,7 @@ func TestPortForwardUsesCredentialScopedWorkspaceRoute(t *testing.T) {
 		switch path {
 		case "/v1/profiles":
 			result.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"pod","privileged":false,"label":"Pod"}]}`))
-		case SandboxPath(key, "standard") + "/port-forward/3000":
+		case WorkspacePath(key, "standard") + "/port-forward/3000":
 			body, err := io.ReadAll(input)
 			if err != nil || string(body) != "request" || method != http.MethodPost ||
 				contentType != "application/octet-stream" || route.Principal != "agent" {
@@ -559,8 +559,8 @@ func TestPortForwardUsesCredentialScopedWorkspaceRoute(t *testing.T) {
 	})
 	g := NewGateway(policy, store, upstream, nil)
 	for _, tc := range []struct {
-		token, profile string
-		want           int
+		token, pool string
+		want        int
 	}{
 		{first, "standard", http.StatusOK},
 		{second, "standard", http.StatusConflict},
@@ -570,7 +570,7 @@ func TestPortForwardUsesCredentialScopedWorkspaceRoute(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/gateway/sandboxes/team%2Fworkspace/port-forward/3000", strings.NewReader("request"))
 		req.ProtoMajor = 2
 		req.Header.Set("Authorization", "Bearer "+tc.token)
-		req.Header.Set("X-Paseo-Sandbox-Profile", tc.profile)
+		req.Header.Set("X-Paseo-Sandbox-Profile", tc.pool)
 		w := httptest.NewRecorder()
 		g.ServeHTTP(w, req)
 		if w.Code != tc.want || tc.want == http.StatusOK && w.Body.String() != "pod response" {

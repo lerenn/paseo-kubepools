@@ -1,0 +1,49 @@
+{{- if eq (include "kubepools.installationRole" .) "backend" }}
+{{- $controller := default dict .Values.controller }}
+{{- $allowed := include "kubepools.poolKeys" . | fromJson }}
+{{- range $name, $pool := include "kubepools.rawWorkspacePools" . | fromJson }}
+{{- if hasKey $pool "mcpRelayEnabled" }}
+WARNING: pool {{ $name }} sets mcpRelayEnabled, which is deprecated and will be rejected in the next
+release. Every workspace now has the MCP relay; remove mcpRelayEnabled from your values.
+{{- end }}
+{{- if kindIs "invalid" $controller.poolDefaults }}
+{{- $legacy := list }}
+{{- range $key := include "kubepools.sharedKeys" $ | fromJsonArray }}
+{{- if and (hasKey $pool $key) (not (has $key $allowed.pool)) }}
+{{- $legacy = append $legacy $key }}
+{{- end }}
+{{- end }}
+{{- range $key := list "container" "podSpec" }}
+{{- range $field, $_ := (get $pool $key | default dict) }}
+{{- if not (has $field (get $allowed $key)) }}
+{{- $legacy = append $legacy (printf "%s.%s" $key $field) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $field, $_ := ((get $pool "podSpec" | default dict).securityContext | default dict) }}
+{{- if not (has $field $allowed.podSecurityContext) }}
+{{- $legacy = append $legacy (printf "podSpec.securityContext.%s" $field) }}
+{{- end }}
+{{- end }}
+{{- if $legacy }}
+WARNING: pool {{ $name }} uses the legacy layout, which is accepted in this release only. Move
+{{ join ", " $legacy }} to controller.poolDefaults (poolDefaults at the root of shared installation values),
+so every backend shares one setting. See docs/setup-advanced.md#pool-wide-settings-and-pools.
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $name, $pool := include "kubepools.rawWorkspacePools" . | fromJson }}
+{{- $ssh := include "kubepools.ssh" (dict "values" $pool.ssh "sharedHome" $pool.sharedHome) | fromJson }}
+{{- if and $ssh.enabled (not $ssh.active) }}
+WARNING: poolDefaults.ssh is enabled, but pool {{ $name }} has no shared home, so workspaces get no SSH keys.
+Configure poolDefaults.sharedHome, or set poolDefaults.ssh.enabled: false to silence this.
+{{- end }}
+{{- end }}
+{{- if not (kindIs "invalid" $controller.mcpRelay) }}
+WARNING: controller.mcpRelay is deprecated. Move it to controller.poolDefaults.mcpRelay (poolDefaults.mcpRelay at
+the root of shared installation values).
+{{- end }}
+{{- range (default dict .Values.installation).warnings }}
+WARNING: {{ . }}
+{{- end }}
+{{- end }}
