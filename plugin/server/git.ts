@@ -97,7 +97,7 @@ export async function prepareGitProtection(
       "would run. Unset it (git config --unset extensions.worktreeConfig) to launch workspaces.");
   }
   if (refStorage === "reftable") {
-    throw new Error("This repository stores refs in reftable, which workspaces can't update. Sandboxes support the files ref storage.");
+    throw new Error("This repository stores refs in reftable, which workspaces can't update. Use the files ref storage format.");
   }
   // Every checkout of this repository, from the admin directories' back-pointers, and the Git directory's
   // writable parts. A standalone checkout's own .git is read-only in its pod.

@@ -36,7 +36,7 @@ type Effects interface {
 	Offer(context.Context, Accepted) error
 }
 type Decisions interface {
-	ReadManualDecision(ctx context.Context, principal, sandbox, nonce string, op parking.Operation) (Projection, error)
+	ReadManualDecision(ctx context.Context, principal, instance, nonce string, op parking.Operation) (Projection, error)
 }
 
 // Within must exclude all producers, takeover and revocation across calls.
@@ -118,8 +118,8 @@ func (p pool) startWith(life *lifetime, s Services) error {
 
 type decisionReader struct{ p pool }
 
-func (d decisionReader) ReadManualDecision(ctx context.Context, principal, sandbox, nonce string, op parking.Operation) (Projection, error) {
-	t, ok := d.p.targets[pair{principal, sandbox}]
+func (d decisionReader) ReadManualDecision(ctx context.Context, principal, instance, nonce string, op parking.Operation) (Projection, error) {
+	t, ok := d.p.targets[pair{principal, instance}]
 	if !ok || !t.accept {
 		return Projection{}, errHeld
 	}
@@ -184,7 +184,7 @@ func (x *section) evidence(ctx context.Context) (Witness, error) {
 }
 
 func (t Target) acceptance(g Grant, head string, ready chan bool, allowed *atomic.Bool) Accepted {
-	a := Accepted{Ready: ready, Assignment: t.a, Principal: t.pair.principal, Sandbox: t.pair.sandbox, Enrollment: t.enrollment, Head: head, Grant: g}
+	a := Accepted{Ready: ready, Assignment: t.a, Principal: t.pair.principal, Sandbox: t.pair.instance, Enrollment: t.enrollment, Head: head, Grant: g}
 	next := steps[g.Original.Action]
 	var entered atomic.Bool
 	guard := func(run func(Permit) (string, error)) func(Permit) (string, error) {

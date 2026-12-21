@@ -11,19 +11,19 @@ import (
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
-type stubSandboxClient struct {
+type stubWorkspaceClient struct {
 	items     []leadership.WorkspacePod
 	current   *leadership.WorkspacePod
 	finalized bool
 }
 
-func (s *stubSandboxClient) GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error) {
+func (s *stubWorkspaceClient) GetWorkspace(context.Context, string) (*leadership.WorkspacePod, error) {
 	return s.current, nil
 }
-func (s *stubSandboxClient) ListWorkspacePods(context.Context, string) ([]leadership.WorkspacePod, error) {
+func (s *stubWorkspaceClient) ListWorkspacePods(context.Context, string) ([]leadership.WorkspacePod, error) {
 	return s.items, nil
 }
-func (s *stubSandboxClient) RemoveWorkspaceFinalizer(_ context.Context, _ *leadership.WorkspacePod, finalizer string) error {
+func (s *stubWorkspaceClient) RemoveWorkspaceFinalizer(_ context.Context, _ *leadership.WorkspacePod, finalizer string) error {
 	s.finalized = finalizer == sessionstorage.Finalizer
 	return nil
 }
@@ -66,7 +66,7 @@ func TestWriterRetirementRequiresFreshStoppedPod(t *testing.T) {
 		{name: "cross-controller active stream", current: &pod, draining: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &stubSandboxClient{items: []leadership.WorkspacePod{pod}, current: tc.current}
+			client := &stubWorkspaceClient{items: []leadership.WorkspacePod{pod}, current: tc.current}
 			slots := &stubSessionSlots{}
 			manager := &writerManager{
 				client: client, slots: slots, locks: &workspaceLocks{}, serviceName: "service", serviceUID: "service-uid",
@@ -109,7 +109,7 @@ func TestWriterRetirementWithHostProof(t *testing.T) {
 			}
 			w.WriteHeader(status)
 		}))
-		client := &stubSandboxClient{items: []leadership.WorkspacePod{pod}, current: &pod}
+		client := &stubWorkspaceClient{items: []leadership.WorkspacePod{pod}, current: &pod}
 		slots := &stubSessionSlots{}
 		manager := &writerManager{
 			client: client, slots: slots, locks: &workspaceLocks{}, serviceName: "service", serviceUID: "service-uid",

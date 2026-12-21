@@ -84,8 +84,8 @@ fails_with "Pool standard.label is null" -f <(printf 'controller:\n  pool:\n    
 fails_with "Configure a non-root workspace runAsUser" --set controller.poolDefaults.container.securityContext.runAsUser=10001
 
 # Installation values: poolDefaults is root-only, and the relay compares by content, not key order.
-yq '.controllers.standard.poolDefaults = {"idleMinutes": 5}' "$fixtures/shared.yaml" > "$work/backend-sandbox.yaml"
-if scripts/helm-installation "$work/backend-sandbox.yaml" standard > /dev/null 2> "$work/err"; then exit 1; fi
+yq '.controllers.standard.poolDefaults = {"idleMinutes": 5}' "$fixtures/shared.yaml" > "$work/backend-defaults.yaml"
+if scripts/helm-installation "$work/backend-defaults.yaml" standard > /dev/null 2> "$work/err"; then exit 1; fi
 grep -q 'controllers.standard.poolDefaults is not supported' "$work/err"
 yq '.mcpRelay = {"caSecretName": "paseo-mcp-ca", "upstreamURL": "https://paseo-mcp.example.internal/mcp/agents"}' \
   "$fixtures/shared.yaml" > "$work/reordered.yaml"
@@ -113,4 +113,4 @@ scripts/helm-installation "$fixtures/legacy.yaml" docker 2> "$work/err" > /dev/n
 if grep -q 'Backends differ' "$work/err"; then exit 1; fi
 helm install --dry-run=client docker "$chart" -n docker -f "$work/docker-values.yaml" > "$work/notes"
 if grep -q 'WARNING' "$work/notes"; then exit 1; fi
-echo "Sandbox defaults: identical renders for both layouts, merge rules, override guards and drift warnings passed."
+echo "Pool defaults passed render, merge, override and drift checks for both layouts."

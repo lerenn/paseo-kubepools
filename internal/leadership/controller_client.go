@@ -179,16 +179,16 @@ func (k *KubeClient) ClaimWorkspace(ctx context.Context, pod *WorkspacePod, labe
 	if annotations != nil {
 		metadata["annotations"] = annotations
 	}
-	return k.patchSandbox(ctx, pod, metadata)
+	return k.patchWorkspace(ctx, pod, metadata)
 }
 
 func (k *KubeClient) RemoveWorkspaceFinalizer(ctx context.Context, pod *WorkspacePod, finalizer string) error {
 	remaining := slices.DeleteFunc(slices.Clone(pod.Metadata.Finalizers), func(value string) bool { return value == finalizer })
-	_, err := k.patchSandbox(ctx, pod, map[string]any{"finalizers": remaining})
+	_, err := k.patchWorkspace(ctx, pod, map[string]any{"finalizers": remaining})
 	return err
 }
 
-func (k *KubeClient) patchSandbox(ctx context.Context, pod *WorkspacePod, metadata map[string]any) (*WorkspacePod, error) {
+func (k *KubeClient) patchWorkspace(ctx context.Context, pod *WorkspacePod, metadata map[string]any) (*WorkspacePod, error) {
 	if pod.Metadata.Name == "" || pod.Metadata.UID == "" || pod.Metadata.ResourceVersion == "" {
 		return nil, errors.New("missing Kubernetes Pod identity for update")
 	}

@@ -290,11 +290,12 @@ func DecodePool(id string, input json.RawMessage) (Pool, error) {
 		return p, err
 	}
 	if change, ok := fields["poolChange"]; ok {
-		if _, legacy := fields["profileChange"]; legacy {
-			return p, errors.New("set only poolChange or profileChange")
-		}
+		legacy := p.PoolChange
 		if err := json.Unmarshal(change, &p.PoolChange); err != nil {
 			return p, err
+		}
+		if old, ok := fields["profileChange"]; ok && (legacy != p.PoolChange || bytes.Equal(old, []byte("null"))) {
+			return p, errors.New("poolChange and profileChange must agree")
 		}
 		fields["profileChange"] = change
 	}

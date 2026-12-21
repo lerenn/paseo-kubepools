@@ -99,7 +99,7 @@ func TestServices(t *testing.T) {
 	must(t, p.start(ctx, o.services()))
 	target := p.targets[f.target.pair]
 	op := f.c.Approval.Grant.operation()
-	projection, e := o.decisions.ReadManualDecision(ctx, target.pair.principal, target.pair.sandbox, f.c.Approval.Grant.Original.Challenge, op)
+	projection, e := o.decisions.ReadManualDecision(ctx, target.pair.principal, target.pair.instance, f.c.Approval.Grant.Original.Challenge, op)
 	must(t, e)
 	require(t, projection == f.c.Approval.Grant.Original)
 	must(t, target.Apply(ctx, op))

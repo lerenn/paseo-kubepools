@@ -22,7 +22,20 @@ func TestInputAliases(t *testing.T) {
 			}
 		}
 	}
-	for _, raw := range []string{`{"pools":{},"profiles":{}}`, `{"principals":{"caller":{"profiles":[],"pools":[]}}}`, `{"pools":{"a":{"pool":"current","profile":"old"}}}`, `{"workloadAPI":{"pools":{},"Profiles":{}}}`} {
+	if _, err := Normalize([]byte(`{"profiles":{"a":{"profileChange":"immediate"}},"pools":{"a":{"poolChange":"immediate"}}}`), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"profiles":{"a":{"profile":"small"}},"pools":{"a":{"pool":"small"}}}`,
+		`{"pools":{"a":{"pool":"small","profile":"small"}},"profiles":{"a":{"profile":"small","pool":"small"}}}`,
+		`{"principals":{"caller":{"profiles":[],"pools":[]}}}`,
+		`{"workloadAPI":{"pools":{},"Profiles":{}}}`,
+	} {
+		if _, err := Normalize([]byte(raw), true); err != nil {
+			t.Fatalf("rejected equivalent values %s: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{`{"pools":{},"profiles":{"other":{}}}`, `{"principals":{"caller":{"profiles":[],"pools":["a"]}}}`, `{"pools":{"a":{"pool":"current","profile":"old"}}}`, `{"workloadAPI":{"pools":{},"Profiles":{"x":{}}}}`, `{"pools":{"a":{"n":9007199254740992}},"profiles":{"a":{"n":9007199254740993}}}`} {
 		if _, err := Normalize([]byte(raw), true); err == nil {
 			t.Fatalf("accepted conflicting config %s", raw)
 		}

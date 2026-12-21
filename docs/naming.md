@@ -32,7 +32,7 @@ scripts/helm-installation values.yaml standard upgrade standard "$chart" --reset
 | Plugin `requirePool`, execution and workspace `pool`, setup `pools` | `requireSandboxProfile`, `profile`, `profiles` |
 | Launcher `--pool` | `--profile` |
 
-Choose one spelling per field. Mixing both is rejected even if the two values agree. Upgrade the reader before writing new keys. Retain the old values and matching binaries for rollback. Existing Kubernetes security profiles keep their original names.
+Prefer the canonical spelling. During migration, both spellings may be present if the values match. Object key order can differ. Lists must have the same entries in the same order. Conflicting values stop validation. Upgrade the reader before writing new keys. Retain the old values and matching binaries for rollback. Existing Kubernetes security profiles keep their original names.
 
 The installed plugin ID `kubernetes-sandbox`, npm package `paseo-sandboxes`, metadata key `kubernetes-sandbox.execution`, screen and RPC IDs, reservation files, Git admin directories, credential paths, signed enrollment format and telemetry fields remain stable. The existing website DNS name, historical URLs, HTTP paths, headers, response keys, event reasons and Pod annotation names are compatibility contracts. They do not determine the sidebar label.
 

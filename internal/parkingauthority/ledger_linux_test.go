@@ -358,7 +358,7 @@ func TestBindingAndExclusion(t *testing.T) {
 	p, e := enroll(f.cfg)
 	target := p.targets[f.target.pair]
 	must(t, e)
-	_, ok := p.targets[pair{"other", f.target.pair.sandbox}]
+	_, ok := p.targets[pair{"other", f.target.pair.instance}]
 	require(t, !ok)
 	op := f.c.Approval.Grant.operation()
 	results := make(chan error, 2)

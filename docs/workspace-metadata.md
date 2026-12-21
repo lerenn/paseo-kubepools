@@ -7,7 +7,7 @@ client state is involved.
 
 ## Contract
 
-Use `pool` for new metadata. Existing choices with `profile` are read as `pool`. Supplying both fails validation.
+Use `pool` for new metadata. Existing choices with `profile` are read as `pool`. If both fields are supplied, their values must agree.
 
 - Key: `kubernetes-sandbox.execution`
 - Value, one of:

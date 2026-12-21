@@ -20,9 +20,14 @@ test("old settings and saved choices retain the exact logical workspace ID", () 
   assert.deepEqual(previous, expected);
   assert.deepEqual(withWorkspaceExecution(settingsSchema.parse({}), [{ id, metadata: { [executionKey]: old } }]).workspaces,
     [{ id, ...current }]);
+  assert.deepEqual(settingsSchema.parse({ connections, requirePool: true, requireSandboxProfile: true,
+    defaultExecution: { ...old, ...current }, workspaces: [{ id, ...old, ...current }],
+    worktreeSetup: [{ ...setup, profiles: ["standard/tools"], pools: ["standard/tools"] }] }), expected);
+  assert.equal(settingsSchema.parse({ requirePool: false, requireSandboxProfile: false }).requirePool, false);
+  assert.deepEqual(settingsSchema.parse({ worktreeSetup: [{ ...setup, pools: [], profiles: [] }] }).worktreeSetup[0]?.pools, []);
   for (const conflict of [{ requirePool: false, requireSandboxProfile: true },
-    { defaultExecution: { ...old, ...current } }, { workspaces: [{ id, ...old, ...current }] },
-    { worktreeSetup: [{ ...setup, pools: [], profiles: [] }] }]) {
+    { defaultExecution: { ...old, pool: "other" } }, { workspaces: [{ id, ...old, pool: "other" }] },
+    { worktreeSetup: [{ ...setup, pools: ["standard/tools"], profiles: [] }] }]) {
     assert.equal(settingsSchema.safeParse({ connections, ...conflict }).success, false);
   }
   assert.equal(instanceLabel(id), "workspace-" + "7".repeat(32));
@@ -51,9 +56,10 @@ test("KubePools registration keeps the installed plugin and screen IDs", async (
     } } as unknown as Parameters<typeof contribute>[0])();
 });
 
-test("the launcher accepts either pool flag and refuses to choose between them", () => {
+test("the launcher accepts matching pool flags and rejects conflicting values", () => {
   const cli = fileURLToPath(new URL("../launcher/workspace-exec.mjs", import.meta.url));
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" }).stderr;
   for (const flag of ["--profile", "--pool"]) assert.match(run(flag, "tools"), /--url.*required/);
-  assert.match(run("--pool", "tools", "--profile", "other"), /Specify --pool once/);
+  assert.match(run("--profile", "tools", "--pool", "tools"), /--url.*required/);
+  assert.match(run("--pool", "tools", "--profile", "other"), /must agree/);
 });

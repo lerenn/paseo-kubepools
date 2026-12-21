@@ -46,13 +46,13 @@ while [ "$1" != "--" ]; do
     codex) effective=${CODEX_HOME:-${HOME}/.codex} ;;
   esac
   if [ "$effective" != "$config" ]; then
-    echo "Sandbox $harness config directory differs from its session persistence mapping." >&2
+    echo "Workspace $harness config directory differs from its session persistence mapping." >&2
     exit 126
   fi
   [ -d "$target" ] && [ -w "$target" ] &&
     mkdir -p -- "$config" &&
     { ln -sT -- "$target" "$link" 2>/dev/null || [ "$(readlink -- "$link")" = "$target" ]; } ||
-    { echo "Sandbox $harness session directory is unavailable or already contains other data." >&2; exit 126; }
+    { echo "Workspace $harness session directory is unavailable or already contains other data." >&2; exit 126; }
 done
 shift
 umask "$original_umask"

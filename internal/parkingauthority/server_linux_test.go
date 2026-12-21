@@ -93,7 +93,7 @@ func TestServer(t *testing.T) {
 		require(t, resp.Close && resp.Proto == "HTTP/1.1")
 		return resp.StatusCode, out
 	}
-	q := request{Principal: f.target.a.Principal, Sandbox: f.target.pair.sandbox}
+	q := request{Principal: f.target.a.Principal, Sandbox: f.target.pair.instance}
 	body := string(encoded(q))
 	absent := tc.Clone()
 	absent.Certificates = nil

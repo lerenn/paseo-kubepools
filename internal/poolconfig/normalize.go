@@ -3,20 +3,65 @@
 package poolconfig
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 )
 
 type object = map[string]json.RawMessage
 
 func alias(fields object, canonical, legacy string) error {
 	if old, ok := fields[legacy]; ok {
-		if _, duplicate := fields[canonical]; duplicate {
-			return fmt.Errorf("set only %s or its legacy spelling %s", canonical, legacy)
+		if current, duplicate := fields[canonical]; duplicate {
+			// Compare objects independent of key order without losing integer
+			// precision or re-encoding the chosen pool and changing its revision.
+			var a, b any
+			left, right := json.NewDecoder(bytes.NewReader(current)), json.NewDecoder(bytes.NewReader(old))
+			left.UseNumber()
+			right.UseNumber()
+			if left.Decode(&a) != nil || right.Decode(&b) != nil || !reflect.DeepEqual(a, b) {
+				return fmt.Errorf("%s and %s must agree", canonical, legacy)
+			}
+		} else {
+			fields[canonical] = old
 		}
-		fields[canonical] = old
 		delete(fields, legacy)
 	}
+	return nil
+}
+
+// Compare old and new parent maps after resolving only their documented
+// child aliases. Keep the original raw definitions for revision hashing.
+func comparePools(root object, gateway bool) error {
+	if root["pools"] == nil || root["profiles"] == nil {
+		return nil
+	}
+	canonical, old := "poolChange", "profileChange"
+	if gateway {
+		canonical, old = "pool", "profile"
+	}
+	comparable := object{}
+	for _, key := range []string{"pools", "profiles"} {
+		var entries map[string]object
+		if err := json.Unmarshal(root[key], &entries); err != nil {
+			return err
+		}
+		for _, fields := range entries {
+			if err := alias(fields, canonical, old); err != nil {
+				return err
+			}
+		}
+		data, err := json.Marshal(entries)
+		if err != nil {
+			return err
+		}
+		comparable[key] = data
+	}
+	if err := alias(comparable, "pools", "profiles"); err != nil {
+		return err
+	}
+	delete(root, "profiles")
 	return nil
 }
 
@@ -25,6 +70,9 @@ func alias(fields object, canonical, legacy string) error {
 func Normalize(raw []byte, gateway bool) ([]byte, error) {
 	var root object
 	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, err
+	}
+	if err := comparePools(root, gateway); err != nil {
 		return nil, err
 	}
 	if err := alias(root, "pools", "profiles"); err != nil {

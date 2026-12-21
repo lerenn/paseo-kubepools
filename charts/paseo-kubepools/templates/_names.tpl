@@ -6,9 +6,12 @@
 {{- $old := index . 2 -}}
 {{- if and (kindIs "map" $map) (hasKey $map $old) -}}
   {{- if hasKey $map $key -}}
-    {{- fail (printf "Set only %s or its legacy spelling %s." $key $old) -}}
+    {{- if not (deepEqual (get $map $key) (get $map $old)) -}}
+      {{- fail (printf "%s and its legacy spelling %s must agree." $key $old) -}}
+    {{- end -}}
+  {{- else -}}
+    {{- $_ := set $map $key (get $map $old) -}}
   {{- end -}}
-  {{- $_ := set $map $key (get $map $old) -}}
   {{- $_ := unset $map $old -}}
 {{- end -}}
 {{- end -}}
@@ -16,27 +19,30 @@
 {{- define "kubepools.normalize" -}}
 {{- $c := .Values.controller -}}
 {{- $g := .Values.gateway -}}
+{{- range $spec := list $c.sandbox $c.poolDefaults $c.profile $c.pool -}}
+  {{- include "kubepools.alias" (list $spec "poolChange" "profileChange") -}}
+{{- end -}}
 {{- include "kubepools.alias" (list $c "poolDefaults" "sandbox") -}}
 {{- include "kubepools.alias" (list $c "pool" "profile") -}}
-{{- include "kubepools.alias" (list $c.poolDefaults "poolChange" "profileChange") -}}
-{{- include "kubepools.alias" (list $c.pool "poolChange" "profileChange") -}}
 {{- include "kubepools.alias" (list (default dict .Values.docker).admission "pool" "profile") -}}
+{{- range $routes := list $g.backends $g.pools $g.profiles -}}
+  {{- range $route := $routes -}}
+    {{- include "kubepools.alias" (list $route "pool" "profile") -}}
+  {{- end -}}
+{{- end -}}
+{{- range $all := list .Values.pools .Values.profiles $c.pools $c.profiles -}}
+  {{- range $spec := $all -}}
+    {{- include "kubepools.alias" (list $spec "poolChange" "profileChange") -}}
+  {{- end -}}
+{{- end -}}
 {{- range $scope := list .Values $c $g -}}
   {{- include "kubepools.alias" (list $scope "pools" "profiles") -}}
   {{- range $principal := $scope.principals -}}
     {{- include "kubepools.alias" (list $principal "pools" "profiles") -}}
   {{- end -}}
 {{- end -}}
-{{- if and (hasKey .Values "pools") (hasKey $c "pools") -}}
-  {{- fail "Set only one of pools and controller.pools." -}}
-{{- end -}}
-{{- range $spec := default .Values.pools $c.pools -}}
-  {{- include "kubepools.alias" (list $spec "poolChange" "profileChange") -}}
-{{- end -}}
-{{- range $routes := list $g.backends $g.pools -}}
-  {{- range $route := $routes -}}
-    {{- include "kubepools.alias" (list $route "pool" "profile") -}}
-  {{- end -}}
+{{- if and (hasKey .Values "pools") (hasKey $c "pools") (not (deepEqual .Values.pools $c.pools)) -}}
+  {{- fail "pools and controller.pools must agree." -}}
 {{- end -}}
 {{- end -}}
 

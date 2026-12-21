@@ -218,3 +218,24 @@ func TestFirecrackerDevicesStayInSidecar(t *testing.T) {
 		t.Fatal("Firecracker sidecar missing")
 	}
 }
+
+func TestPoolChangeAliasesPreserveRevisions(t *testing.T) {
+	decode := func(fields string) (Pool, error) {
+		return DecodePool("standard", json.RawMessage(strings.Replace(fixturePool, "{", "{"+fields+",", 1)))
+	}
+	old, err := decode(`"profileChange":"graceful"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fields := range []string{`"poolChange":"graceful"`, `"profileChange":"graceful","poolChange":"graceful"`} {
+		got, err := decode(fields)
+		if err != nil || got.PoolChange != old.PoolChange || got.executionRevision != old.executionRevision || got.settingsRevision != old.settingsRevision {
+			t.Fatal("matching aliases changed a pool revision", err)
+		}
+	}
+	for _, fields := range []string{`"poolChange":"immediate","profileChange":"graceful"`, `"poolChange":"immediate","profileChange":null`} {
+		if _, err := decode(fields); err == nil {
+			t.Fatal("accepted conflicting pool changes")
+		}
+	}
+}

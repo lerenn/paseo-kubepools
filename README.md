@@ -17,7 +17,7 @@ An administrator installs the Gateway and backend controllers with Helm. The Pas
 
 A caller other than the New workspace screen can pick the Execution through workspace metadata: [contract](docs/workspace-metadata.md).
 
-The controller creates a pod on first use. Agents and terminals in the same workspace share the pod. Archiving the workspace, disabling its opt-in or using **Stop workspace** requests pod deletion. The pool's idle timeout also reclaims unused pods. Worktree data persists on the shared volume. To change pools, confirm stopping an existing workspace first. Running processes and ephemeral state are lost when the pod is deleted.
+On first use, the controller assigns a matching warm workspace if one is ready. Otherwise it starts a new Pod. The Paseo workspace ID stays the same across Pod replacements. Agents and terminals in that workspace share the active Pod. Archiving the workspace, disabling its opt-in or using **Stop workspace** requests pod deletion. The pool's idle timeout also reclaims unused pods. Worktree data persists on the shared volume. To change pools, confirm stopping an existing workspace first. Running processes and ephemeral state are lost when the pod is deleted.
 
 See [Manual parking](docs/manual-parking.md) for workspace enrollment, storage lifetimes and optional temporary Jobs.
 

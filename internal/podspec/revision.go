@@ -52,6 +52,9 @@ func executionRevisions(data []byte) (string, string, error) {
 		for _, field := range fields {
 			// Preserve the original wire key in revision hashes.
 			if field.key == "poolChange" {
+				if slices.ContainsFunc(fields, func(f jsonField) bool { return f.key == "profileChange" }) {
+					continue // identical legacy key already occupies its original position
+				}
 				field.key = "profileChange"
 			}
 			if !slices.Contains(skip, field.key) {

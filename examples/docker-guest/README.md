@@ -16,7 +16,7 @@ Pod and the managed Docker workspace shape in the dedicated namespace.
    controller image.
 2. Every workspace pod carries the [MCP relay](../../docs/setup-advanced.md#paseo-mcp-tools-in-workspaces).
    Set the CEL variables `mcpRelayCA` to the CA Secret name and
-   `mcpRelayUpstream` to the exact upstream URL from `poolDefaults.mcpRelay`. The
+   `mcpRelayUpstream` to the exact upstream URL from `controller.poolDefaults.mcpRelay`. The
    policy denies workspace pods without the relay or with any other relay shape.
 3. Confirm the guest uses per-controller service account credentials. The
    example expects the ReplicaSet controller to authenticate as
@@ -42,7 +42,7 @@ Pod and the managed Docker workspace shape in the dedicated namespace.
 ```yaml
 controller:
   image: registry.example.invalid/paseo-workspace@sha256:<approved-digest>
-  workspace:                                # shared by every workspace of this backend
+  poolDefaults:                           # shared by every workspace of this backend
     mcpRelay:
       upstreamURL: https://mcp.internal.example/mcp/agents
       caSecretName: paseo-mcp-ca
@@ -54,6 +54,8 @@ controller:
       claimName: docker-repositories
       basePath: /shared/repositories
       subPath: repositories
+    container:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000}
     podSpec:
       serviceAccountName: default
   pool:
@@ -61,6 +63,7 @@ controller:
     docker:
       enabled: true
       image: registry.example.invalid/docker-dind@sha256:<approved-digest>
+      socketGroup: 1000
       sizeLimit: 10Gi
 ```
 

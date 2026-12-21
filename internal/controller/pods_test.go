@@ -39,7 +39,7 @@ func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
 	claimed.Metadata.CreationTimestamp = &now
 	terminated := makePod("terminated", "paseo", "standard", "owner")
 	terminated.Status.Phase = "Failed"
-	client := &stubSandboxClient{items: []leadership.WorkspacePod{
+	client := &stubWorkspaceClient{items: []leadership.WorkspacePod{
 		warm, claimed, terminating, terminated,
 		makePod("foreign-principal", "other", "standard", "owner"),
 		makePod("foreign-owner", "paseo", "standard", "other"),

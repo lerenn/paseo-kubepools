@@ -36,7 +36,7 @@ So every workspace pod, for every pool, mounts the Git directory read-only and o
 | Standalone checkout (`.git` directory) | `.git` is a read-only mount, so it can't be written or renamed away. `objects` and `refs` are read-write, and reflogs are pod-local. Its HEAD and index live in `.git` itself, so Git in such a workspace is read-mostly: status, log, diff and creating branches work; commits and fetches don't. The plugin logs a warning when it launches one. |
 | Not a Git checkout | Nothing. |
 
-In a linked worktree, `git commit`, `git fetch`, `git status` and branch work run as before. What fails in a poolDefaults:
+In a linked worktree, `git commit`, `git fetch`, `git status` and branch work run as before. The following operations are restricted inside a workspace.
 - anything that writes the repository config: `git config`, `git remote add`, `git push -u`. Use `git push origin HEAD`.
 - packing refs: `git gc` and `git pack-refs`;
 - deleting a packed branch or pruning packed remote branches: `git branch -d`, `git fetch --prune`;
@@ -71,7 +71,7 @@ Limits:
 
   Until Paseo runs its Git with the same settings (see [the proposal](git-hardening-proposal.md)), review unexpected submodules and hooks before working in a pool-backed workspace on the daemon.
 - Paseo creates local (local) workspaces from `refs/heads/<base>` or `refs/remotes/origin/<base>` without fetching or checking them, and reads objects without re-hashing them. Workspaces of the same repository can write both, so a local workspace created after a workspace moved a branch or replaced an object checks out content that workspace chose, and Paseo's own `paseo.json` setup runs it on the daemon. The plugin's worktree setup verifies its base and files (see [worktree setup](#submodules-and-worktree-setup)); Paseo's local workspaces don't. Until Paseo does (see [the proposal](git-hardening-proposal.md)), create local workspaces of such a repository from a fresh fetch, and check `git log origin/<base>` against the remote.
-- In a directory outside a Git checkout, an agent can run `git init` and write any config. Git run there later on the daemon would read it. Don't run Git on the daemon in such a workspace after sandboxing it.
+- In a directory outside a Git checkout, an agent can run `git init` and write any config. Git run there later on the daemon would read it. Don't run Git on the daemon in that directory after letting agents use it in a workspace.
 - The privileged Docker sidecar can remount anything in its pod, so these mounts don't contain a Docker workspace. Grant Docker only to trusted workspaces, as before.
 
 **Upgrade.**
@@ -113,7 +113,7 @@ The command runs on the daemon, as the daemon user with its Git and credentials.
 How it runs:
 - It starts as soon as the workspace is created and its checkout reached its base, and runs once per workspace.
 - It runs only while no workspace process has run in the worktree, so the worktree holds committed content only. A warm pod that only mounts it doesn't count.
-- When it succeeds, the plugin starts the workspace's workspace with the submodules it created. A pod started earlier without them is replaced, before anything runs in it.
+- When it succeeds, the plugin launches the workspace with the new submodules mounted. The controller replaces any Pod started without those mounts before running a command.
 - Launches wait for it. The hook waits as long as Paseo allows. Then the launcher waits, printing `workspace setup in progress (N s)`, up to the timeout for terminals, commands and Claude. For other agent providers, which give up on a slow start by themselves, it waits 25 s and then says to send the message again when the workspace shows Ready.
 - The workspace row shows Setting up…, Ready or Setup failed.
 - A failure stays failed, with the end of the command's error output (values that look like credentials are masked). Launches in that workspace fail until you fix the cause and press Retry setup in KubePools → Workspaces. It is never retried automatically.
@@ -483,7 +483,7 @@ controllers:
       podSpec: {securityContext: {supplementalGroups: [1000]}}
 ```
 
-`workspace` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes`, `warmPoolCount` and `poolChange`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
+`poolDefaults` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes`, `warmPoolCount` and `poolChange`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
 
 A pool may set only:
 - `id`, `label`, `description` (one line of up to 200 characters, shown under the pool in **Execution**), `image` and `admission`;
@@ -495,7 +495,7 @@ A pool may set only:
 
 Any other key fails the render with a message that names it. Mounts, the MCP relay, session persistence and security contexts therefore come from the shared block alone, and no pool can weaken them.
 
-A Docker backend with [guest admission](#optional-docker-pool-for-trusted-workspaces) accepts no sidecars, optional mounts or extra main-container mounts, and only the `serviceAccountName` (`default`), `imagePullSecrets`, `securityContext`, `nodeSelector`, `affinity`, `tolerations` and `topologySpreadConstraints` pod fields. The shared block applies to it too, so keep sidecars, optional mounts and other pod fields such as `runtimeClassName` or `priorityClassName` out of `workspace` and set them in the pools of the backends that use them.
+A Docker backend with [guest admission](#optional-docker-pool-for-trusted-workspaces) accepts no sidecars, optional mounts or extra main-container mounts, and only the `serviceAccountName` (`default`), `imagePullSecrets`, `securityContext`, `nodeSelector`, `affinity`, `tolerations` and `topologySpreadConstraints` pod fields. The shared block applies to it too, so keep sidecars, optional mounts and other pod fields such as `runtimeClassName` or `priorityClassName` out of `poolDefaults` and set them in the pools of the backends that use them.
 
 The chart merges the two into one pool:
 1. Maps merge key by key, and the pool's value wins where it may set one.
@@ -690,7 +690,7 @@ The controller never releases a session writer it can't confirm stopped. A works
 
 - the controller log, on every sweep, with the pod, its UID, the workspace and the elapsed time;
 - a `SessionWriterUnconfirmed` Warning Event on the pod, at most once an hour (`kubectl describe pod <pod>`);
-- the workspace's workspace status in **KubePools → Workspaces**, shown as "Stuck stopping, ask an administrator".
+- the workspace status in **KubePools → Workspaces**, shown as "Stuck stopping, ask an administrator".
 
 The workspace can't run again until an administrator confirms that the old writer is gone. Grace-0 force deletes and lost nodes cause this. Normal stops don't.
 
@@ -841,7 +841,7 @@ supplies the files and configures its Git transport. Set
 Gateway connection ID and pool ID, for example
 `{"standard":{"standard":["/home/paseo/.config/git-credentials/kubepools"]}}`.
 Use the canonical daemon paths of the mounted files. The publisher includes
-their file metadata in that pool's pool revision, causing the controller
+their file metadata in the pool revision, causing the controller
 to replace unclaimed warm pods when the files change. The plugin does not
 read credential contents.
 
@@ -913,7 +913,7 @@ kubectl -n <namespace> logs deploy/<controller> | grep '"workspace failed"'
 ### When a pool changes
 <a name="pool-change"></a>
 
-Changing a pool (resources, environment, mounts, sidecars) restarts the controller with the new settings. Workspace pods built from the old settings are not refused any more. The next launch in such a workspace replaces its pod through the normal path: a `"workspace deleted"` JSON line with reason `pool-changed`, a `SandboxDeleted` Event, and a replacement with the new settings. The daemon log and the workspace badge say `restarted (pool changed)`. An agent whose turn ended when the controller restarted is reopened on the new pod and told once: "The workspace was restarted because its pool changed. Running processes and Docker containers were lost. Continue where you left off."
+Changing a pool (resources, environment, mounts, sidecars) restarts the controller with the new settings. Workspace pods built from the old settings are not refused any more. The next launch in such a workspace replaces its pod through the normal path: a `"workspace deleted"` JSON line with reason `profile-changed`, a `SandboxDeleted` Event, and a replacement with the new settings. The daemon log and the workspace badge say `restarted (pool changed)`. An agent whose turn ended when the controller restarted is reopened on the new pod and told once: "The workspace was restarted because its pool changed. Running processes and Docker containers were lost. Continue where you left off."
 
 Only settings that shape the pod count: a new label, description, idle time, warm-pool size or `poolChange` doesn't replace running workspaces. (Workspaces started before this release compare the whole pool, so any edit replaces them once.)
 

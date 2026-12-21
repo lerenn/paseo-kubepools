@@ -748,7 +748,7 @@ function submoduleFixture() {
     mkdir -p .git/hooks .git/info .git/worktrees .git/paseo-sandbox-reserved .git/refs/replace
     for module in .git/modules/s* .git/modules/s0/modules/nest; do mkdir -p $module/refs/replace; done`);
 }
-// The worktree setup a daemon runs before a workspace's first sandbox: each submodule path becomes a
+// The worktree setup a daemon runs before the first launch of a workspace: each submodule path becomes a
 // worktree of its shared repository. Returns the submodule list a launch reports.
 function adoptedWorktree(name) {
   const root = `${worktrees}/abcd1234/${name}`;
@@ -936,7 +936,7 @@ async function poolChange(id, port, namespace, launch, starts, root) {
   assert.deepEqual(refusals, [], "no launch was refused while the pod was replaced");
   assert.deepEqual(starts.filter(({ replaced: r }) => r).map(({ replaced: r }) => r.reason), ["ProfileChanged"]);
   assert.equal(replaced.spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
-  await eventually(`${id} profile-change event`, () =>
+  await eventually(`${id} pool change event`, () =>
     JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", "reason=SandboxDeleted", "-o", "json")).items
       .some(({ involvedObject, message }) => involvedObject.uid === before.metadata.uid && /Reason: profile-changed\./.test(message)));
   const after = await exec(port, "ws", root, "echo ok");

@@ -374,7 +374,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
       {{- end -}}
       {{- if $enabled -}}
         {{- range index $files $provider -}}
-          {{- /* Sandboxes mount the plugin's credential mirror, never the daemon's own files. */ -}}
+          {{- /* Workspaces mount the plugin's credential mirror, never the daemon's own files. */ -}}
           {{- $mounts = append $mounts (dict "subPath" (printf ".paseo-sandbox/credentials/%s" .) "mountPath" (printf "/home/paseo/%s" .) "access" "ro") -}}
         {{- end -}}
       {{- end -}}

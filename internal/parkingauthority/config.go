@@ -158,7 +158,7 @@ func bounded(path string, n int64) ([]byte, error) {
 	return b, nil
 }
 
-type pair struct{ principal, sandbox string }
+type pair struct{ principal, instance string }
 type pool struct {
 	targets map[pair]Target
 	accept  bool
@@ -210,7 +210,7 @@ func enroll(c Config) (pool, error) {
 			}
 			seen[s] = true
 		}
-		h := hash(encoded([]any{"parking.enrollment.v1", c.Service, index.sandbox, a}))
+		h := hash(encoded([]any{"parking.enrollment.v1", c.Service, index.instance, a}))
 		p.targets[index] = Target{nil, nil, a, index, h, c.ControllerLeaf, p.accept}
 	}
 	return p, nil

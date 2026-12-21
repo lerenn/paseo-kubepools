@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { checkController } from "./check.js";
 
 test("checks credential files independently before making controller requests", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "sandbox-check-"));
+  const directory = await mkdtemp(join(tmpdir(), "workspace-check-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
   const tokenFile = join(directory, "token");
@@ -46,7 +46,7 @@ test("pool discovery keeps resource metadata optional and preserves configured q
 });
 
 test("a rejected Gateway identity prevents sending a credential", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "sandbox-check-"));
+  const directory = await mkdtemp(join(tmpdir(), "workspace-check-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const tokenFile = join(directory, "token");
   await writeFile(tokenFile, "token-secret");

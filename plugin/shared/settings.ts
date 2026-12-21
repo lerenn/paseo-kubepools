@@ -40,13 +40,16 @@ export const poolRequiredMessage =
   "Select an authorized pool in New workspace → Execution when creating a workspace in a pool.";
 
 // Translate only the documented keys, before Zod can strip unknown input.
-// Mixing spellings is ambiguous even for booleans or empty allowlists.
+// These settings are scalars or ordered lists of strings. Keep false and [] explicit.
 function alias(key: string, legacy: string) {
   return (input: unknown, ctx: z.RefinementCtx) => {
     if (!input || typeof input !== "object" || Array.isArray(input) || !Object.hasOwn(input, legacy)) return input;
     const { [legacy]: value, ...rest } = input as Record<string, unknown>;
     if (Object.hasOwn(rest, key)) {
-      ctx.addIssue({ code: "custom", path: [key], message: "Set only " + key + " or " + legacy + "." });
+      const current = rest[key];
+      if (current === value || (Array.isArray(current) && Array.isArray(value) &&
+          current.length === value.length && current.every((item, index) => item === value[index]))) return rest;
+      ctx.addIssue({ code: "custom", path: [key], message: key + " and " + legacy + " must agree." });
       return z.NEVER;
     }
     return { ...rest, [key]: value };

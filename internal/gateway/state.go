@@ -25,7 +25,7 @@ type Record struct {
 	Principal  string `json:"principal"`
 }
 
-// WorkspaceKey and SandboxPath preserve the identifiers of existing workspaces.
+// WorkspaceKey and WorkspacePath preserve the identifiers of existing workspaces.
 func WorkspaceKey(principal, workspace string) string {
 	return pairHash(principal, workspace)
 }

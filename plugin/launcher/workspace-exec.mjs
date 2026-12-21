@@ -46,7 +46,7 @@ while (args.length) {
   else if (flag === "--ca-file") options.caFile = value;
   else if (flag === "--workspace") options.workspace = value;
   else if (flag === "--pool" || flag === "--profile") {
-    if (options.pool !== undefined) fail("Specify --pool once (legacy --profile is also accepted).");
+    if (options.pool !== undefined && options.pool !== value) fail("--pool and --profile must agree.");
     options.pool = value;
   }
   else if (flag === "--privileged") options.privileged = value;

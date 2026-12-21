@@ -23,12 +23,23 @@ normalized=$(mktemp)
 filtered=$(mktemp)
 trap 'rm -f -- "$normalized" "$filtered"' EXIT
 yq -e '
-  select((has("sandbox") and has("poolDefaults")) | not) |
-  select((.controllers // {}) | to_entries | map(.value) | all_c((has("profile") and has("pool") or has("profiles") or has("sandbox")) | not)) |
+  select([.poolDefaults, .sandbox, .controllers[]?.pool, .controllers[]?.profile] |
+    all_c(((has("poolChange") and has("profileChange")) | not) or (.poolChange == .profileChange))) |
+  ((select(has("sandbox")) | .sandbox, select(has("poolDefaults")) | .poolDefaults,
+    select(has("controllers")) | .controllers[] | select(has("profile")) | .profile, select(has("controllers")) | .controllers[] | select(has("pool")) | .pool) |
+    select(has("profileChange"))) |= (.poolChange = .profileChange | del(.profileChange)) |
+  select(((has("sandbox") and has("poolDefaults")) | not) or
+    ((.sandbox | sort_keys(..) | to_json(0)) == (.poolDefaults | sort_keys(..) | to_json(0)))) |
+  select((.controllers // {}) | to_entries | map(.value) | all_c(
+    ((has("profiles") or has("sandbox")) | not) and
+    (((has("profile") and has("pool")) | not) or
+     ((.profile | sort_keys(..) | to_json(0)) == (.pool | sort_keys(..) | to_json(0)))))) |
+  del(select(has("poolDefaults")) | .sandbox) |
+  del(.controllers[]? | select(has("pool")) | .profile) |
   (select(has("sandbox")) | .sandbox | key) = "poolDefaults" |
   (select(has("controllers")) | .controllers[] | select(has("profile")) | .profile | key) = "pool"
 ' -- "$values" > "$normalized" || {
-  echo "Use only one spelling per setting: poolDefaults (formerly sandbox) and controllers.<id>.pool (formerly profile). Shared defaults belong at the root." >&2
+  echo "poolDefaults and sandbox must agree, as must controllers.<id>.pool and profile, and poolChange and profileChange. Shared defaults belong at the root." >&2
   exit 1
 }
 values=$normalized
