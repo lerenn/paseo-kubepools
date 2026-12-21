@@ -1,10 +1,13 @@
 package sessionstorage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
@@ -13,9 +16,11 @@ import (
 // Owner records only the current writer and per-route digest translations.
 // No prior Service or DNS name is needed after a completed cutover.
 type Owner struct {
-	Name, UID, Claim, ClaimUID, Volume string
-	Keys                               map[string]string
+	Name, UID, Claim, ClaimUID, Volume, Digest string
+	Keys                                       map[string]string
 }
+
+var transferDigest = regexp.MustCompile("^[0-9a-f]{64}$")
 
 const ownerFile = "pool-owner.json"
 const pending = "pool-transition"
@@ -29,8 +34,12 @@ func (s *Store) Owner() (Owner, error) {
 	if err != nil {
 		return o, err
 	}
-	if json.Unmarshal(data, &o) != nil || o.Name == "" || o.UID == "" || o.Claim == "" || o.ClaimUID == "" || o.Volume == "" || o.Keys == nil {
+	if json.Unmarshal(data, &o) != nil || o.Name == "" || o.UID == "" || o.Claim == "" || o.ClaimUID == "" || o.Volume == "" || o.Keys == nil || !transferDigest.MatchString(o.Digest) {
 		return Owner{}, errors.New("invalid session owner")
+	}
+	canonical, err := json.Marshal(o)
+	if err != nil || !bytes.Equal(data, append(canonical, '\n')) {
+		return Owner{}, errors.New("noncanonical session owner")
 	}
 	seen := map[string]bool{}
 	for k, v := range o.Keys {
@@ -95,21 +104,36 @@ func (s *Store) DrainedKeys() (map[string]bool, error) {
 	return keys, nil
 }
 
-// Transfer runs offline after all controllers and the Gateway have stopped.
-// A failed write leaves a durable startup interlock. Re-run the same plan.
-func (s *Store) Transfer(plan string, owner Owner, update func() error) error {
-	path := filepath.Join(s.root, pending)
-	if err := os.Symlink(plan, path); err != nil {
-		prior, e := os.Readlink(path)
-		if e != nil || prior != plan {
+// PendingTransfer distinguishes a clean store from a malformed interlock.
+func (s *Store) PendingTransfer() (string, error) {
+	digest, err := os.Readlink(filepath.Join(s.root, pending))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || !transferDigest.MatchString(digest) {
+		return "", errors.New("invalid controller transition")
+	}
+	return digest, nil
+}
+
+// BeginTransfer must be durable before either offline writer changes state.
+func (s *Store) BeginTransfer(plan string) error {
+	if !transferDigest.MatchString(plan) {
+		return errors.New("invalid transfer digest")
+	}
+	if err := os.Symlink(plan, filepath.Join(s.root, pending)); err != nil {
+		if prior, e := s.PendingTransfer(); e != nil || prior != plan {
 			return errors.New("another controller transfer is pending")
 		}
 	}
-	if err := s.syncDirectory(s.root); err != nil {
-		return err
-	}
-	if err := update(); err != nil {
-		return err
+	return s.syncDirectory(s.root)
+}
+
+// CommitOwner replaces the receipt last. An interrupted rename may already
+// have succeeded. The caller must independently verify it before unlocking.
+func (s *Store) CommitOwner(owner Owner) error {
+	if digest, err := s.PendingTransfer(); err != nil || digest == "" || digest != owner.Digest {
+		return errors.New("missing or changed pending transfer")
 	}
 	f, err := os.CreateTemp(s.root, ".owner-")
 	if err != nil {
@@ -119,14 +143,36 @@ func (s *Store) Transfer(plan string, owner Owner, update func() error) error {
 	if err = errors.Join(json.NewEncoder(f).Encode(owner), f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), filepath.Join(s.root, ownerFile)); err != nil {
+	return os.Rename(f.Name(), filepath.Join(s.root, ownerFile))
+}
+
+// FinishTransfer is also the only path for a retry after the rename. Never
+// reconstruct a marker or repair destination data during that retry.
+func (s *Store) FinishTransfer(owner Owner, marker string, verify func() error) error {
+	return s.finishTransfer(owner, marker, verify, s.syncDirectory, os.Remove)
+}
+
+func (s *Store) finishTransfer(owner Owner, marker string, verify func() error, syncDir, unlink func(string) error) error {
+	if err := syncDir(s.root); err != nil {
 		return err
 	}
-	if err = s.syncDirectory(s.root); err != nil {
+	if err := verify(); err != nil {
 		return err
 	}
-	if err = os.Remove(path); err != nil {
-		return err
+	got, err := s.Owner()
+	if err != nil || got.Name != owner.Name || got.UID != owner.UID || got.Claim != owner.Claim ||
+		got.ClaimUID != owner.ClaimUID || got.Volume != owner.Volume || !maps.Equal(got.Keys, owner.Keys) ||
+		got.Digest == "" || got.Digest != owner.Digest {
+		return errors.New("destination receipt mismatch")
 	}
-	return s.syncDirectory(s.root)
+	if digest, err := s.PendingTransfer(); err != nil || digest != marker || marker != "" && marker != owner.Digest {
+		return errors.New("transfer interlock changed")
+	}
+	if marker != "" {
+		if err := unlink(filepath.Join(s.root, pending)); err != nil {
+			return err
+		}
+	}
+	// The unlink may have succeeded before an interrupted final directory sync.
+	return syncDir(s.root)
 }

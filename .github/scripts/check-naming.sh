@@ -29,6 +29,7 @@ for component in standard docker gateway; do
   done
   diff -u "$work/$component-${shared##*/}" "$work/$component-legacy"
 done
+test "$(yq 'select(.kind == "Deployment") | .spec.template.spec.securityContext.runAsUser' "$work/gateway-legacy")" = 1000
 yq '.sandbox = {}' "$shared" > "$work/conflict"
 reject "$helper" "$work/conflict" standard
 "$helper" "$shared" standard > "$work/backend"
@@ -43,6 +44,7 @@ render() {
 references() {
   jq -e --arg service "$1" --arg deployment "$2" '
     .Deployment as $d | $d.spec.template.spec as $spec |
+    $spec.containers[0].securityContext.runAsUser == 10001 and
     $d.metadata.name == $deployment and
     $d.spec.selector.matchLabels == .Service.spec.selector and
     $d.spec.selector.matchLabels == $d.spec.template.metadata.labels and

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -58,6 +57,11 @@ func (p TransferPlan) check() error {
 			return errors.New("expected exact Service UID and HTTPS service.namespace.svc origin")
 		}
 	}
+	// Only this dual-prefix reader can enforce a destination receipt. Its
+	// managed-by label is independent of the name prefix and Service name.
+	if p.To.LegacyLabels {
+		return errors.New("destination requires the current managed-by label")
+	}
 	// Compare ordered pool definitions before accepting either pair of revisions.
 	// Only an exact HTTPS authority and the generated SSH ConfigMap may change.
 	old, newDNS := p.From.dns(p.Namespace), p.To.dns(p.Namespace)
@@ -84,13 +88,13 @@ func (p TransferPlan) check() error {
 			return errors.New("session claim mismatch")
 		}
 	}
-	seen := map[string]bool{}
+	seen, uids, volumes := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, q := range p.Inventory {
 		m := q.Metadata
-		if seen[m.Name] || m.DeletionTimestamp != nil || len(m.Owners) != 0 || q.Status.Phase != "Bound" || m.UID == "" || q.Spec.VolumeName == "" || p.Claims[m.Name] != (claimPin{m.UID, q.Spec.VolumeName}) {
+		if m.Name == "" || seen[m.Name] || uids[m.UID] || volumes[q.Spec.VolumeName] || m.DeletionTimestamp != nil || len(m.Owners) != 0 || q.Status.Phase != "Bound" || m.UID == "" || q.Spec.VolumeName == "" || p.Claims[m.Name] != (claimPin{m.UID, q.Spec.VolumeName}) {
 			return errors.New("claim ownership, UID or bound volume mismatch")
 		}
-		seen[m.Name] = true
+		seen[m.Name], uids[m.UID], volumes[q.Spec.VolumeName] = true, true, true
 	}
 	if len(seen) != len(p.Claims) {
 		return errors.New("incomplete claim inventory")
@@ -118,6 +122,9 @@ func (e TransferEndpoint) shape(c *Controller, r coldLaunch) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := r.verifyStorage(m); err != nil {
+		return "", err
+	}
 	pod := m.object.(podspec.Pod)
 	if e.LegacyLabels {
 		pod.Metadata.Labels[managedLabel] = legacyManager
@@ -125,16 +132,96 @@ func (e TransferEndpoint) shape(c *Controller, r coldLaunch) (string, error) {
 	return revision(pod), nil
 }
 
+// Rebuild the complete claim set independently from each rendered Pod. A
+// repeated mount of the same claim is one pin. No temporary claim may survive.
+func (r coldLaunch) verifyStorage(m podManifest) error {
+	spec, err := m.storage()
+	if err != nil {
+		return err
+	}
+	required := map[string]claimPin{}
+	var temporary []string
+	for _, raw := range spec.Volumes {
+		v, err := classify(raw)
+		if err != nil {
+			return err
+		}
+		if v.Claim != "" {
+			required[v.Claim] = r.Claims[v.Claim]
+		}
+		if v.Kind == "ephemeral" {
+			temporary = append(temporary, r.Sandbox+"-"+v.Name)
+		}
+	}
+	if !maps.Equal(required, r.Claims) || !slices.Equal(temporary, r.Temporary) {
+		return errors.New("parked claims do not match rendered storage")
+	}
+	return nil
+}
+
 type TransferReport struct {
 	Pools                      map[string][2][2]string
 	Routes, Sessions, Journals int
-	Digest                     string
+	Digest, RouteDigest        string
+	AwaitingRoutes             bool
 }
 
-// Transfer first validates the entire inventory. The digest covers both
-// revisions, all input bytes and actual persisted identities. Never print
-// workspace IDs, mount paths or pool configuration in a report.
-func (p TransferPlan) Transfer(store *sessionstorage.Store, routes gateway.RouteStore, approve string) (report TransferReport, err error) {
+type journalChange struct {
+	seq int
+	raw []byte
+}
+
+type transferState struct {
+	TransferReport
+	owner     sessionstorage.Owner
+	pending   string
+	committed bool
+	journals  map[string]journalChange
+}
+
+// Transfer first validates the entire inventory. Never print workspace IDs,
+// mount paths or pool configuration in a report. On a populated Gateway,
+// interlock the sessions before the separate Gateway UID changes any routes.
+func (p TransferPlan) Transfer(store *sessionstorage.Store, readRoutes func() (RouteExport, error), approve string) (TransferReport, error) {
+	state, err := p.inspect(store, readRoutes)
+	if err != nil || approve == "" {
+		return state.TransferReport, err
+	}
+	if approve != state.Digest {
+		return TransferReport{}, errors.New("reviewed inventory changed")
+	}
+	if !state.committed {
+		if err := store.BeginTransfer(approve); err != nil {
+			return TransferReport{}, err
+		}
+		state.pending = approve
+		if state.AwaitingRoutes {
+			return state.TransferReport, nil
+		}
+		for _, name := range slices.Sorted(maps.Keys(state.journals)) {
+			item := state.journals[name]
+			if err := store.AppendParking(name, item.seq, item.raw); err != nil {
+				return TransferReport{}, err
+			}
+		}
+		if err := store.CommitOwner(state.owner); err != nil {
+			return TransferReport{}, err
+		}
+	}
+	err = store.FinishTransfer(state.owner, state.pending, func() error {
+		got, err := p.inspect(store, readRoutes)
+		if err != nil {
+			return err
+		}
+		if !got.committed || got.Digest != approve || got.pending != state.pending {
+			return errors.New("destination readback failed")
+		}
+		return nil
+	})
+	return state.TransferReport, err
+}
+
+func (p TransferPlan) inspect(store *sessionstorage.Store, readRoutes func() (RouteExport, error)) (report transferState, err error) {
 	if err = p.check(); err != nil {
 		return
 	}
@@ -161,7 +248,12 @@ func (p TransferPlan) Transfer(store *sessionstorage.Store, routes gateway.Route
 	}
 	pin := p.Claims[p.SessionClaim]
 	owner := sessionstorage.Owner{Name: p.To.Name, UID: p.To.UID, Claim: p.SessionClaim, ClaimUID: pin.UID, Volume: pin.Volume, Keys: map[string]string{}}
-	if prior.Name != "" && (prior.Name != p.From.Name || prior.UID != p.From.UID || prior.Claim != owner.Claim || prior.ClaimUID != pin.UID || prior.Volume != pin.Volume) {
+	report.pending, err = store.PendingTransfer()
+	if err != nil {
+		return
+	}
+	report.committed = prior.Name == owner.Name && prior.UID == owner.UID
+	if prior.Name != "" && (!report.committed && (prior.Name != p.From.Name || prior.UID != p.From.UID) || prior.Claim != owner.Claim || prior.ClaimUID != pin.UID || prior.Volume != pin.Volume) {
 		return report, errors.New("source session ownership mismatch")
 	}
 	type binding struct{ principal, pool string }
@@ -172,7 +264,12 @@ func (p TransferPlan) Transfer(store *sessionstorage.Store, routes gateway.Route
 		}
 		src := instanceName(p.From.Name, principal, id)
 		dst := instanceName(p.To.Name, principal, id)
-		if original := prior.Keys[src]; original != "" {
+		if report.committed {
+			src = prior.Keys[dst]
+			if src == "" {
+				return errors.New("missing destination workspace key")
+			}
+		} else if original := prior.Keys[src]; original != "" {
 			src = original
 		}
 		if _, ok := known[src]; ok || owner.Keys[dst] != "" {
@@ -187,48 +284,29 @@ func (p TransferPlan) Transfer(store *sessionstorage.Store, routes gateway.Route
 			return
 		}
 	}
-	if err = routes.Check(); err != nil {
-		return
-	}
-	entries, err := os.ReadDir(routes.Directory)
+	export, err := readRoutes()
 	if err != nil {
-		return
+		return report, err
 	}
-	updates := map[string]gateway.Record{}
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		if !entry.Type().IsRegular() {
-			return report, errors.New("unexpected route entry")
-		}
-		key := strings.TrimSuffix(entry.Name(), ".json")
-		record, e := routes.Load(key)
-		if e != nil {
-			return report, e
-		}
-		if record.Backend != p.Backend {
-			if record.Origin == p.From.origin() || record.Origin == p.To.origin() {
-				return report, errors.New("ambiguous backend identity")
-			}
-			continue
-		}
+	target, digest, err := p.routeTarget(export)
+	if err != nil {
+		return report, err
+	}
+	report.RouteDigest = digest
+	report.AwaitingRoutes = !maps.Equal(target, export.Records)
+	for key, record := range export.Records {
 		pool, ok := from.pools[record.Pool]
-		if !ok || pool.docker != record.Privileged || record.Alias == "" || record.Origin != p.From.origin() && record.Origin != p.To.origin() {
+		if !ok || pool.docker != record.Privileged || record.Alias == "" ||
+			report.committed && record.Origin != p.To.origin() ||
+			!report.committed && report.pending == "" && record.Origin != p.From.origin() {
 			return report, errors.New("route does not match the reviewed backend")
 		}
 		id := strings.TrimPrefix(gateway.WorkspacePath(key, record.Alias), "/v1/sandboxes/")
 		if err = register(record.Principal, id, record.Pool); err != nil {
 			return
 		}
-		record.Origin = p.To.origin()
-		updates[key] = record
 	}
-	type change struct {
-		seq int
-		raw []byte
-	}
-	journals := map[string]change{}
+	report.journals = map[string]journalChange{}
 	evidence := map[string]string{}
 	for name := range keys {
 		key, _ := workspaceid.Pair(name)
@@ -249,7 +327,7 @@ func (p TransferPlan) Transfer(store *sessionstorage.Store, routes gateway.Route
 			continue
 		}
 		var r parkingRecord
-		if json.Unmarshal(raw, &r) != nil || r.Launch.Sandbox != name || r.Launch.Principal != b.principal || b.pool != "" && r.Launch.Pool != b.pool || r.Launch.PodUID == "" || r.Launch.Session != inode || r.State != "parking" || len(r.History) == 0 || r.History[len(r.History)-1].Action != "park" || len(r.Launch.Claims) == 0 {
+		if json.Unmarshal(raw, &r) != nil || !bytes.Equal(raw, wireJSON(r)) || r.Launch.Sandbox != name || r.Launch.Principal != b.principal || b.pool != "" && r.Launch.Pool != b.pool || r.Launch.PodUID == "" || r.Launch.Session != inode || r.State != "parking" || len(r.History) == 0 || r.History[len(r.History)-1].Action != "park" || len(r.Launch.Claims) == 0 {
 			return report, errParkingUnavailable
 		}
 		for claim, ref := range r.Launch.Claims {
@@ -270,46 +348,27 @@ func (p TransferPlan) Transfer(store *sessionstorage.Store, routes gateway.Route
 		if e != nil {
 			return report, e
 		}
-		if r.Launch.ServiceUID == p.From.UID && r.Launch.Shape == before {
+		if !report.committed && r.Launch.ServiceUID == p.From.UID && r.Launch.Shape == before {
 			r.Launch.ServiceUID, r.Launch.Shape = p.To.UID, after
-			journals[name] = change{seq, wireJSON(r)}
-		} else if r.Launch.ServiceUID != p.To.UID || r.Launch.Shape != after {
+			report.journals[name] = journalChange{seq, wireJSON(r)}
+		} else if (!report.committed && report.pending == "") || r.Launch.ServiceUID != p.To.UID || r.Launch.Shape != after {
 			return report, errParkingUnavailable
 		}
-		evidence[name] = revision(r)
-	}
-	report.Routes, report.Sessions, report.Journals = len(updates), len(keys), len(journals)
-	report.Digest = revision([]any{p, owner, evidence, updates, report.Pools})
-	if approve == "" {
-		return report, nil
-	}
-	if approve != report.Digest {
-		return report, errors.New("reviewed inventory changed")
-	}
-	err = store.Transfer(approve, owner, func() error {
-		for _, name := range slices.Sorted(maps.Keys(journals)) {
-			item := journals[name]
-			if e := store.AppendParking(name, item.seq, item.raw); e != nil {
-				return e
-			}
+		history, e := store.ParkingDigest(name, seq, report.journals[name].raw)
+		if e != nil {
+			return report, e
 		}
-		for _, key := range slices.Sorted(maps.Keys(updates)) {
-			current, e := routes.Load(key)
-			if e != nil {
-				return e
-			}
-			if current == updates[key] {
-				continue
-			}
-			current.Origin = p.To.origin()
-			if current != updates[key] {
-				return errors.New("route changed during transfer")
-			}
-			if e = routes.Save(key, current); e != nil {
-				return e
-			}
-		}
-		return nil
-	})
-	return
+		evidence[name] = revision([]any{inode, history})
+	}
+	report.Routes, report.Sessions, report.Journals = len(target), len(keys), len(report.journals)
+	report.Digest = revision([]any{p, owner, evidence, report.RouteDigest, report.Pools})
+	owner.Digest = report.Digest
+	report.owner = owner
+	if report.pending != "" && report.pending != report.Digest {
+		return report, errors.New("pending inventory changed")
+	}
+	if report.committed && (prior.Digest != report.Digest || !maps.Equal(prior.Keys, owner.Keys)) {
+		return report, errors.New("destination receipt does not match the reviewed transfer")
+	}
+	return report, nil
 }

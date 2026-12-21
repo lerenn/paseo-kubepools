@@ -47,19 +47,41 @@ The installed plugin ID `kubernetes-sandbox`, npm package `paseo-sandboxes`, met
 
 ## Offline transfer for retained state
 
-Build `go build -o migrate-pool ./cmd/migrate-pool`. Run with exclusive access to both offline volumes as the controller storage user. The tool reads a reviewed JSON inventory on stdin. It has no cluster access. Operators must verify the live identities, TLS, stop evidence and absence of competing writers separately. Never include tokens, keys or credentials. Use the same binary and frozen inputs throughout.
+Build `go build -o migrate-pool ./cmd/migrate-pool`. Keep both volumes offline and exclusively held throughout. Use two separate invocations under the storage identities in the chart. The Gateway user (UID 1000) alone reads and replaces its private mode 0600 route files. The controller user (UID 10001) alone accesses the mode 2700 session data directory. A shared GID does not grant this access. Never change ownership or loosen permissions. Stop before applying if the layout or user differs. The tool reads a reviewed JSON inventory on stdin. It has no cluster access. Operators must verify the live identities, TLS, stop evidence and absence of competing writers separately. Never include tokens, keys or credentials. Use the same binary and frozen inputs throughout.
 
 - Set `Namespace`, `Backend`, `SessionClaim`, the pinned `PodRevision`, and `Selections` from the saved optional mount selections (an empty object when unused).
-- Set `From` and `To` to objects containing the observed Service `Name`, `UID`, `Origin` (HTTPS service.namespace.svc, optionally port 443), `LegacyLabels` (true for the original managed-by label) and ordered `Pools` definitions from each rendered controller config. Preserve field order. Pin the same runtime revision for this operation. Only the exact HTTPS Service host and generated Git ConfigMap reference can change. Review both execution and settings revision pairs.
-- `Claims` maps each retained claim name to the original `UID` and `Volume`. `Inventory` is an array of observed PVCs projected to `Metadata` (Name, UID, ownerReferences, deletionTimestamp), `Spec.VolumeName` and `Status.Phase`. Compare the mounted backing volumes independently. Never patch historical owner annotations or old Pod owner references.
-- Supply explicit empty arrays for `ActiveWriters`, `ActiveLeases`, `Pods` and `Jobs` after verification. Include every retained direct route as a `Direct` array of `Principal` and logical `Workspace` pairs. Gateway routes come from the mounted route store. Unsupported or incomplete state must remain stopped on the original release.
+- Set `From` and `To` to objects containing the observed Service `Name`, `UID`, `Origin` (HTTPS service.namespace.svc, optionally port 443), `LegacyLabels` (true only for a source that wrote the historical managed-by label, always false on the destination) and ordered `Pools` definitions from each rendered controller config. Preserve field order. Pin the same runtime revision for this operation. Only the exact HTTPS Service host and generated Git ConfigMap reference can change. Review both execution and settings revision pairs.
+- `Claims` maps each retained claim name to the original `UID` and `Volume`. `Inventory` is an array of observed PVCs projected to `Metadata` (Name, UID, ownerReferences, deletionTimestamp), `Spec.VolumeName` and `Status.Phase`. Verify a distinct UID and bound volume for every distinct PVC. Repeated mounts of a claim share one pin. Compare the mounted backing volumes independently. Never patch historical owner annotations or old Pod owner references.
+- Supply explicit empty arrays for `ActiveWriters`, `ActiveLeases`, `Pods` and `Jobs` after verification. Include every retained direct route as a `Direct` array of `Principal` and logical `Workspace` pairs. Gateway records come from a fresh export of the correct mounted route store, including when empty. Unsupported or incomplete state must remain stopped on the original release.
+
+Keep the inventory and exports private. Use an existing secure offline channel to deliver each export byte-for-byte to a **new controller-owned file with mode 0600** outside both stores. Verify the copy against the original. The export contains principal and routing data for the selected backend. Only a digest of other backends is included. The controller cannot check the freshness of an offline copy. Re-export from the stopped Gateway volume immediately before each attempt and keep exclusive access through final verification.
 
 ```sh
-./migrate-pool -sessions "$DATA" -routes "$ROUTES" -gid "$GID" < inventory.json
-# After checking both revision pairs, counts and digest, with writers still stopped
-./migrate-pool -sessions "$DATA" -routes "$ROUTES" -gid "$GID" -apply "$DIGEST" < inventory.json
+# Gateway user, private directory, new output file
+umask 077
+./migrate-pool -routes "$ROUTES" < inventory.json > before.json
+
+# Controller user, after receiving the verified copy
+./migrate-pool -sessions "$DATA" -gid "$GID" -route-export before.json < inventory.json
+# Review the counts, both revision pairs, Digest and RouteDigest before applying.
+./migrate-pool -sessions "$DATA" -gid "$GID" -route-export before.json -apply "$DIGEST" < inventory.json
 ```
 
-The transfer checks parked Pod shapes, claim pins and session inodes, appends the changed ownership record, updates route origins and stores a destination UID receipt with the original per-route digests. It never rewrites physical directories. Retained `sbx-` keys display as `workspace-` with the same 32 lowercase hex digits. New instances use `workspace-`. A warm Pod receives one independent assignment on controller update. Its original physical name still locates its slot and dependent resources.
+If `AwaitingRoutes` is true on apply, **keep all writers stopped**. The session interlock is durable and ownership has not moved yet. Use `RouteDigest` only after that interlock is confirmed. If `AwaitingRoutes` is false on a successful apply, proceed directly to verification.
 
-**Rollback.** Keep both writers and the Gateway stopped. An interrupted transfer leaves a startup interlock. Reconcile the saved inventory and backups before retrying the same plan. After a completed transfer, reverse the endpoints using the actual destination UID, repeat all checks and verify the restored routes and receipts. Keep a dual-prefix reader while any new-format identities exist. For a planned rollback to a single-prefix release, use `legacyWorkspaceNames: true` before admitting work and verify the entire inventory is readable by that release. A blind Helm rollback cannot undo state transfers. Never restore stale snapshots over new work.
+```sh
+# Gateway user, using the same reviewed inventory
+umask 077
+./migrate-pool -routes "$ROUTES" -apply "$ROUTE_DIGEST" < inventory.json > after.json
+
+# Controller user, after receiving the new verified readback
+./migrate-pool -sessions "$DATA" -gid "$GID" -route-export after.json -apply "$DIGEST" < inventory.json
+```
+
+The Gateway verifies ownership, permissions and the complete route inventory, changes only the reviewed backend origins, syncs and reads back the result. The controller checks both rendered storage layouts, parked Pod shapes, claim pins, complete journals and session inodes. It appends an ownership record, stores the destination UID and original per-route keys, then checks the result against the approved digest before unlocking. Confirm `AwaitingRoutes` is false, independently re-export the actual Gateway files and compare with the final export. Confirm the destination receipt, original claim and data before starting any writer.
+
+The transfer keeps physical directories intact. Retained `sbx-` keys display as `workspace-` with the same 32 lowercase hex digits. New instances use `workspace-`. A warm Pod receives one independent assignment on controller update. Its original physical name still locates its slot and dependent resources.
+
+**Interruption.** Keep both writers and the Gateway stopped. Never remove `pool-transition` manually. With fresh Gateway readback, repeat the same plan and approved digests. If the owner rename already succeeded, retry only verifies the committed target, re-syncs and clears a matching marker. It refuses to repair divergent state. Reconcile any mismatch against the reviewed backups before proceeding.
+
+**Rollback.** After a completed transfer, stop all writers again. Use the same dual-prefix controller binary with the previous Service identity. Build a reverse inventory from the actual current and restored UIDs, DNS, TLS and rendered settings. Set `LegacyLabels: false` on **both** endpoints if the current controller wrote the receipt. A straight swap that would make `To.LegacyLabels` true is rejected. `legacyWorkspaceNames: true` controls new name prefixes only. It cannot change the managed-by label or make a historical binary enforce the receipt. Repeat the dry run and staged transfer with new approvals. Verify route readback and parked requeue eligibility before reopening. A blind Helm rollback cannot undo state transfers. Never restore stale snapshots over new work.

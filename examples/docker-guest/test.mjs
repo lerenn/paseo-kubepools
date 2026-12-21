@@ -290,6 +290,9 @@ if (generated) {
 
   if (renderOnly) {
     const linked = pod(gitPath);
+    // Keep the durable pool annotation distinct from the warm capacity label.
+    assert.equal(linked.metadata.annotations["paseo.dev/profile"], poolName);
+    assert.equal(linked.metadata.labels["paseo.dev/assignment"], undefined);
     const relay = linked.spec.containers.find((container) => container.name === "mcp-relay");
     assert.deepEqual(relay.command, ["/paseo-mcp-relay"]);
     assert.ok(linked.spec.containers[0].volumeMounts.some(
@@ -701,7 +704,7 @@ function checkSessionStorage() {
   adminPatch([{ op: "add", path: "/metadata/annotations/k8s.v1.cni.cncf.io~1network-status", value: "[]" }]);
   patch([{ op: "add", path: "/metadata/annotations/k8s.v1.cni.cncf.io~1network-status", value: "[]" }]);
   adminPatch([{ op: "add", path: "/metadata/annotations/paseo.dev~1extra", value: "x" }], { denied: /only metadata updates/ });
-  adminPatch([{ op: "remove", path: "/metadata/annotations/paseo.dev~1pool" }], { denied: /only metadata updates/ });
+  adminPatch([{ op: "remove", path: "/metadata/annotations/paseo.dev~1profile" }], { denied: /only metadata updates/ });
   adminPatch([{ op: "replace", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
   if (generated) {
     adminPatch([{ op: "add", path: "/metadata/annotations/container.apparmor.security.beta.kubernetes.io~1main", value: "unconfined" }],

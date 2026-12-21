@@ -1,11 +1,16 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/lerenn/paseo-kubepools/internal/gateway"
@@ -128,9 +133,19 @@ func TestMixedWarmSlotAndWriterSweep(t *testing.T) {
 }
 
 func TestOfflineControllerTransferAndRollback(t *testing.T) {
+	for _, rounds := range []int{1, 2, 3} {
+		t.Run(strconv.Itoa(rounds), func(t *testing.T) { transferAndResume(t, rounds) })
+	}
+}
+
+func transferAndResume(t *testing.T, rounds int) {
 	endpoint := func(name, uid string) TransferEndpoint {
 		host := name + ".team.svc"
 		pool := strings.Replace(parkingPool, `"runAsGroup":1000}`, `"runAsGroup":1000},"env":[{"name":"SERVICE_URL","value":"https://`+host+`:8444"}]`, 1)
+		if rounds == 2 {
+			// Two mounts of one PVC must still require exactly one data pin.
+			pool = strings.Replace(pool, `"emptyDir":{}`, `"persistentVolumeClaim":{"claimName":"data"}`, 1)
+		}
 		return TransferEndpoint{Name: name, UID: uid, Origin: "https://" + host + ":443", Pools: map[string]json.RawMessage{"tools": json.RawMessage(pool)}}
 	}
 	plan := TransferPlan{Namespace: "team", Backend: "tools", SessionClaim: "sessions", PodRevision: strings.Repeat("c", 64), From: endpoint("tools-sandbox-controller", "one"), To: endpoint("tools-pool-controller", "two"), Claims: map[string]claimPin{}, Selections: map[string]map[string]string{}, ActiveWriters: []string{}, ActiveLeases: []string{}, Pods: []string{}, Jobs: []string{}}
@@ -183,28 +198,91 @@ func TestOfflineControllerTransferAndRollback(t *testing.T) {
 	if err = s.AppendParking(f.name, seq, wireJSON(r)); err != nil {
 		t.Fatal(err)
 	}
+	readRoutes := func() (RouteExport, error) {
+		return plan.TransferRoutes(routes, os.Geteuid(), "")
+	}
+	source, err := plan.Transfer(s, readRoutes, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func() {
+		t.Helper()
+		cur, err := plan.Transfer(s, readRoutes, "")
+		pending, e := s.PendingTransfer()
+		owner, e2 := s.Owner()
+		got, e3 := routes.Load(key)
+		if err != nil || cur.Digest != source.Digest || e != nil || pending != "" || e2 != nil || owner.Name != "" || e3 != nil || got != route {
+			t.Fatal("refusal changed the source", err)
+		}
+	}
+	// The PVC still exists, but its pin is missing from the parked journal.
+	badRecord := r
+	badRecord.Launch.Claims = maps.Clone(r.Launch.Claims)
+	delete(badRecord.Launch.Claims, "data")
+	last := filepath.Join(f.root, "parking-"+f.name, strconv.Itoa(seq+1))
+	if err = os.WriteFile(last, wireJSON(badRecord), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, approve := range []string{"", source.Digest} {
+		if _, err := plan.Transfer(s, readRoutes, approve); err == nil || !strings.Contains(err.Error(), "rendered storage") {
+			t.Fatalf("missing pin not detected: %v", err)
+		}
+	}
+	if err = os.WriteFile(last, wireJSON(r), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unchanged()
 	for _, change := range []func(*TransferPlan){
+		func(p *TransferPlan) { p.To.LegacyLabels = true },
+		func(p *TransferPlan) { p.Inventory[0].Metadata.UID = p.Inventory[1].Metadata.UID },
+		func(p *TransferPlan) { p.Inventory[0].Spec.VolumeName = p.Inventory[1].Spec.VolumeName },
 		func(p *TransferPlan) { p.ActiveWriters = []string{"previous"} },
 		func(p *TransferPlan) { p.ActiveLeases = nil },
 		func(p *TransferPlan) { p.Pods = []string{"unconfirmed"} },
 		func(p *TransferPlan) { p.To.Origin = p.From.Origin },
 		func(p *TransferPlan) { p.From.UID = "wrong" },
 		func(p *TransferPlan) {
-			p.Inventory = append([]leadership.VolumeClaim{}, p.Inventory...)
-			p.Inventory[0].Metadata.UID = "replacement"
+			delete(p.Claims, "sessions")
 		},
 		func(p *TransferPlan) {
 			p.To.Pools = map[string]json.RawMessage{"tools": json.RawMessage(strings.Replace(string(p.To.Pools["tools"]), ":8444", ":9444", 1))}
 		},
 	} {
 		bad := plan
+		bad.Inventory = slices.Clone(plan.Inventory)
+		bad.Claims = maps.Clone(plan.Claims)
 		change(&bad)
-		if _, err := bad.Transfer(s, routes, ""); err == nil {
-			t.Fatal("unexpected transfer")
+		q := bad.Inventory[0]
+		if _, ok := bad.Claims[q.Metadata.Name]; ok {
+			bad.Claims[q.Metadata.Name] = claimPin{q.Metadata.UID, q.Spec.VolumeName}
 		}
+		if err := bad.check(); err == nil && bad.From.UID != "wrong" {
+			t.Fatal("unexpected valid plan")
+		}
+		readBad := func() (RouteExport, error) { return bad.TransferRoutes(routes, os.Geteuid(), "") }
+		for _, approve := range []string{"", source.Digest} {
+			if _, err := bad.Transfer(s, readBad, approve); err == nil {
+				t.Fatal("unexpected transfer")
+			}
+		}
+		unchanged()
 	}
-	for i := 0; i < 3; i++ {
-		report, err := plan.Transfer(s, routes, "")
+	if _, err = plan.TransferRoutes(routes, os.Geteuid()+1, source.RouteDigest); err == nil {
+		t.Fatal("different storage UID accepted")
+	}
+	path := filepath.Join(routes.Directory, key+".json")
+	if err = os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = plan.Transfer(s, readRoutes, source.Digest); err == nil {
+		t.Fatal("unsupported permissions")
+	}
+	if err = os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	unchanged()
+	for i := 0; i < rounds; i++ {
+		report, err := plan.Transfer(s, readRoutes, "")
 		if err != nil {
 			t.Fatalf("dry run %d: %v", i, err)
 		}
@@ -212,12 +290,23 @@ func TestOfflineControllerTransferAndRollback(t *testing.T) {
 		if rev[0][0] == rev[1][0] || rev[0][1] == rev[1][1] || report.Journals != 1 || report.Routes != 1 {
 			t.Fatal(report)
 		}
-		if _, err = plan.Transfer(s, routes, "incorrect"); err == nil {
+		if _, err = plan.Transfer(s, readRoutes, "incorrect"); err == nil {
 			t.Fatal("accepted drift")
 		}
-		if _, err = plan.Transfer(s, routes, report.Digest); err != nil {
+		if next, err := plan.Transfer(s, readRoutes, report.Digest); err != nil || !next.AwaitingRoutes {
+			t.Fatal("expected session interlock", err)
+		}
+		if _, err := s.CheckOwner(plan.From.Name, plan.From.UID, false); err == nil {
+			t.Fatal("old writer not interlocked")
+		}
+		if _, err := plan.TransferRoutes(routes, os.Geteuid(), report.RouteDigest); err != nil {
 			t.Fatal(err)
 		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			t.Fatal("route ownership changed")
+		}
+		testCommitRecovery(t, f, plan, routes, key, readRoutes, report)
 		if _, err = s.CheckOwner(plan.From.Name, plan.From.UID, false); err == nil {
 			t.Fatal("previous writer allowed")
 		}
@@ -237,7 +326,17 @@ func TestOfflineControllerTransferAndRollback(t *testing.T) {
 		}
 		use(plan.To)
 		f.c.keys = owner.Keys
+		f.c.legacyWorkspaceNames = i == 1
+		if !f.status(t, "").CanRequeue {
+			t.Fatal("destination cannot resume")
+		}
 		plan.From, plan.To = plan.To, plan.From
+		if i == 0 {
+			if _, err := plan.Transfer(s, readRoutes, ""); err == nil {
+				t.Fatal("legacy-label destination accepted")
+			}
+			plan.To.LegacyLabels = false
+		}
 	}
 	if _, err = f.c.Launch(t.Context(), f.call); err == nil || f.api.creates != 1 {
 		t.Fatal("automatic replacement")
@@ -245,10 +344,158 @@ func TestOfflineControllerTransferAndRollback(t *testing.T) {
 	if res := f.apply(t, "requeue", "resume", f.status(t, "")); res.State != "restoring" {
 		t.Fatal(res)
 	}
-	if f.api.pod.Metadata.Owners[0].UID != "two" || f.api.pod.Metadata.Name != f.name || f.api.creates != 2 {
+	if f.api.pod.Metadata.Owners[0].UID != plan.From.UID || f.api.pod.Metadata.Labels[managedLabel] != managedBy || f.api.pod.Metadata.Name != f.name || f.api.creates != 2 {
 		t.Fatal("wrong resumed identity")
 	}
 	if got, err := s.SessionInode(f.name, f.name); err != nil || got != inode {
 		t.Fatal("resume lost session")
+	}
+}
+
+// Exercise both sides of each post-rename durability boundary. A completed
+// owner with a pending marker must permit verification only, never repair.
+func testCommitRecovery(t *testing.T, f *manualFixture, p TransferPlan, routes gateway.RouteStore, key string, read func() (RouteExport, error), report TransferReport) {
+	t.Helper()
+	s := f.c.store
+	_, before, err := s.Parking(f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Lose access to the Gateway readback after the owner has been renamed.
+	calls := 0
+	_, err = p.Transfer(s, func() (RouteExport, error) {
+		calls++
+		if calls == 2 {
+			return RouteExport{}, os.ErrPermission
+		}
+		return read()
+	}, report.Digest)
+	if err == nil || calls != 2 {
+		t.Fatal("unexpected success after losing readback")
+	}
+	owner, err := s.Owner()
+	if err != nil || owner.UID != p.To.UID || owner.Digest != report.Digest {
+		t.Fatal("rename was not committed")
+	}
+	ownerPath := filepath.Join(f.root, "pool-owner.json")
+	marker := filepath.Join(f.root, "pool-transition")
+	journal := filepath.Join(f.root, "parking-"+f.name)
+	raw, seq, err := s.Parking(f.name)
+	if err != nil || seq != before+1 {
+		t.Fatal("wrong journal head")
+	}
+	reject := func(approve, pending string) {
+		t.Helper()
+		if _, err := p.Transfer(s, read, approve); err == nil {
+			t.Fatal("committed transfer accepted drift")
+		}
+		if _, err := s.CheckOwner(p.To.Name, p.To.UID, true); err == nil {
+			t.Fatal("unlocked destination")
+		}
+		if got, err := s.PendingTransfer(); err != nil || got != pending {
+			t.Fatal("lost interlock")
+		}
+	}
+	reject("wrong", report.Digest)
+	setMarker := func(value string) {
+		t.Helper()
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(value, marker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrong := strings.Repeat("a", 64)
+	setMarker(wrong)
+	reject(report.Digest, wrong)
+	setMarker(report.Digest)
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, change := range []func(*sessionstorage.Owner){
+		func(o *sessionstorage.Owner) { o.Name = "other" },
+		func(o *sessionstorage.Owner) { o.UID = "other" },
+		func(o *sessionstorage.Owner) { o.Claim = "other" },
+		func(o *sessionstorage.Owner) { o.ClaimUID = "other" },
+		func(o *sessionstorage.Owner) { o.Volume = "other" },
+		func(o *sessionstorage.Owner) { o.Digest = wrong },
+		func(o *sessionstorage.Owner) { o.Keys = map[string]string{} },
+		func(o *sessionstorage.Owner) {
+			o.Keys["workspace-"+strings.Repeat("c", 32)] = "workspace-" + strings.Repeat("a", 32)
+		},
+	} {
+		bad := owner
+		bad.Keys = maps.Clone(owner.Keys)
+		change(&bad)
+		data, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(ownerPath, append(data, '\n'))
+		reject(report.Digest, report.Digest)
+	}
+	data, _ := json.Marshal(owner)
+	write(ownerPath, append(data, '\n'))
+	record, err := routes.Load(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range []string{p.From.origin(), "https://other.team.svc"} {
+		bad := record
+		bad.Origin = origin
+		if err := routes.Save(key, bad); err != nil {
+			t.Fatal(err)
+		}
+		reject(report.Digest, report.Digest)
+		if got, err := routes.Load(key); err != nil || got != bad {
+			t.Fatal("route repaired on committed retry")
+		}
+	}
+	if err := routes.Save(key, record); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(journal, "1")
+	old, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(first, append(old, ' '))
+	reject(report.Digest, report.Digest)
+	write(first, old)
+	extra := filepath.Join(journal, strconv.Itoa(seq+1))
+	write(extra, raw)
+	reject(report.Digest, report.Digest)
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	last := filepath.Join(journal, strconv.Itoa(seq))
+	if err := os.Remove(last); err != nil {
+		t.Fatal(err)
+	}
+	reject(report.Digest, report.Digest)
+	write(last, raw)
+	info, err := os.Stat(ownerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Retry from a retained marker, a replayed unlink and a completed unlink
+	// whose final directory sync was never acknowledged.
+	for _, cut := range []string{"before unlink", "unlink not durable", "after unlink"} {
+		if cut == "unlink not durable" {
+			setMarker(report.Digest)
+		}
+		if next, err := p.Transfer(s, read, report.Digest); err != nil || next.AwaitingRoutes {
+			t.Fatalf("%s: %v", cut, err)
+		}
+		if cur, err := os.Stat(ownerPath); err != nil || !os.SameFile(info, cur) {
+			t.Fatal("rewrote committed receipt")
+		}
+		if got, n, err := s.Parking(f.name); err != nil || n != seq || !bytes.Equal(got, raw) {
+			t.Fatal("rewrote committed journal")
+		}
 	}
 }

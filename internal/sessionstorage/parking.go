@@ -2,6 +2,8 @@ package sessionstorage
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"io"
@@ -35,16 +37,47 @@ func (s *Store) Parking(name string) ([]byte, int, error) {
 			return nil, 0, errors.New("invalid parking directory")
 		}
 	}
+	raw, err := parkingEntry(dir, n)
+	return raw, n, err
+}
+
+func parkingEntry(dir string, n int) ([]byte, error) {
 	file, err := os.OpenFile(filepath.Join(dir, strconv.Itoa(n)), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
 	if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
-		return nil, 0, errors.New("invalid parking record")
+		return nil, errors.New("invalid parking record")
 	}
-	return raw, n, nil
+	return raw, nil
+}
+
+// ParkingDigest binds the complete immutable journal, including the exact
+// bytes to be appended. A retry may find the last link already installed.
+func (s *Store) ParkingDigest(name string, count int, appendRaw []byte) (string, error) {
+	if !workspaceid.Valid(name) || count < 1 {
+		return "", errors.New("invalid parking target")
+	}
+	dir := filepath.Join(s.root, "parking-"+name)
+	if err := s.syncDirectory(dir); err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for seq := 1; seq <= count; seq++ {
+		data, err := parkingEntry(dir, seq)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(data)
+		h.Write(sum[:])
+	}
+	if len(appendRaw) != 0 {
+		sum := sha256.Sum256(appendRaw)
+		h.Write(sum[:])
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Store) AppendParking(name string, previous int, raw []byte) error {
