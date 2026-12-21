@@ -28,7 +28,7 @@ fails_with() {
 for profile in standard docker; do
   # From sandbox.mcpRelay of the shared example values.
   profile_config "$profile" | jq -e '.mcpRelay.upstreamURL == "https://paseo-mcp.example.internal/mcp/agents" and
-    .mcpRelay.caSecretName == "paseo-mcp-ca" and (.mcpRelay.image | test("paseo-kubernetes-sandboxes"))'
+    .mcpRelay.caSecretName == "paseo-mcp-ca" and (.mcpRelay.image | startswith("ghcr.io/lerenn/paseo-kubepools:v"))'
   profile_config "$profile" --set "$relay.upstreamURL=$endpoint,$relay.caSecretName=other-ca" |
     jq -e --arg endpoint "$endpoint" '.mcpRelay.upstreamURL == $endpoint and .mcpRelay.caSecretName == "other-ca"'
   # The opt-out is gone: false fails, and true renders with a deprecation warning for one release.
