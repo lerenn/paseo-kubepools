@@ -17,7 +17,6 @@ import (
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
 )
 
@@ -35,7 +34,6 @@ const (
 )
 
 type controllerProfile struct {
-	firecrackerImage                  string
 	info, requiredMounts              any
 	idle                              time.Duration
 	docker, immediate                 bool
@@ -65,6 +63,7 @@ type activityEntry struct {
 }
 
 type sandboxControllerClient interface {
+	GetVolumeClaim(context.Context, string) (*leadership.VolumeClaim, error)
 	OpenPortForward(context.Context, string) (httpstream.Connection, error)
 	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
 	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
@@ -76,13 +75,11 @@ type sandboxControllerClient interface {
 type Controller struct {
 	manual               bool
 	fresh                sync.Map
-	dockerState          dockerStorage
 	client               sandboxControllerClient
 	store                *sessionstorage.Store
 	leader               streamLeader
 	writers              writerManager
 	opener               execstream.Opener
-	directExecImage      string
 	principals           map[string]Principal
 	profiles             map[string]controllerProfile
 	mounts               mountSelections
@@ -415,7 +412,7 @@ func (c *Controller) Status(ctx context.Context, call Request) (any, error) {
 	}
 	defer release()
 	if c.parked(name) {
-		return map[string]any{"sandbox": nil}, nil
+		return nil, &Refusal{Status: 409, Message: "The workspace is parked or changing state."}
 	}
 	pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
@@ -458,24 +455,6 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 	pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
-	}
-	if storage, enabled := c.dockerState.forWorkspace(name, call.Principal); enabled {
-		claim, err := storage.claim(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if claim != nil {
-			if claim.Metadata.DeletionTimestamp == nil && claim.Metadata.Annotations[dockerStateTeardown] != "true" {
-				if err := storage.client.MarkDockerStateClaim(ctx, claim, dockerStateTeardown); err != nil {
-					return nil, err
-				}
-			}
-			if err := c.finishDockerStateTeardown(ctx, storage); err != nil {
-				return nil, err
-			}
-			c.crashes.clear(name)
-			return map[string]any{"sandbox": nil}, nil
-		}
 	}
 	if pod != nil {
 		if err := c.client.DeleteSandbox(ctx, pod, false); err != nil {
@@ -524,14 +503,6 @@ func (c *Controller) matches(pod *leadership.SandboxPod, principal string, desir
 }
 
 func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (*leadership.SandboxPod, error) {
-	if pod, ok := manifest.object.(podspec.Pod); ok && c.directExecImage == "" && podspec.HasGoCache(pod) {
-		return nil, errors.New("the Go cache volume requires direct exec for its filesystem group")
-	}
-	if c.directExecImage != "" {
-		if err := configureDirectExec(&manifest, c.directExecImage); err != nil {
-			return nil, err
-		}
-	}
 	defer c.store.Created(manifest.name)
 	if err := c.store.PrepareSlot(manifest.name); err != nil {
 		return nil, err
@@ -577,18 +548,6 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	coldCreated := false
-	storage, persistent := c.dockerState.forWorkspace(name, call.Principal)
-	persistent = persistent && profile.docker
-	if persistent {
-		claim, err := storage.claim(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if claim != nil && (claim.Metadata.DeletionTimestamp != nil || claim.Metadata.Annotations[dockerStateTeardown] == "true") {
-			return nil, &Refusal{Status: 409, Message: "Docker state teardown is still pending."}
-		}
-	}
 	pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return nil, err
@@ -626,6 +585,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			return map[string]any{"sandbox": status, "pending": "replacement"}, nil
 		}
 	}
+	coldCreated := false
 	start := map[string]any{}
 	if pod == nil {
 		held, err := c.replacements.handoffFor(name)
@@ -640,7 +600,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 		identity := call.Identity
 		identity.Sandbox = name
-		if profile.warmCount > 0 && !persistent && !c.manual {
+		if profile.warmCount > 0 && !(c.manual && call.enrolled) {
 			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
 			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
@@ -662,20 +622,10 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 	}
 	if pod == nil {
-		if c.manual && profile.docker && !persistent {
-			if err := c.noPriorEngine(ctx, name); err != nil {
-				return nil, err
-			}
-		}
 		selected := c.mounts.effective(call.Principal, call.Profile, profile.optional)
 		if len(selected) > 0 {
 			desired, err = profile.build(name, call.Principal, call.Body, selected)
 			if err != nil {
-				return nil, err
-			}
-		}
-		if persistent {
-			if err := storage.prepare(ctx, &desired); err != nil {
 				return nil, err
 			}
 		}
@@ -706,7 +656,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		if err := c.store.Activate(pod.Metadata.Name, name, profile.mappings); err != nil {
 			return nil, err
 		}
-		if c.manual && coldCreated {
+		if c.manual && call.enrolled && coldCreated {
 			c.freshLaunch(ctx, call, pod)
 		}
 		if failure := c.crashes.replaced(name); failure != nil {
@@ -822,11 +772,7 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 			}()
 		}
 	}()
-	opener, err := c.execOpener(pod)
-	if err != nil {
-		return err
-	}
-	options := execstream.Options{Open: opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
+	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
 		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker), OnExit: func(result execstream.ExitClass) { exit = result }}
 	err = options.Serve(w, r)
 	var rejection *execstream.Rejection
@@ -844,7 +790,7 @@ func keptEnvironment(pod *leadership.SandboxPod, docker bool) []string {
 	for _, container := range pod.Spec.Containers {
 		if container.Name == "main" {
 			for _, entry := range container.Env {
-				if strings.HasPrefix(entry.Name, "GIT_") || strings.HasPrefix(entry.Name, "E2E_FIRECRACKER_") {
+				if strings.HasPrefix(entry.Name, "GIT_") {
 					env = append(env, entry.Name)
 				}
 			}

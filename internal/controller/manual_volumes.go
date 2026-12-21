@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
 	"maps"
 	"slices"
 )
@@ -66,23 +65,16 @@ type parkingSpec struct {
 
 // Compare the effective mounts against the independently rebuilt profile.
 // Keep dynamic expressions and raw devices out of this lifecycle.
-func (m podManifest) storage(direct bool) (parkingSpec, error) {
+func (m podManifest) storage() (parkingSpec, error) {
 	var s parkingSpec
 	pod := m.object.(podspec.Pod)
-	if json.Unmarshal(wireJSON(pod.Spec), &s) != nil || len(s.Containers) == 0 || len(s.InitContainers) != 0 {
+	if json.Unmarshal(wireJSON(pod.Spec), &s) != nil || len(s.Containers) == 0 {
 		return s, errParkingUnavailable
-	}
-	if direct {
-		s.Volumes = append(s.Volumes, wireJSON(map[string]any{"name": "paseo-direct-exec", "emptyDir": map[string]string{}}))
-		mount := mountPin{Name: "paseo-direct-exec", MountPath: directExecMount, ReadOnly: true}
-		s.Containers[0].VolumeMounts = append(s.Containers[0].VolumeMounts, mount)
-		mount.ReadOnly = false
-		s.InitContainers = []mountSet{{Name: "paseo-direct-exec", VolumeMounts: []mountPin{mount}}}
 	}
 	return s, nil
 }
 
-func (r coldLaunch) layout(c *Controller, p *leadership.SandboxPod, m podManifest, profile controllerProfile) bool {
+func (r coldLaunch) layout(c *Controller, p *leadership.SandboxPod, m podManifest) bool {
 	if !r.matches(c, p) {
 		return false
 	}
@@ -91,7 +83,7 @@ func (r coldLaunch) layout(c *Controller, p *leadership.SandboxPod, m podManifes
 			return false
 		}
 	}
-	spec, err := m.storage(c.directExecImage != "")
+	spec, err := m.storage()
 	if err != nil || len(spec.Volumes) != len(p.Spec.Volumes) || len(spec.Containers) != len(p.Spec.Containers) || len(spec.InitContainers) != len(p.Spec.InitContainers) || len(p.Spec.EphemeralContainers) > 0 {
 		return false
 	}
@@ -116,17 +108,7 @@ func (r coldLaunch) layout(c *Controller, p *leadership.SandboxPod, m podManifes
 			return false
 		}
 	}
-	engine := volumes["docker-state"]
-	if profile.docker {
-		if r.Persistent {
-			if engine.Claim != r.Sandbox+"-docker-state" || engine.ReadOnly {
-				return false
-			}
-		} else if engine.Kind != "emptyDir" {
-			return false
-		}
-	}
-	return volumes["worktree"].Claim != "" && !volumes["worktree"].ReadOnly && volumes[sessionstorage.Volume].Claim != "" && !volumes[sessionstorage.Volume].ReadOnly && (volumes["firecracker"].Name == "" || profile.firecrackerImage != "" && volumes["firecracker"].Kind == "emptyDir")
+	return true
 }
 
 func (s mountSet) matches(name string, mounts, devices []json.RawMessage, volumes map[string]volumePin) bool {
@@ -145,7 +127,7 @@ func (s mountSet) matches(name string, mounts, devices []json.RawMessage, volume
 // Read each distinct PVC by name. Shared subpaths keep the same backing
 // identity. Temporary volumes and projected inputs have no retained claim.
 func (r coldLaunch) claims(ctx context.Context, c *Controller, m podManifest, initial bool) (map[string]claimPin, error) {
-	s, err := m.storage(c.directExecImage != "")
+	s, err := m.storage()
 	if err != nil {
 		return nil, err
 	}
@@ -158,17 +140,8 @@ func (r coldLaunch) claims(ctx context.Context, c *Controller, m podManifest, in
 		if v.Claim == "" || pins[v.Claim].UID != "" {
 			continue
 		}
-		var claim *leadership.DockerStateClaim
-		if r.Persistent && v.Claim == r.Sandbox+"-docker-state" {
-			d, ok := c.dockerState.forWorkspace(r.Sandbox, r.Principal)
-			if !ok || d.owner != r.ServiceUID {
-				return nil, errParkingUnavailable
-			}
-			claim, err = d.claim(ctx)
-		} else {
-			claim, err = c.dockerState.client.GetDockerStateClaim(ctx, v.Claim)
-		}
-		if err != nil || claim == nil || claim.Metadata.Name != v.Claim || claim.Metadata.UID == "" || claim.Metadata.DeletionTimestamp != nil || claim.Metadata.Annotations[dockerStateTeardown] != "" || !initial && (claim.Spec.VolumeName == "" || claim.Status.Phase != "Bound") || slices.ContainsFunc(claim.Metadata.Owners, func(o leadership.Owner) bool { return o.Kind == "Pod" }) {
+		claim, err := c.client.GetVolumeClaim(ctx, v.Claim)
+		if err != nil || claim == nil || claim.Metadata.Name != v.Claim || claim.Metadata.UID == "" || claim.Metadata.DeletionTimestamp != nil || !initial && (claim.Spec.VolumeName == "" || claim.Status.Phase != "Bound") || slices.ContainsFunc(claim.Metadata.Owners, func(o leadership.Owner) bool { return o.Kind == "Pod" }) {
 			return nil, errParkingUnavailable
 		}
 		pins[v.Claim] = claimPin{claim.Metadata.UID, claim.Spec.VolumeName}

@@ -54,6 +54,9 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 		return nil, err
 	}
 	req.Header.Set(backendPrincipalHeader, route.Principal)
+	if route.parkingTarget != "" && method == http.MethodPut && path == "/v1/sandboxes/"+route.parkingTarget {
+		req.Header.Set("X-Paseo-Parking-Target", route.parkingTarget)
+	}
 	lifecycle.Forward(ctx, req.Header)
 	req.Header.Set(sandboxAPIHeader, initialSandboxAPI)
 	if contentType != "" {

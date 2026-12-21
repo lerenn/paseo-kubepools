@@ -99,30 +99,27 @@ type WarmPoolSizing struct {
 }
 
 type Profile struct {
-	Image                  string            `json:"image"`
-	Label                  string            `json:"label"`
-	Description            string            `json:"description"`
-	AppendPrivilegedSuffix *bool             `json:"appendPrivilegedSuffix"`
-	IdleMinutes            *int              `json:"idleMinutes"`
-	WarmPoolCount          int               `json:"warmPoolCount"`
-	WarmPoolSizing         *WarmPoolSizing   `json:"warmPoolSizing"`
-	ProfileChange          string            `json:"profileChange"`
-	Worktree               Volume            `json:"worktree"`
-	Repository             *Volume           `json:"repository"`
-	Container              Object            `json:"container"`
-	Sidecars               []Object          `json:"sidecars"`
-	PodSpec                Object            `json:"podSpec"`
-	SharedHome             *SharedHome       `json:"sharedHome"`
-	OptionalMounts         map[string]Mount  `json:"optionalMounts"`
-	SessionPersistence     *Sessions         `json:"sessionPersistence"`
-	FirecrackerImage       string            `json:"firecrackerImage"`
-	GoCacheStorageClass    string            `json:"goCacheStorageClass,omitempty"`
-	FirecrackerJobCA       string            `json:"firecrackerJobCA,omitempty"`
-	JobSelector            map[string]string `json:"-"`
-	FirecrackerResource    string            `json:"firecrackerResource,omitempty"`
-	Docker                 *Docker           `json:"docker"`
-	MCPRelay               *Relay            `json:"mcpRelay"`
-	SSH                    *SSH              `json:"ssh"`
+	Image                  string           `json:"image"`
+	Label                  string           `json:"label"`
+	Description            string           `json:"description"`
+	AppendPrivilegedSuffix *bool            `json:"appendPrivilegedSuffix"`
+	IdleMinutes            *int             `json:"idleMinutes"`
+	WarmPoolCount          int              `json:"warmPoolCount"`
+	WarmPoolSizing         *WarmPoolSizing  `json:"warmPoolSizing"`
+	ProfileChange          string           `json:"profileChange"`
+	Worktree               Volume           `json:"worktree"`
+	Repository             *Volume          `json:"repository"`
+	Container              Object           `json:"container"`
+	Sidecars               []Object         `json:"sidecars"`
+	PodSpec                Object           `json:"podSpec"`
+	SharedHome             *SharedHome      `json:"sharedHome"`
+	OptionalMounts         map[string]Mount `json:"optionalMounts"`
+	SessionPersistence     *Sessions        `json:"sessionPersistence"`
+	FirecrackerImage       string           `json:"firecrackerImage"`
+	FirecrackerResource    string           `json:"firecrackerResource,omitempty"`
+	Docker                 *Docker          `json:"docker"`
+	MCPRelay               *Relay           `json:"mcpRelay"`
+	SSH                    *SSH             `json:"ssh"`
 	profileRevision        string
 	settingsRevision       string
 }
@@ -338,12 +335,6 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 	if id == "docker" && !p.Privileged() {
 		return p, errors.New("enable Docker for the docker profile")
 	}
-	if p.GoCacheStorageClass != "" && (!sshConfigMap.MatchString(p.GoCacheStorageClass) || len(objects(p.PodSpec["initContainers"])) != 0) {
-		return p, errors.New("goCacheStorageClass requires a valid storage class and no custom init containers")
-	}
-	if p.FirecrackerJobCA != "" && (p.FirecrackerImage == "" || !sshConfigMap.MatchString(p.FirecrackerJobCA)) {
-		return p, errors.New("Firecracker Jobs require a Firecracker image and CA ConfigMap")
-	}
 	if p.FirecrackerImage != "" {
 		if !p.Privileged() || !digestImage.MatchString(p.FirecrackerImage) {
 			return p, errors.New("Firecracker requires a Docker-enabled profile and a digest-pinned image")
@@ -356,17 +347,17 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 			return p, errors.New("Firecracker resource must be a DNS subdomain followed by /firecracker")
 		}
 		for _, c := range containerList(p) {
-			if c["name"] == firecrackerName || hasVolume(c, firecrackerName) || hasVolume(c, firecrackerAuthName) {
+			if c["name"] == firecrackerName || hasVolume(c, firecrackerName) {
 				return p, errors.New("Firecracker container and mounts are controller-managed")
 			}
 			for _, m := range objects(c["volumeMounts"]) {
-				if PathsOverlap(str(m["mountPath"]), firecrackerMount) || PathsOverlap(str(m["mountPath"]), firecrackerAuthMount) {
+				if PathsOverlap(str(m["mountPath"]), firecrackerMount) {
 					return p, errors.New("mount overlaps Firecracker state")
 				}
 			}
 		}
 		for _, volume := range objects(p.PodSpec["volumes"]) {
-			if volume["name"] == firecrackerName || volume["name"] == firecrackerAuthName {
+			if volume["name"] == firecrackerName {
 				return p, errors.New("Firecracker volume is controller-managed")
 			}
 		}
@@ -745,7 +736,7 @@ func (p Profile) Info(id string) Object {
 	if privileged {
 		resources = append(resources, containerResources("sidecar", "docker", p.Docker.Resources))
 	}
-	if p.FirecrackerImage != "" && p.FirecrackerJobCA == "" {
+	if p.FirecrackerImage != "" {
 		resources = append(resources, containerResources("sidecar", firecrackerName, firecrackerResources(p.FirecrackerResource)))
 	}
 	if p.MCPRelay != nil {

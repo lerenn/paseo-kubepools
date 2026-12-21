@@ -57,6 +57,7 @@ type Leader interface {
 }
 
 type Request struct {
+	enrolled  bool
 	Principal string
 	Workspace string
 	Profile   string
@@ -276,6 +277,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if request.Workspace != "" {
 		if viaGateway {
 			request.Identity = lifecycle.Incoming(r.Header)
+			if values := r.Header.Values("X-Paseo-Parking-Target"); r.Method == http.MethodPut && len(values) == 1 && values[0] == request.Workspace && mappedWorkspace.MatchString(request.Workspace) && len(r.Header.Values("X-Paseo-Backend-Principal")) == 1 && len(r.Header.Values("Authorization")) == 0 && r.Header.Get(apiHeader) == "2" {
+				request.enrolled = true
+			}
 		}
 		if request.Identity.WorkspaceKey == "" {
 			request.Identity.WorkspaceKey = lifecycle.WorkspaceKey(request.Workspace)

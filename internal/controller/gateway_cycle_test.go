@@ -1,0 +1,111 @@
+package controller
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/gateway"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
+)
+
+// Use the real Gateway transport and controller with a local mTLS endpoint.
+func TestManualGatewayCycle(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delayed=%v", delayed), func(t *testing.T) {
+			f := newManual(t, parkingProfile)
+			directory, roots := parkingIdentity(t)
+			server := httptest.NewUnstartedServer(f.h)
+			server.EnableHTTP2 = true
+			server.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
+			server.StartTLS()
+			defer server.Close()
+			ca := filepath.Join(directory, "ca.crt")
+			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			token := strings.Repeat("Z", 48)
+			hash := sha256.Sum256([]byte(token))
+			no := false
+			policy, err := gateway.NewPolicy(gateway.Config{
+				Backends:   map[string]gateway.BackendConfig{"basic": {URL: "https://standard.example.test"}, "workspace": {URL: server.URL, CAFile: &ca}},
+				Profiles:   map[string]gateway.ProfileConfig{"standard": {Backend: "basic", Profile: "standard", Privileged: &no}, "tools": {Backend: "workspace", Profile: "tools", Privileged: &no}},
+				Principals: map[string]gateway.PrincipalConfig{"client": {TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"tools"}, BackendPrincipals: map[string]string{"workspace": "worker"}, ManualParking: map[string]string{"demo": "tools"}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := gateway.NewGateway(policy, gateway.RouteStore{Directory: t.TempDir()}, gateway.Upstream{CredentialsDirectory: directory}, &stubLeader{accept: true})
+			request := func(method, path string, data any) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, "/v1/gateway/"+path, strings.NewReader(string(wireJSON(data))))
+				r.Header.Set("Authorization", "Bearer "+token)
+				r.Header.Set(apiHeader, "2")
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("X-Paseo-Parking-Target", strings.TrimPrefix(gateway.SandboxPath(gateway.WorkspaceKey("client", "ordinary"), "tools"), "/v1/sandboxes/"))
+				w := httptest.NewRecorder()
+				g.ServeHTTP(w, r)
+				if w.Code/100 != 2 {
+					t.Fatalf("%s %d %s", path, w.Code, w.Body.String())
+				}
+				return w
+			}
+			launch := map[string]any{"profile": "tools", "root": "/workspace/demo", "git": map[string]string{"layout": "none"}, "manualParking": true}
+			request("PUT", "sandboxes/demo", launch)
+			f.name = f.api.pod.Metadata.Name
+			call := func(action, id, rev string) parking.Result {
+				q := parking.Request{WorkspaceID: "demo", OperationID: id, ExpectedRevision: rev}
+				w := request("POST", "parking/"+action, q)
+				result, ok := parking.ParseResult(w.Body, action, q)
+				if !ok {
+					t.Fatalf("invalid %s reply", action)
+				}
+				return result
+			}
+			s := call("status", "", "")
+			if !s.CanPark || call("park", "pause", s.Revision).State != "parking" {
+				t.Fatalf("no parking %#v", s)
+			}
+			f.retire(t, f.api.pod)
+			s = call("status", "", "")
+			if !s.CanRequeue {
+				t.Fatalf("missing parked state %#v", s)
+			}
+			f.api.pending = delayed
+			ack := call("requeue", "restore", s.Revision)
+			if ack.State != "restoring" || ack.CanRequeue || ack.CanPark || ack.OperationID != "restore" {
+				t.Fatalf("bad ack %#v", ack)
+			}
+			for _, id := range []string{"", "restore"} {
+				got := call("status", id, "")
+				if delayed && got.State != "restoring" || !delayed && got.State != "running" {
+					t.Fatalf("wrong readiness %#v", got)
+				}
+			}
+			if delayed {
+				f.api.pod.Status.Phase = "Running"
+				f.api.pod.Status.Conditions[0].Status = "True"
+				if s = call("status", "", ""); s.State != "running" || !s.CanPark {
+					t.Fatalf("not ready %#v", s)
+				}
+			}
+			// A caller cannot enroll a second workspace with its own body or headers.
+			f.api.pod = nil
+			f.api.pending = false
+			w := request("PUT", "sandboxes/ordinary", launch)
+			var reply struct{ Start struct{ Cold string } }
+			if err = json.Unmarshal(w.Body.Bytes(), &reply); err != nil || reply.Start.Cold == "" {
+				t.Fatalf("ordinary warm selection skipped %s", w.Body)
+			}
+			if _, ok := f.c.fresh.Load(f.api.pod.Metadata.Name); ok {
+				t.Fatal("untrusted enrollment")
+			}
+		})
+	}
+}

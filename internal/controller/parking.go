@@ -115,5 +115,9 @@ func (h *Handler) parkingResult(ctx context.Context, principal, profile, action 
 	if !valid || after.Profile != before.Profile || *after.Operation != op || (after.State == "running" && (!c.manual || action != "requeue")) {
 		return q.Unknown()
 	}
+	// API 2 acknowledges restoration separately from the readiness observation.
+	if after.State == "running" {
+		after.State = "restoring"
+	}
 	return after.Result(q.WorkspaceID)
 }

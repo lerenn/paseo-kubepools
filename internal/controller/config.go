@@ -50,13 +50,8 @@ func loadProfiles(raw map[string]json.RawMessage, owner leadership.Metadata, rel
 		if profile.WarmPoolSizing != nil {
 			warmCount = *profile.WarmPoolSizing.Max
 		}
-		firecrackerImage := ""
-		if profile.FirecrackerJobCA != "" {
-			firecrackerImage = profile.FirecrackerImage
-		}
 		profiles[name] = controllerProfile{
-			firecrackerImage: firecrackerImage,
-			info:             profile.Info(name), requiredMounts: required,
+			info: profile.Info(name), requiredMounts: required,
 			idle: idle, docker: profile.Privileged(), warmCount: warmCount, dynamicWarm: profile.WarmPoolSizing != nil, immediate: profile.ProfileChange == "immediate",
 			settingsRevision: settingsRevision, profileRevision: profileRevision, mappings: storage.Mappings(), optional: approvedMounts(optional),
 			build: func(podName, principal string, request map[string]json.RawMessage, optional []mountMapping) (podManifest, error) {
@@ -65,7 +60,7 @@ func loadProfiles(raw map[string]json.RawMessage, owner leadership.Metadata, rel
 					selected = append(selected, podspec.Mount{ClaimName: mount.ClaimName, MountPath: mount.MountPath, SubPath: mount.SubPath, Access: mount.Access})
 				}
 				pod, err := podspec.Build(podName, principal, name, profile, request, podspec.Object{
-					"apiVersion": "v1", "kind": "Service", "name": owner.Name, "uid": owner.UID, "namespace": owner.Namespace,
+					"apiVersion": "v1", "kind": "Service", "name": owner.Name, "uid": owner.UID,
 				}, selected, releaseRevision)
 				if err != nil {
 					return podManifest{}, err

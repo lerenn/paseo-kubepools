@@ -27,7 +27,6 @@ type Owner struct {
 }
 
 type Metadata struct {
-	Namespace         string            `json:"namespace,omitempty"`
 	Name              string            `json:"name"`
 	UID               string            `json:"uid,omitempty"`
 	ResourceVersion   string            `json:"resourceVersion,omitempty"`

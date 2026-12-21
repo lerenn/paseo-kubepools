@@ -40,6 +40,7 @@ type SandboxPod struct {
 		Metadata
 		Labels     map[string]string `json:"labels"`
 		Finalizers []string          `json:"finalizers"`
+		Namespace  string            `json:"namespace"`
 	} `json:"metadata"`
 	Spec struct {
 		NodeName            string            `json:"nodeName"`
@@ -50,12 +51,10 @@ type SandboxPod struct {
 			VolumeMounts, VolumeDevices []json.RawMessage
 		}
 		Containers []struct {
-			VolumeDevices []json.RawMessage
-			Name          string            `json:"name"`
-			VolumeMounts  []json.RawMessage `json:"volumeMounts"`
-			Env           []struct {
-				Value string `json:"value"`
-				Name  string `json:"name"`
+			VolumeMounts, VolumeDevices []json.RawMessage
+			Name                        string `json:"name"`
+			Env                         []struct {
+				Name string `json:"name"`
 			} `json:"env"`
 			Resources struct {
 				Limits map[string]string `json:"limits"`
@@ -63,7 +62,6 @@ type SandboxPod struct {
 		} `json:"containers"`
 	} `json:"spec"`
 	Status struct {
-		PodIP      string `json:"podIP"`
 		Phase      string `json:"phase"`
 		Reason     string `json:"reason"`
 		Message    string `json:"message"`
@@ -294,4 +292,20 @@ func (k *KubeClient) CreateEvent(ctx context.Context, pod *SandboxPod, controlle
 	var result json.RawMessage
 	_, err := k.request(ctx, http.MethodPost, k.path("/api/v1", "events", ""), event, &result)
 	return err
+}
+
+// VolumeClaim is the read-only identity of a named namespace-local claim.
+type VolumeClaim struct {
+	Metadata Metadata
+	Spec     struct{ VolumeName string }
+	Status   struct{ Phase string }
+}
+
+func (k *KubeClient) GetVolumeClaim(ctx context.Context, name string) (*VolumeClaim, error) {
+	var claim VolumeClaim
+	found, err := k.request(ctx, http.MethodGet, k.path("/api/v1", "persistentvolumeclaims", name), nil, &claim)
+	if !found || err != nil {
+		return nil, err
+	}
+	return &claim, nil
 }

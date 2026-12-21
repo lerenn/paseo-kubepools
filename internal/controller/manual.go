@@ -4,27 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"maps"
 	"slices"
-	"strings"
 
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
 )
 
-// Only a cold Pod created by this leader can prove an uninterrupted history
-// without VM submissions. The durable record, in contrast, survives failover.
+// Enrollment is limited to cold Pods created under this leader. The durable
+// parking record allows an explicit return after a leadership change.
 type localParking struct{ c *Controller }
 type coldLaunch struct {
 	Principal, Sandbox, Profile, ServiceUID, PodUID, Shape string
 	Session                                                uint64
 	Request                                                map[string]json.RawMessage
 	Labels                                                 map[string]string
-	Persistent                                             bool
 	Claims                                                 map[string]claimPin
 }
 
@@ -72,7 +68,7 @@ func (c *Controller) parked(name string) bool {
 }
 
 // Removing the session finalizer also unlocks reuse of the physical name.
-// A parked engine must have positive termination evidence before this point.
+// Each container must have positive termination evidence before this point.
 func (c *Controller) retirementAllowed(p *leadership.SandboxPod) bool {
 	name := p.Metadata.Name
 	r, n, err := c.parkingRecord(name)
@@ -109,7 +105,7 @@ func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leaders
 		return
 	}
 	// Store only the validated worktree layout and SSH file names. Never save
-	// the request, environment, rendered Pod or direct-exec identity.
+	// the request, environment, rendered Pod or transport credentials.
 	for _, k := range []string{"root", "git", "gitDir", "ssh"} {
 		if v, ok := call.Body[k]; ok {
 			r.Request[k] = slices.Clone(v)
@@ -120,9 +116,8 @@ func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leaders
 	if err != nil || r.Session == 0 {
 		return
 	}
-	r.Persistent = profile.docker && c.dockerState.fleet
 	m, shape, err := r.render(c, profile)
-	if err != nil || !r.layout(c, pod, m, profile) || c.dockerState.client == nil {
+	if err != nil || !r.layout(c, pod, m) {
 		return
 	}
 	r.Claims, err = r.claims(ctx, c, m, true)
@@ -143,9 +138,6 @@ func (r coldLaunch) matches(c *Controller, p *leadership.SandboxPod) bool {
 }
 
 func (r coldLaunch) render(c *Controller, profile controllerProfile) (podManifest, string, error) {
-	if r.Persistent != (profile.docker && c.dockerState.fleet) {
-		return podManifest{}, "", errParkingUnavailable
-	}
 	desired, err := profile.build(r.Sandbox, r.Principal, r.Request, c.mounts.effective(r.Principal, r.Profile, profile.optional))
 	if err != nil {
 		return desired, "", err
@@ -155,36 +147,9 @@ func (r coldLaunch) render(c *Controller, profile controllerProfile) (podManifes
 	if !ok {
 		return desired, "", errParkingUnavailable
 	}
-	if r.Persistent && !podspec.UseDockerStateClaim(pod, r.Sandbox+"-docker-state", c.dockerState.scratch) {
-		return desired, "", errParkingUnavailable
-	}
-	digest := revision([]any{pod, c.directExecImage})
+	digest := revision(pod)
 	if r.Shape != "" && r.Shape != digest {
 		return desired, "", errParkingUnavailable
 	}
 	return desired, digest, nil
-}
-
-// VM PUTs permanently remove this UID's eligibility under the workspace
-// lock before submitting a Job. A worker list alone cannot rule out queued Jobs.
-func (c *Controller) unusedVM(ctx context.Context, p *leadership.SandboxPod) bool {
-	pods, err := c.client.ListSandboxPods(ctx, podspec.FirecrackerWorkspaceLabel+"="+p.Metadata.UID)
-	if err != nil || len(pods) != 0 {
-		return false
-	}
-	open, err := c.execOpener(p)
-	if err != nil || open == nil {
-		return false
-	}
-	command := execstream.PodCommand{Pod: p.Metadata.Name, Args: []string{"/usr/bin/find", "/run/paseo-firecracker", "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"}}
-	return execstream.Exchange(ctx, open, command, io.NopCloser(strings.NewReader("")), emptyOutput{}) == nil
-}
-
-type emptyOutput struct{}
-
-func (emptyOutput) Write(b []byte) (int, error) {
-	if len(b) != 0 {
-		return 0, errParkingUnavailable
-	}
-	return 0, nil
 }

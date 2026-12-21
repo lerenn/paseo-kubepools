@@ -16,21 +16,6 @@ type parkingView struct {
 	manifest podManifest
 }
 
-func (c *Controller) noPriorEngine(ctx context.Context, name string) error {
-	if c.dockerState.client == nil {
-		return errParkingUnavailable
-	}
-	claim, err := c.dockerState.client.GetDockerStateClaim(ctx, name+"-docker-state")
-	if err != nil || claim != nil {
-		return errParkingUnavailable
-	}
-	r, _, err := c.parkingRecord(name)
-	if err != nil || r.Launch.Persistent {
-		return errParkingUnavailable
-	}
-	return nil
-}
-
 func (l localParking) Lookup(ctx context.Context, principal, name, id string) (parking.Snapshot, error) {
 	unlock, err := l.c.lockWorkspace(ctx, name)
 	if err != nil {
@@ -95,18 +80,23 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		v.Profile = pod.Metadata.Annotations[profileAnnotation]
 		v.State = "running"
 		v.Revision = revision([]any{v.Revision, pod.Metadata.UID, pod.Metadata.ResourceVersion})
-		if id != "" {
-			if r.Launch.PodUID != pod.Metadata.UID {
+		if id != "" && r.Launch.PodUID != pod.Metadata.UID {
+			return v, errParkingUnavailable
+		}
+		if pod.Status.Phase != "Running" || !podStatus(pod).Ready || pod.Metadata.DeletionTimestamp != nil {
+			if latest < 0 || r.Launch.PodUID != pod.Metadata.UID {
 				return v, errParkingUnavailable
 			}
-			if !podStatus(pod).Ready {
-				v.State = "restoring"
-			}
+			v.State = "restoring"
+			v.Operation = &r.History[latest]
+			return v, nil
+		}
+		if id != "" {
 			return v, nil
 		}
 		v.HoldReason = "activity_unverified"
 		known, ok := c.fresh.Load(name)
-		if !ok || pod.Status.Phase != "Running" || !podStatus(pod).Ready || c.stale(pod, principal, name) != nil {
+		if !ok || c.stale(pod, principal, name) != nil {
 			return v, nil
 		}
 		r.Launch = known.(coldLaunch)
@@ -126,10 +116,7 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		return v, nil
 	}
 	desired, _, err := r.Launch.render(c, profile)
-	if err != nil || pod != nil && !r.Launch.layout(c, pod, desired, profile) {
-		return v, nil
-	}
-	if profile.docker && !r.Launch.Persistent && c.noPriorEngine(ctx, name) != nil {
+	if err != nil || pod != nil && !r.Launch.layout(c, pod, desired) {
 		return v, nil
 	}
 	pins, err := r.Launch.claims(ctx, c, desired, false)
@@ -155,10 +142,6 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 	if err != nil || !v.Matches(principal, name, "") || v.Revision != op.ExpectedRevision || op.ID == "" || slices.ContainsFunc(v.record.History, func(old parking.Operation) bool { return old.ID == op.ID }) {
 		return errParkingUnavailable
 	}
-	profile, ok := c.profile(principal, v.Profile)
-	if !ok {
-		return errParkingUnavailable
-	}
 	v.record.History = append(v.record.History, op)
 	commit := func(state string) error {
 		v.record.State = state
@@ -174,9 +157,6 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 	}
 	switch {
 	case op.Action == "park" && v.CanPark:
-		if profile.firecrackerImage != "" && !c.unusedVM(ctx, v.pod) {
-			return errParkingUnavailable
-		}
 		if err := commit("parking"); err != nil {
 			return err
 		}
@@ -188,7 +168,7 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 		// The existing writer finalizer completes session retirement asynchronously.
 		return c.client.DeleteSandbox(ctx, v.pod, true)
 	case op.Action == "requeue" && v.CanRequeue:
-		return l.restore(ctx, &v, profile, commit)
+		return l.restore(ctx, &v, commit)
 	default:
 		return errParkingUnavailable
 	}
@@ -196,22 +176,11 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 
 // A rejected or ambiguous create holds the journal at restoring. Never clean
 // an existing slot, create a claim, replay a Launch, or start a command here.
-func (l localParking) restore(ctx context.Context, v *parkingView, profile controllerProfile, commit func(string) error) error {
+func (l localParking) restore(ctx context.Context, v *parkingView, commit func(string) error) error {
 	c := l.c
 	name := v.Sandbox
 	r := &v.record.Launch
 	desired := v.manifest
-	if c.directExecImage != "" {
-		// Direct exec adds fresh per-Pod material only to the launch manifest.
-		rebuilt, _, err := r.render(c, profile)
-		if err != nil {
-			return err
-		}
-		desired = rebuilt
-		if err = configureDirectExec(&desired, c.directExecImage); err != nil {
-			return err
-		}
-	}
 	if err := commit("restoring"); err != nil {
 		return err
 	}
@@ -236,7 +205,7 @@ func (l localParking) restore(ctx context.Context, v *parkingView, profile contr
 		return errParkingUnavailable
 	}
 	r.PodUID = created.Metadata.UID
-	if !r.layout(c, created, v.manifest, profile) {
+	if !r.layout(c, created, v.manifest) {
 		return errParkingUnavailable
 	}
 	if _, err := r.claims(ctx, c, v.manifest, false); err != nil {

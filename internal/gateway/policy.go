@@ -50,6 +50,7 @@ type PrincipalConfig struct {
 }
 
 type Route struct {
+	parkingTarget string
 	Record
 	CAFile             string
 	ClusterDisplayName *string
