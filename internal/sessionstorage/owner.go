@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 )
@@ -27,10 +29,19 @@ const pending = "pool-transition"
 
 func (s *Store) Owner() (Owner, error) {
 	var o Owner
-	data, err := os.ReadFile(filepath.Join(s.root, ownerFile))
+	f, err := os.OpenFile(filepath.Join(s.root, ownerFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return o, nil
 	}
+	if err != nil {
+		return o, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || fileMode(info.Mode()) != 0600 || info.Sys().(*syscall.Stat_t).Uid != s.uid {
+		return Owner{}, errors.New("expected a controller-owned regular session receipt with mode 0600")
+	}
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return o, err
 	}

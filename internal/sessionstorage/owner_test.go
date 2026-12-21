@@ -3,6 +3,7 @@ package sessionstorage
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -62,4 +63,44 @@ func TestCommittedOwnerDurabilityCuts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOwnerRequiresPrivateRegularReceipt(t *testing.T) {
+	s, dir := testStore(t)
+	o := Owner{Name: "new", UID: "two", Claim: "data", ClaimUID: "uid", Volume: "pv", Digest: strings.Repeat("a", 64), Keys: map[string]string{}}
+	if err := s.BeginTransfer(o.Digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitOwner(o); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishTransfer(o, o.Digest, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(valid bool) {
+		t.Helper()
+		if _, err := s.CheckOwner(o.Name, o.UID, true); (err == nil) != valid {
+			t.Fatal("unexpected receipt check", err)
+		}
+	}
+	path := filepath.Join(dir, ownerFile)
+	check(true)
+	s.uid++
+	check(false)
+	s.uid--
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
 }
