@@ -1,6 +1,6 @@
 # Set up KubePools
 
-**Unreleased.** Use this guide with a release that includes the new chart. For existing installations, first read [Upgrading to KubePools](naming.md).
+Use this guide with [v0.9.33](https://github.com/lerenn/paseo-kubepools/releases/tag/v0.9.33) or later. For v0.9.33, set `RELEASE_TAG=v0.9.33`. For existing installations, first read [Upgrading to KubePools](naming.md).
 
 ## Administrator setup
 
