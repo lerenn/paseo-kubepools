@@ -118,7 +118,7 @@ spec:
         {{- $mounts = append $mounts $volume.persistentVolumeClaim }}
       {{- end }}
     {{- end }}
-    {{- range $mount := concat $mounts (default list $pool.optionalMounts) }}
+    {{- range $mount := concat $mounts (values (default dict $pool.optionalMounts)) }}
       {{- if $mount }}
         {{- $claim := required "Manual parking requires an explicit PVC claimName." $mount.claimName }}
         {{- if not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $claim)) }}

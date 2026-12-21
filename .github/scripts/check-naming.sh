@@ -114,6 +114,30 @@ yq -o=json '.' "$work/local" | jq -se '
 ' >/dev/null
 grep -Fq "c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1" "$work/local"
 grep -Fq "e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)" "$work/local"
+# Shared and pool-specific mounts are keyed by mount name. Multiple mounts
+# of the same PVC must grant exactly one read of that claim.
+cat > "$work/mounts" <<'EOF'
+controller:
+  poolDefaults:
+    optionalMounts:
+      shared: {claimName: shared-data, subPath: public, mountPath: /home/paseo/mounts/shared}
+  pool:
+    optionalMounts:
+      second: {claimName: shared-data, subPath: second, mountPath: /home/paseo/mounts/second}
+      extra: {claimName: local-data, subPath: local, mountPath: /home/paseo/mounts/extra}
+EOF
+for mode in disabled enabled; do
+  values="$work/backend"
+  if [[ $mode == enabled ]]; then values="$work/parking-backend"; fi
+  helm template standard "$pkg" -n standard -f "$values" -f "$work/mounts" > "$work/$mode"
+  yq -o=json 'select(.kind == "Role")' "$work/$mode" | jq -e --arg mode "$mode" '
+    [.rules[] | select(.resources | index("persistentvolumeclaims"))] ==
+    (if $mode == "enabled" then
+      [{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get"],
+        "resourceNames":["local-data","paseo-repositories","paseo-workspace-sessions","paseo-worktrees","shared-data"]}]
+    else [] end)
+  ' >/dev/null
+done
 for setting in allowDirectMigration=true manualParking.enabled=local manualParking.unexpected=true; do
   if helm template standard "$pkg" -n standard -f "$work/parking-backend" --set "controller.$setting" >"$work/unexpected" 2>&1; then
     echo "Expected parking configuration rejection for $setting" >&2
