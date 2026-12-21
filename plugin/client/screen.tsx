@@ -1,3 +1,4 @@
+import { ParkingControls } from "./parking.js";
 import { useEffect, useState } from "react";
 import type { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -464,6 +465,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                           )}
                         </View>
                       </View>
+                      {chosen && isConfigured(connection) && !choosing && !confirming && !editingPorts &&
+                        <ParkingControls key={JSON.stringify([host.id, revision, connection.id, chosen.id, chosen.privileged])}
+                          theme={theme} workspaceId={row.id} disabled={busy}
+                          run={task => action(task, row.id)} />}
                       {row.setup?.state === "failed" && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
                           {row.setup.message && <Text style={text}>{row.setup.message}</Text>}

@@ -9,6 +9,7 @@ import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, pre
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, ControllerError, GatewayUnavailable, SandboxCapacityUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
+import { registerParking } from "./server/parking.js";
 import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { EnsureRetry, serveEnsureSocket } from "./server/ensure-socket.js";
@@ -505,6 +506,15 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
 
   const forwards = createPortForwards();
+  registerParking(server, {
+    settings,
+    reserve() {
+      routingOperations++;
+      return () => { routingOperations--; };
+    },
+    unavailable: id => archived.has(id) || !!(save && save.expires > Date.now()),
+    busy: id => provisioning.has(id) || forwards.list(id).length > 0,
+  });
   function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
     return async () => {
       const config = await configuration();

@@ -1,3 +1,4 @@
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const parkingId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/);
@@ -37,6 +38,10 @@ export const parkingStatus = z.strictObject({
   }
 });
 export type ParkingStatus = z.infer<typeof parkingStatus>;
+
+export const parkingLookup = defineRpc({ name: "parking.status", input: parkingQuery, output: parkingStatus });
+export const parkSandbox = defineRpc({ name: "parking.park", input: parkingChange, output: parkingStatus });
+export const requeueSandbox = defineRpc({ name: "parking.requeue", input: parkingChange, output: parkingStatus });
 
 // History never confers authority over the next transition.
 export function readParkingResult(action: ParkingAction | "status", input: ParkingQuery | ParkingChange, value: unknown): ParkingStatus {

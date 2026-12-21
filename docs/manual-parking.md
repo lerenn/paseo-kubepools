@@ -6,6 +6,34 @@ Launch the workspace through the Gateway after enrollment. Only a fresh cold Pod
 
 Use authenticated API 2 JSON POSTs to `/v1/gateway/parking/status`, `/v1/gateway/parking/park` and `/v1/gateway/parking/requeue`. Query status with `workspaceId`. For each action, supply a new `operationId` and the current `expectedRevision`. Check the action flags first. If the result is uncertain, query status with the original operation ID. Never resubmit an ambiguous operation. The restoration acknowledgment reports `restoring`. Wait for status to report `running` before using the workspace.
 
+## Management client
+
+In **Kubernetes Sandboxes → Workspaces**, select **Parking status** on the assigned workspace. Only a current status can enable **Park sandbox** or **Requeue sandbox**. Park discards temporary data. Requeue restores the workspace and leaves paused jobs paused. **Check operation** looks up the original operation ID. After a completed operation, read **Parking status** again before choosing another action.
+
+A connected Paseo management client with `daemon.manage` can invoke the same RPCs. The following functions use an existing `@getpaseo/client/node` host client and the assigned workspace ID. Call each change separately, only on explicit request. Save the operation ID before submitting.
+
+```js
+const invoke = (method, input) => client.invokePluginRpc("kubernetes-sandbox", method, input)
+const current = () => invoke("parking.status", { workspaceId })
+const check = operationId => invoke("parking.status", { workspaceId, operationId })
+
+async function park(operationId) {
+  const status = await current()
+  if (!status.canPark) throw new Error("Parking unavailable")
+  return invoke("parking.park", { workspaceId, operationId, expectedRevision: status.revision })
+}
+
+async function requeue(operationId) {
+  const status = await current()
+  if (!status.canRequeue) throw new Error("Requeue unavailable")
+  return invoke("parking.requeue", { workspaceId, operationId, expectedRevision: status.revision })
+}
+```
+
+Generate a fresh ID with `crypto.randomUUID()` for each requested change. On a lost Gateway reply the plugin checks the original operation once. If the caller loses its reply or sees `unknown`, use `check(operationId)` with that same ID. Never retry a write on uncertainty. Operation history cannot authorize a new action. Wait for `parked` after Park and `running` after Requeue.
+
+The daemon resolves the assigned connection, profile and privilege internally. The Gateway checks the exact workspace and profile enrollment, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. No agent tool is added.
+
 ## Storage
 
 The existing profile's `podSpec.volumes` and `container.volumeMounts` determine the lifetime of each mount. For example, this fragment keeps a project directory and resets its nested cache.
