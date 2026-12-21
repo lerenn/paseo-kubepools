@@ -90,8 +90,12 @@ func InCluster(namespace string) (Opener, error) {
 		if err != nil {
 			return nil, err
 		}
+		container := command.Container
+		if container == "" {
+			container = "main"
+		}
 		query := url.Values{
-			"container": {"main"}, "command": command.Args, "stdout": {"true"},
+			"container": {container}, "command": command.Args, "stdout": {"true"},
 			"stdin": {strconv.FormatBool(command.Stdin)}, "tty": {strconv.FormatBool(command.TTY)},
 			"stderr": {strconv.FormatBool(!command.TTY)},
 		}

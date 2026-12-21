@@ -18,6 +18,7 @@ import (
 type Server struct {
 	main                                *http.Server
 	health                              *http.Server
+	workloads                           *http.Server
 	handler                             *Handler
 	certificateDirectory, gatewayCAFile string
 	tlsConfig                           atomic.Pointer[tls.Config]
@@ -48,6 +49,28 @@ func NewServer(address, healthAddress string, handler *Handler, certificateDirec
 		server.health = &http.Server{Addr: healthAddress, Handler: http.HandlerFunc(server.serveHealth), ReadHeaderTimeout: 5 * time.Second}
 	}
 	return server, nil
+}
+
+func (s *Server) enableWorkloads(address string, handler http.Handler) {
+	s.workloads = &http.Server{
+		Addr: address, ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if s.draining.Load() {
+				retry(w, "Controller is not the active leader.")
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				config := s.tlsConfig.Load().Clone()
+				config.ClientAuth = tls.NoClientCert
+				config.ClientCAs = nil
+				return config, nil
+			},
+		},
+	}
 }
 
 func (s *Server) reload() error {
@@ -116,6 +139,17 @@ func (s *Server) Serve(ctx context.Context, logError func(error)) error {
 		healthErrors = results
 		go func() { results <- s.health.Serve(probe) }()
 	}
+	var workloadsErrors <-chan error
+	if s.workloads != nil {
+		jobListener, err := net.Listen("tcp", s.workloads.Addr)
+		if err != nil {
+			return err
+		}
+		defer jobListener.Close()
+		jobResults := make(chan error, 1)
+		workloadsErrors = jobResults
+		go func() { jobResults <- s.workloads.ServeTLS(jobListener, "", "") }()
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	results := make(chan error, 1)
@@ -134,6 +168,11 @@ func (s *Server) Serve(ctx context.Context, logError func(error)) error {
 				return fmt.Errorf("controller readiness listener: %w", err)
 			}
 			healthErrors = nil
+		case err := <-workloadsErrors:
+			if !errors.Is(err, http.ErrServerClosed) {
+				return fmt.Errorf("controller workload listener: %w", err)
+			}
+			workloadsErrors = nil
 		case <-ticker.C:
 			if err := s.reload(); err != nil {
 				logError(err)
@@ -150,6 +189,11 @@ func (s *Server) Drain(ctx context.Context) error {
 		if healthErr != nil {
 			healthErr = errors.Join(healthErr, s.health.Close())
 		}
+	}
+	if s.workloads != nil {
+		// Abort outstanding submissions so their request cancellation removes
+		// any Job that has not finished receiving its disk.
+		healthErr = errors.Join(healthErr, s.workloads.Close())
 	}
 	if err := s.main.Shutdown(ctx); err != nil {
 		return errors.Join(healthErr, err, s.main.Close())

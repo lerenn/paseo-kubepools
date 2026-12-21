@@ -47,6 +47,7 @@ type SandboxPod struct {
 		Volumes             []json.RawMessage `json:"volumes"`
 		EphemeralContainers []json.RawMessage
 		InitContainers      []struct {
+			RestartPolicy               string
 			Name                        string
 			VolumeMounts, VolumeDevices []json.RawMessage
 		}

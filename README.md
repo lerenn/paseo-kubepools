@@ -17,6 +17,8 @@ A caller other than the New workspace screen can pick the Execution through work
 
 The controller creates a pod on first use. Agents and terminals in the same workspace share the pod. Archiving the workspace, disabling its opt-in or using **Stop sandbox** requests pod deletion. The profile's idle timeout also reclaims unused pods. Worktree data persists on the shared volume. To change profiles, confirm stopping an existing sandbox first. Running processes and ephemeral state are lost when the pod is deleted.
 
+See [Manual parking](docs/manual-parking.md) for workspace enrollment, storage lifetimes and optional temporary Jobs.
+
 ## Forward pod ports
 
 In **Kubernetes Sandbox → Workspaces → Forward ports**, enter a comma-separated list such as `3000, 8080:18080`. Paseo assigns a free daemon-host port for 3000 and binds 18080 for 8080. The workspace row displays the assigned addresses. Connect from the daemon host using the listed `127.0.0.1` addresses.

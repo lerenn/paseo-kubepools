@@ -18,6 +18,10 @@ import (
 
 type parkingLeader struct{ stubLeader }
 
+func (l *parkingLeader) EnterMutation(context.Context) (func(), bool) {
+	return func() {}, l.Accepting()
+}
+
 func (*parkingLeader) WorkspaceDraining(string) bool { return false }
 func (*parkingLeader) ExecStarted(string) func()     { return func() {} }
 
@@ -173,6 +177,14 @@ func (f *manualFixture) park(t *testing.T) {
 }
 func (f *manualFixture) retire(t *testing.T, p *leadership.SandboxPod) {
 	t.Helper()
+	f.terminate(t, p)
+	if !f.status(t, "").CanRequeue {
+		t.Fatal("no durable park")
+	}
+}
+
+func (f *manualFixture) terminate(t *testing.T, p *leadership.SandboxPod) {
+	t.Helper()
 	if err := f.c.writers.retireCandidate(t.Context(), p); err != nil || f.api.pod == nil {
 		t.Fatal("premature retirement")
 	}
@@ -189,9 +201,6 @@ func (f *manualFixture) retire(t *testing.T, p *leadership.SandboxPod) {
 	}
 	if err := f.c.writers.retireCandidate(t.Context(), p); err != nil || f.api.pod != nil {
 		t.Fatalf("retirement %v", err)
-	}
-	if !f.status(t, "").CanRequeue {
-		t.Fatal("no durable park")
 	}
 }
 

@@ -3,10 +3,11 @@ package controller
 import (
 	"context"
 	"encoding/json"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
-	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 	"maps"
 	"slices"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 )
 
 type claimPin struct{ UID, Volume string }
@@ -42,7 +43,8 @@ func classify(raw json.RawMessage) (volumePin, error) {
 			}
 		case "emptyDir":
 		case "ephemeral":
-			if _, ok := data["volumeClaimTemplate"]; !ok {
+			var template struct{ Spec map[string]any }
+			if json.Unmarshal(data["volumeClaimTemplate"], &template) != nil || len(template.Spec) == 0 {
 				return v, errParkingUnavailable
 			}
 		case "projected", "secret", "configMap", "downwardAPI":
@@ -54,6 +56,7 @@ func classify(raw json.RawMessage) (volumePin, error) {
 }
 
 type mountSet struct {
+	RestartPolicy string
 	Name          string
 	VolumeMounts  []mountPin
 	VolumeDevices []json.RawMessage
@@ -104,6 +107,9 @@ func (r coldLaunch) layout(c *Controller, p *leadership.SandboxPod, m podManifes
 	}
 	for i, container := range spec.InitContainers {
 		actual := p.Spec.InitContainers[i]
+		if actual.RestartPolicy != "" || container.RestartPolicy != "" {
+			return false
+		}
 		if !container.matches(actual.Name, actual.VolumeMounts, actual.VolumeDevices, volumes) {
 			return false
 		}
@@ -152,4 +158,15 @@ func (r coldLaunch) claims(ctx context.Context, c *Controller, m podManifest, in
 		return nil, errParkingUnavailable
 	}
 	return pins, nil
+}
+
+// The generic ephemeral controller deletes its claim asynchronously. A new
+// Pod with the same name must not race the old claim or adopt a replacement.
+func (r coldLaunch) temporaryGone(ctx context.Context, c *Controller) bool {
+	for _, name := range r.Temporary {
+		if claim, err := c.client.GetVolumeClaim(ctx, name); err != nil || claim != nil {
+			return false
+		}
+	}
+	return true
 }

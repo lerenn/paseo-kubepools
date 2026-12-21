@@ -34,6 +34,7 @@ const (
 )
 
 type controllerProfile struct {
+	protectedEnv                      []string
 	info, requiredMounts              any
 	idle                              time.Duration
 	docker, immediate                 bool
@@ -73,6 +74,8 @@ type sandboxControllerClient interface {
 }
 
 type Controller struct {
+	jobs                 jobClient
+	streams              workloadStreams
 	manual               bool
 	fresh                sync.Map
 	client               sandboxControllerClient
@@ -773,7 +776,7 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 		}
 	}()
 	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
-		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker), OnExit: func(result execstream.ExitClass) { exit = result }}
+		Workspace: name, Mappings: profile.mappings, KeepEnvironment: append(keptEnvironment(pod, profile.docker), profile.protectedEnv...), OnExit: func(result execstream.ExitClass) { exit = result }}
 	err = options.Serve(w, r)
 	var rejection *execstream.Rejection
 	if errors.As(err, &rejection) {

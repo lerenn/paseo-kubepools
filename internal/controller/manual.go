@@ -19,12 +19,14 @@ type localParking struct{ c *Controller }
 type coldLaunch struct {
 	Principal, Sandbox, Profile, ServiceUID, PodUID, Shape string
 	Session                                                uint64
+	Temporary                                              []string
 	Request                                                map[string]json.RawMessage
 	Labels                                                 map[string]string
 	Claims                                                 map[string]claimPin
 }
 
 type parkingRecord struct {
+	Jobs    []jobPin
 	Launch  coldLaunch
 	State   string
 	History []parking.Operation
@@ -48,7 +50,15 @@ func (c *Controller) parkingRecord(name string) (parkingRecord, int, error) {
 	if err != nil || n == 0 {
 		return r, n, err
 	}
-	if json.Unmarshal(data, &r) != nil || r.Launch.Sandbox != name || r.Launch.ServiceUID != c.writers.serviceUID || len(r.History) == 0 || r.Launch.Session == 0 || r.Launch.PodUID == "" {
+	if json.Unmarshal(data, &r) != nil || r.Launch.Sandbox != name || r.Launch.ServiceUID != c.writers.serviceUID || r.Launch.PodUID == "" {
+		return r, n, errParkingUnavailable
+	}
+	// Before the first Park, a running Pod can have Job receipts only.
+	if len(r.History) == 0 {
+		if r.State != "running" || len(r.Jobs) == 0 {
+			return r, n, errParkingUnavailable
+		}
+	} else if r.Launch.Session == 0 {
 		return r, n, errParkingUnavailable
 	}
 	switch r.State {
@@ -69,7 +79,7 @@ func (c *Controller) parked(name string) bool {
 
 // Removing the session finalizer also unlocks reuse of the physical name.
 // Each container must have positive termination evidence before this point.
-func (c *Controller) retirementAllowed(p *leadership.SandboxPod) bool {
+func (c *Controller) retirementAllowed(ctx context.Context, p *leadership.SandboxPod) bool {
 	name := p.Metadata.Name
 	r, n, err := c.parkingRecord(name)
 	if err != nil {
@@ -78,7 +88,7 @@ func (c *Controller) retirementAllowed(p *leadership.SandboxPod) bool {
 	if n == 0 || r.State == "running" {
 		return true
 	}
-	if r.State != "parking" || p.Metadata.UID != r.Launch.PodUID || !p.SessionWriterStopped() {
+	if r.State != "parking" || p.Metadata.UID != r.Launch.PodUID || !p.SessionWriterStopped() || !c.jobsGone(ctx, r.Jobs) {
 		return false
 	}
 	for _, container := range p.Spec.Containers {
@@ -123,6 +133,19 @@ func (c *Controller) freshLaunch(ctx context.Context, call Request, pod *leaders
 	r.Claims, err = r.claims(ctx, c, m, true)
 	if err != nil {
 		return
+	}
+	spec, err := m.storage()
+	if err != nil {
+		return
+	}
+	for _, raw := range spec.Volumes {
+		v, err := classify(raw)
+		if err != nil {
+			return
+		}
+		if v.Kind == "ephemeral" {
+			r.Temporary = append(r.Temporary, name+"-"+v.Name)
+		}
 	}
 	r.Shape = shape
 	c.fresh.Store(name, r)

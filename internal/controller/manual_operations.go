@@ -2,10 +2,10 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
+	"slices"
+
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/parking"
-	"slices"
 )
 
 type parkingView struct {
@@ -64,7 +64,7 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			return v, nil
 		}
 		v.HoldReason = "retirement_unconfirmed"
-		if pod != nil {
+		if pod != nil || !c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
 			return v, nil
 		}
 		inode, err := c.store.SessionInode(name, "")
@@ -124,6 +124,11 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		return v, nil
 	}
 	r.Launch.Claims = pins
+	if v.State == "running" && len(r.Jobs) > 0 {
+		if _, err := c.ownedJobs(ctx, name, r.Launch.PodUID, r.Jobs); err != nil {
+			return v, nil
+		}
+	}
 	v.record, v.manifest = r, desired
 	v.HoldReason = ""
 	v.CanPark = id == "" && v.State == "running"
@@ -145,11 +150,10 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 	v.record.History = append(v.record.History, op)
 	commit := func(state string) error {
 		v.record.State = state
-		data, err := json.Marshal(v.record)
-		if err != nil || !c.live(ctx, name) {
+		if !c.live(ctx, name) {
 			return errParkingUnavailable
 		}
-		if err = c.store.AppendParking(name, v.seq, data); err != nil {
+		if err = c.record(ctx, name, v.seq, v.record); err != nil {
 			return err
 		}
 		v.seq++
@@ -157,10 +161,32 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 	}
 	switch {
 	case op.Action == "park" && v.CanPark:
+		if _, err = v.record.Launch.claims(ctx, c, v.manifest, false); err != nil {
+			return err
+		}
 		if err := commit("parking"); err != nil {
 			return err
 		}
 		c.fresh.Delete(name)
+		uid := v.pod.Metadata.UID
+		if err := c.streams.stop(ctx, uid); err != nil {
+			return err
+		}
+		jobs, err := c.ownedJobs(ctx, name, uid, v.record.Jobs)
+		if err != nil {
+			return err
+		}
+		for _, job := range jobs {
+			if !c.live(ctx, name) {
+				return errParkingUnavailable
+			}
+			if err = c.jobs.DeleteTemporaryJob(ctx, job); err != nil {
+				return err
+			}
+		}
+		if _, err = v.record.Launch.claims(ctx, c, v.manifest, false); err != nil {
+			return err
+		}
 		if !c.live(ctx, name) {
 			return errParkingUnavailable
 		}
@@ -197,7 +223,7 @@ func (l localParking) restore(ctx context.Context, v *parkingView, commit func(s
 	if _, err := r.claims(ctx, c, v.manifest, false); err != nil {
 		return err
 	}
-	if !c.live(ctx, name) {
+	if !r.temporaryGone(ctx, c) || !c.jobsGone(ctx, v.record.Jobs) || !c.live(ctx, name) {
 		return errParkingUnavailable
 	}
 	created, err := c.client.CreateSandbox(ctx, desired.object)
@@ -205,6 +231,7 @@ func (l localParking) restore(ctx context.Context, v *parkingView, commit func(s
 		return errParkingUnavailable
 	}
 	r.PodUID = created.Metadata.UID
+	v.record.Jobs = nil
 	if !r.layout(c, created, v.manifest) {
 		return errParkingUnavailable
 	}
