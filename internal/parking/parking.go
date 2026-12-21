@@ -114,18 +114,42 @@ func sameObject(input, expected []byte) bool {
 	return err == nil && end == json.Delim('}') && len(fields) == 0
 }
 
+// GatewayRequest carries optional preconditions derived from the assigned
+// workspace. They can only narrow an existing enrollment. The controller and
+// older Gateways continue to reject both fields on their strict Request wire.
+type GatewayRequest struct {
+	Request
+	ExpectedProfile    string `json:"expectedProfile,omitempty"`
+	ExpectedPrivileged *bool  `json:"expectedPrivileged,omitempty"`
+}
+
+func ParseGatewayRequest(r io.Reader, action string) (GatewayRequest, bool) {
+	var q GatewayRequest
+	if !decode(r, &q) || !q.valid(action) || (q.ExpectedProfile == "") != (q.ExpectedPrivileged == nil) {
+		return GatewayRequest{}, false
+	}
+	return q, true
+}
+
 func ParseRequest(r io.Reader, action string) (Request, bool) {
 	var q Request
-	if !decode(r, &q) || !identifier.MatchString(q.WorkspaceID) {
+	if !decode(r, &q) || !q.valid(action) {
 		return Request{}, false
+	}
+	return q, true
+}
+
+func (q Request) valid(action string) bool {
+	if !identifier.MatchString(q.WorkspaceID) {
+		return false
 	}
 	switch action {
 	case "status":
-		return q, q.ExpectedRevision == "" && (q.OperationID == "" || identifier.MatchString(q.OperationID))
+		return q.ExpectedRevision == "" && (q.OperationID == "" || identifier.MatchString(q.OperationID))
 	case "park", "requeue":
-		return q, identifier.MatchString(q.OperationID) && revision.MatchString(q.ExpectedRevision)
+		return identifier.MatchString(q.OperationID) && revision.MatchString(q.ExpectedRevision)
 	default:
-		return Request{}, false
+		return false
 	}
 }
 
