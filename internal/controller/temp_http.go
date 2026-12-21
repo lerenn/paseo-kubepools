@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
@@ -260,20 +261,33 @@ func (a *workloadAPI) exchange(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		output = workloadOutput{w, response}
 	}
-	return execstream.Exchange(ctx, socket, workloadInput{stop, body, response}, output, stream)
+	return execstream.Exchange(ctx, socket, &workloadInput{stop: stop, ReadCloser: body, response: response}, output, stream)
 }
 
 type workloadInput struct {
-	stop func() bool
+	complete atomic.Bool
+	stop     func() bool
 	io.ReadCloser
 	response *http.ResponseController
 }
 
-func (in workloadInput) Close() error {
+func (in *workloadInput) Read(buf []byte) (int, error) {
+	n, err := in.ReadCloser.Read(buf)
+	if err == io.EOF {
+		in.complete.Store(true)
+	}
+	return n, err
+}
+
+func (in *workloadInput) Close() error {
 	// A forced read deadline can cancel the request. Preserve the final
 	// HTTP chunk when the worker has already finished writing its reply.
 	in.stop()
-	_ = in.response.SetReadDeadline(time.Now())
+	// After EOF the HTTP server may already be reading the next request.
+	// Expiring that read cancels this successful transfer as well.
+	if !in.complete.Load() {
+		_ = in.response.SetReadDeadline(time.Now())
+	}
 	return in.ReadCloser.Close()
 }
 

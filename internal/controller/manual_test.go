@@ -191,14 +191,7 @@ func (f *manualFixture) terminate(t *testing.T, p *leadership.SandboxPod) {
 	if f.status(t, "").CanRequeue {
 		t.Fatal("second writer permitted")
 	}
-	for _, container := range p.Spec.Containers {
-		var cs leadership.ContainerStatus
-		if err := json.Unmarshal([]byte(`{"state":{"terminated":{"containerID":"finished"}}}`), &cs); err != nil {
-			t.Fatal(err)
-		}
-		cs.Name = container.Name
-		p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, cs)
-	}
+	stoppedContainers(t, p)
 	if err := f.c.writers.retireCandidate(t.Context(), p); err != nil || f.api.pod != nil {
 		t.Fatalf("retirement %v", err)
 	}

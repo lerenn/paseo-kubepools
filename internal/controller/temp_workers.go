@@ -64,7 +64,7 @@ func (a *workloadAPI) create(ctx context.Context, p *leadership.SandboxPod, t jo
 		r.State = "running"
 		r.Launch = coldLaunch{Sandbox: key, PodUID: p.Metadata.UID, Principal: p.Metadata.Labels[principalLabel], ServiceUID: c.writers.serviceUID, Profile: p.Metadata.Annotations[profileAnnotation]}
 	}
-	if r.State != "running" || r.Launch.Principal != p.Metadata.Labels[principalLabel] {
+	if r.State != "running" || r.Launch.Principal != p.Metadata.Labels[principalLabel] || !r.reconcileJobs(ctx, c, p) {
 		return pin, errParkingUnavailable
 	}
 	index := slices.IndexFunc(r.Jobs, func(old jobPin) bool { return old.Name == pin.Name })
@@ -96,6 +96,30 @@ func (a *workloadAPI) create(ctx context.Context, p *leadership.SandboxPod, t jo
 	r.Jobs[index] = pin
 	// Persist a confirmed response even if the caller disconnected.
 	return pin, c.record(context.WithoutCancel(ctx), key, seq+1, r)
+}
+
+// A cold launch after an ordinary Stop or idle expiry can reuse a Pod
+// name. Under the workspace lock, reconcile only the previous incarnation.
+// Lookup operates on a copy. The next admitted mutation journals the result
+// together with its own intent, leaving prior operation receipts untouched.
+func (r *parkingRecord) reconcileJobs(ctx context.Context, c *Controller, p *leadership.SandboxPod) bool {
+	if len(r.Jobs) == 0 {
+		return true
+	}
+	parent := r.Jobs[0].ParentUID
+	for _, pin := range r.Jobs {
+		if parent == "" || pin.Pod != p.Metadata.Name || pin.ParentUID != parent || pin.UID == "" || pin.Name == "" || pin.Label == "" {
+			return false
+		}
+	}
+	if parent == p.Metadata.UID {
+		return true
+	}
+	if p.Metadata.Name != r.Launch.Sandbox || !c.jobsGone(ctx, r.Jobs) {
+		return false
+	}
+	r.Jobs = nil
+	return true
 }
 
 func (c *Controller) jobsGone(ctx context.Context, pins []jobPin) bool {

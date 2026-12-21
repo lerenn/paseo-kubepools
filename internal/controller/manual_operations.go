@@ -99,6 +99,9 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		if !ok || c.stale(pod, principal, name) != nil {
 			return v, nil
 		}
+		if !r.reconcileJobs(ctx, c, pod) {
+			return v, nil
+		}
 		r.Launch = known.(coldLaunch)
 		if !r.Launch.matches(c, pod) || r.Launch.Principal != principal || r.Launch.Profile != v.Profile {
 			return v, nil

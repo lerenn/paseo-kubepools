@@ -18,6 +18,7 @@ import (
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
 )
 
 const sampleAPI = `{
@@ -34,6 +35,7 @@ const sampleAPI = `{
 const objectID = "0123456789abcdef01234567"
 
 type jobFixture struct {
+	inventories int
 	*parkingAPI
 	t                                                        *testing.T
 	cfg                                                      workloadConfig
@@ -108,6 +110,9 @@ func (j *jobFixture) CreateTemporaryJob(_ context.Context, raw any) (*leadership
 func (j *jobFixture) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
 	if strings.HasPrefix(selector, "batch.kubernetes.io/controller-uid=") {
 		j.listOnce.Do(func() { close(j.listed) })
+	}
+	if selector == "" {
+		j.inventories++
 	}
 	if j.failList {
 		return nil, errors.New("incomplete inventory")
@@ -221,19 +226,35 @@ func TestTemporaryWorkloadCycle(t *testing.T) {
 			if j.removes != 1 || j.job != nil || j.creates != 1 || f.api.deletes != 1 || sendWork(a, "PUT") == 201 {
 				t.Fatal("wrong workload disposition")
 			}
-			j.failList = true
-			if f.c.retirementAllowed(t.Context(), before) {
-				t.Fatal("incomplete list")
+			stoppedContainers(t, before)
+			check := func(released bool) {
+				t.Helper()
+				calls := j.inventories
+				err := f.c.writers.retireCandidate(t.Context(), before)
+				if err != nil || j.inventories != calls+1 {
+					t.Fatalf("missing worker inventory %v", err)
+				}
+				bound, err := f.c.store.BoundPod(f.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if released {
+					if f.api.pod != nil || bound != "" || !f.status(t, "").CanRequeue {
+						t.Fatal("writer still held")
+					}
+				} else if f.api.pod != before || bound != f.name || !slices.Contains(before.Metadata.Finalizers, sessionstorage.Finalizer) {
+					t.Fatal("released writer before worker absence")
+				}
 			}
+			j.failList = true
+			check(false)
 			j.failList = false
 			if j.worker != nil {
 				j.worker.Metadata.Labels = nil
-				if f.c.jobsGone(t.Context(), []jobPin{{UID: "job-1", Name: j.worker.Metadata.Owners[0].Name}}) {
-					t.Fatal("orphaned worker ignored")
-				}
+				check(false)
 				j.worker = nil
 			}
-			f.retire(t, before)
+			check(true)
 			if f.apply(t, "requeue", "resume", f.status(t, "")).State != "restoring" || j.creates != 1 || j.job != nil {
 				t.Fatal("unexpected automatic workload")
 			}
