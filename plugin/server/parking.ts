@@ -19,7 +19,7 @@ type Pending = ParkingChange & { action: ParkingAction; route: string };
 // The daemon owns the connection and assignment. The Gateway checks the
 // resulting preconditions against its independent enrollment on every call.
 export function registerParking(server: PluginServerContext, routing: Routing) {
-  const changing = new Set<string>();
+  const changing = new Map<string, string>();
   const stopping = new Set<string>();
   const pending = new Map<string, Pending>();
   const parked = new Set<string>();
@@ -62,14 +62,18 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
     const [action, input] = args;
     const id = input.workspaceId;
     const previous = pending.get(id);
+    // Reserve the ID during discovery. Only a distinct, unsent request can
+    // be refused here without losing the original operation on the client.
+    const activeId = changing.get(id) ?? previous?.operationId;
+    if (action !== "status" && (activeId !== undefined || stopping.has(id)) &&
+        input.operationId !== activeId && !submitted.has(input.operationId)) return refused(input);
     if (previous && (action !== "status" || input.operationId !== previous.operationId)) {
       throw new Error("Check the original parking operation " + previous.operationId + " first.");
     }
-    if (stopping.has(id) && action !== "status") return refused(input);
     if (changing.has(id) || stopping.has(id)) throw new Error("A workspace change is already in progress.");
     if (action !== "status" && submitted.has(input.operationId)) throw new Error("Use a fresh operation ID.");
     const release = routing.reserve();
-    if (action !== "status") changing.add(id);
+    if (action !== "status") changing.set(id, input.operationId);
     try {
       const { connection, pin } = await resolve(id, context);
       const { profile, privileged } = connection.expected;

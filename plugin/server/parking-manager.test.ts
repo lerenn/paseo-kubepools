@@ -26,6 +26,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   let revision = "r1", locked = 0, busy = false, archived = false, privileged = true;
   const workspace = { id, metadata: { [executionKey]: assignment }, archivingAt: null as string | null };
   let duringDiscovery = () => {};
+  let delayDiscovery: ((fail: () => void) => void) | undefined;
   const calls: unknown[] = [];
   let lose = false, failDiscovery = false;
   let reply: ParkingStatus = { workspaceId: id, revision: park.expectedRevision, state: "running", canPark: true, canRequeue: false };
@@ -42,6 +43,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
         end(body?: string) {
           const discovery = url.pathname === "/v1/gateway/profiles";
           assert.equal(opts.method, discovery ? "GET" : "POST");
+          if (discovery && delayDiscovery) return delayDiscovery(() => req.emit("error", new Error("unavailable")));
           if (discovery && failDiscovery) return req.emit("error", new Error("unavailable"));
           if (discovery) duringDiscovery();
           else {
@@ -118,6 +120,28 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   assert.equal(locked, 0);
   assert.deepEqual(calls, []);
 
+  // Client A is still checking its assignment when client B requests a change.
+  const competitor = { ...park, operationId: "63000000-0000-4000-8000-000000000004" };
+  const discovery = new Promise<() => void>(resolve => { delayDiscovery = resolve; });
+  const first = submit(park);
+  const refuseDiscovery = await discovery;
+  delayDiscovery = undefined;
+  try {
+    const held = await submit(competitor);
+    assert.equal(held.state, "held");
+    assert.equal(held.operationId, competitor.operationId);
+    await assert.rejects(submit(park), /already in progress/);
+    assert.equal(guard.protectedWorkspace(id), true);
+    assert.equal(guard.recovery(id), undefined);
+    assert.equal(locked, 1);
+  } finally {
+    refuseDiscovery();
+  }
+  assert.equal((await first).holdReason, "gateway_unavailable");
+  assert.equal(guard.protectedWorkspace(id), false);
+  assert.equal(locked, 0);
+  assert.deepEqual(calls, []);
+
   // The Gateway alone owns enrollment. A refusal never triggers another write.
   reply = { workspaceId: id, state: "held", revision: "unavailable", canPark: false, canRequeue: false, holdReason: "gateway_unavailable" };
   assert.equal((await status({ workspaceId: id })).state, "held");
@@ -156,6 +180,9 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   reply = { ...reply, ...query };
   await assert.rejects(submit(next), /transition/);
   const original = guard.recovery(id);
+  await assert.rejects(submit(next), /original/);
+  assert.equal((await submit(competitor)).state, "held");
+  assert.deepEqual(guard.recovery(id), original);
   assert.deepEqual(original?.pending, { ...next, action: "park", route: JSON.stringify(["r2", "remote", "compute", true]) });
   failDiscovery = true;
   await assert.rejects(status(query), /verify/);
