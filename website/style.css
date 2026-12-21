@@ -81,7 +81,9 @@ strong, th, h1, h2, h3 { color: var(--foreground); }
 li { margin: 0.25rem 0; }
 .lead { font-size: 1.15rem; color: var(--muted-foreground); max-width: 42rem; }
 .hero { padding: 2.5rem 0 1rem; }
-.hero h1 { font-size: 3rem; }
+.hero-title { display: flex; align-items: center; gap: clamp(.75rem, 2vw, 1rem); margin-bottom: 1rem; }
+.hero-logo { flex: none; width: clamp(2.5rem, 8vw, 4rem); height: auto; border-radius: 25%; }
+.hero h1 { margin: 0; font-size: clamp(2rem, 5.25vw, 3rem); text-wrap: balance; overflow-wrap: anywhere; }
 
 code {
   font: 0.86em/1.5 var(--font-mono);
@@ -159,7 +161,8 @@ footer.site { border-top: 1px solid var(--border); color: var(--extra-muted-fore
 footer.site .inner { max-width: var(--max); margin: 0 auto; padding: 1.25rem; }
 
 @media (max-width: 40rem) {
-  h1, .hero h1 { font-size: 2rem; }
+  h1 { font-size: 2rem; }
+  .hero h1 { font-size: clamp(1.5rem, 7.5vw, 2rem); }
   .toc ul { columns: 1; }
   main { padding-top: 1.5rem; }
 }
@@ -169,8 +172,6 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outli
 .skip { position: absolute; top: -5rem; left: 1rem; padding: .6rem 1rem; background: var(--card); z-index: 20; }
 .skip:focus { top: .5rem; }
 .eyebrow { color: var(--accent); font-size: .875rem; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; }
-.hero-logo { width: 64px; height: 64px; border-radius: 1rem; margin-bottom: 1rem; }
-.hero h1 { max-width: 45rem; }
 .architecture { margin: 2rem 0; padding: 1.6rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-xl); }
 .architecture .main-daemon { width: fit-content; margin: auto; padding: .75rem 2rem; text-align: center; background: var(--secondary); border: 1px solid var(--accent); border-radius: .5rem; }
 .architecture small { display: block; color: var(--muted-foreground); font-size: .875rem; }
