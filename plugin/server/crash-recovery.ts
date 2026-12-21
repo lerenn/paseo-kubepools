@@ -49,7 +49,7 @@ export interface FailedAgent {
 
 // Reopen an agent after a workspace pod failure or gateway disconnect and resume its turn once.
 export function createCrashRecovery(options: {
-  // The workspace's workspace failure, if its pod died recently; undefined for unworkspaces in pools.
+  // The most recent Pod failure, if any. Local workspaces have no Pod.
   lastFailure(workspaceId: string): Promise<InstanceFailure | undefined>;
   log?: (message: string) => void;
   now?: () => number;

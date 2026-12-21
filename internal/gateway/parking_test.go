@@ -146,6 +146,70 @@ func TestManualParkingRoute(t *testing.T) {
 	if got := call("requeue", back, 200); got.State != "queued" || got.OperationID != "second" {
 		t.Fatal(got)
 	}
+	// Two granted aliases can even share a backend pool. Check the
+	// assignment against the enrollment, including while the Pod is absent.
+	elevated := true
+	config.Pools["other"] = PoolConfig{Backend: "pool", Pool: "small", Privileged: &privileged}
+	config.Pools["elevated"] = PoolConfig{Backend: "pool", Pool: "large", Privileged: &elevated}
+	front.Pools = []string{"standard", "other", "elevated"}
+	config.Principals["client"] = front
+	g = makeGateway()
+	assigned := func(body, fields string) string { return strings.TrimSuffix(body, "}") + "," + fields + "}" }
+	exact := `"expectedProfile":"standard","expectedPrivileged":false`
+	if result := call("status", assigned(query, exact), 200); !result.CanRequeue {
+		t.Fatal(result)
+	}
+	if result := call("park", assigned(park, exact), 200); result.State != "parked" {
+		t.Fatal(result)
+	}
+	history := `{"workspaceId":"sample","operationId":"first"}`
+	if result := call("status", assigned(history, exact), 200); result.State != "parked" || result.CanRequeue {
+		t.Fatal(result)
+	}
+	if result := call("requeue", assigned(back, exact), 200); result.State != "queued" {
+		t.Fatal(result)
+	}
+	if _, ok := parking.ParseRequest(strings.NewReader(assigned(park, exact)), "park"); ok {
+		t.Fatal("unextended parser accepted a conditional write")
+	}
+	start := calls
+	for _, fields := range []string{
+		`"expectedProfile":"standard"`, `"expectedPrivileged":false`,
+		`"expectedProfile":"","expectedPrivileged":false`, `"expectedProfile":"Invalid","expectedPrivileged":false`,
+		`"expectedProfile":"standard","expectedPrivileged":"false"`, `"expectedProfile":"standard","expectedPrivileged":null`,
+		exact + `,"expectedProfile":"standard"`, exact + `,"expectedPrivileged":true`, `"expectedProfile":null,"expectedPrivileged":false`,
+	} {
+		call("park", assigned(park, fields), 400)
+	}
+	for _, fields := range []string{
+		`"expectedProfile":"other","expectedPrivileged":false`,
+		`"expectedProfile":"standard","expectedPrivileged":true`,
+		`"expectedProfile":"elevated","expectedPrivileged":true`,
+	} {
+		for action, body := range map[string]string{"park": park, "status": query, "requeue": back} {
+			if result := call(action, assigned(body, fields), 200); result.State != "held" {
+				t.Fatal(result)
+			}
+		}
+		if result := call("status", assigned(history, fields), 200); result.State != "unknown" {
+			t.Fatal(result)
+		}
+	}
+	front.ManualParking["sample"] = "elevated"
+	g = makeGateway()
+	approved, _ := g.policy.Authenticate("Bearer " + token)
+	elevatedRoute, _ := approved.Route("elevated")
+	if err := store.Save(key, elevatedRoute.Record); err != nil {
+		t.Fatal(err)
+	}
+	if got := call("requeue", assigned(back, exact), 200); got.State != "held" || calls != start {
+		t.Fatal("mismatched assignment reached backend")
+	}
+	front.ManualParking["sample"] = "standard"
+	g = makeGateway()
+	if err := store.Save(key, route.Record); err != nil {
+		t.Fatal(err)
+	}
 	mode = "held"
 	if got := call("status", `{"workspaceId":"sample","operationId":"first"}`, 200); got.State != "unknown" || got.OperationID != "first" {
 		t.Fatal("held cannot resolve operation history", got)

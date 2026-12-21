@@ -101,6 +101,34 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
+{{- $parking := $controller.manualParking }}
+{{- if not (and (kindIs "map" $parking) (kindIs "bool" $parking.enabled) (not (omit $parking "enabled"))) }}
+  {{- fail "Set controller.manualParking.enabled to true or false." }}
+{{- end }}
+{{- $claims := dict }}
+{{- if $parking.enabled }}
+  {{- if or $controller.allowDirectMigration (not $leadership) }}
+    {{- fail "Manual parking requires Gateway-only access and Lease leadership." }}
+  {{- end }}
+  {{- /* Only named PVCs from the rendered workspace storage configuration. */}}
+  {{- range $pool := $workspacePools }}
+    {{- $mounts := list $pool.sessionPersistence $pool.worktree $pool.repository $pool.sharedHome }}
+    {{- range $volume := (default dict $pool.podSpec).volumes }}
+      {{- if $volume.persistentVolumeClaim }}
+        {{- $mounts = append $mounts $volume.persistentVolumeClaim }}
+      {{- end }}
+    {{- end }}
+    {{- range $mount := concat $mounts (default list $pool.optionalMounts) }}
+      {{- if $mount }}
+        {{- $claim := required "Manual parking requires an explicit PVC claimName." $mount.claimName }}
+        {{- if not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $claim)) }}
+          {{- fail "Invalid manual parking PVC claimName." }}
+        {{- end }}
+        {{- $_ := set $claims $claim true }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 {{- $warmCompatibility := $rollout.warmCompatibility }}
 {{- if $warmCompatibility }}
   {{- if or (not $rolling) (not (kindIs "map" $warmCompatibility)) }}
@@ -121,6 +149,12 @@ kind: Role
 metadata:
   name: {{ $name }}
 rules:
+  {{- if $parking.enabled }}
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: {{ keys $claims | sortAlpha | toJson }}
+    verbs: ["get"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["services"]
     resourceNames: [{{ $name | quote }}]
@@ -241,6 +275,10 @@ spec:
             {{- if ne $deployment $name }}
             - name: CONTROLLER_DEPLOYMENT
               value: {{ $deployment | quote }}
+            {{- end }}
+            {{- if $parking.enabled }}
+            - name: MANUAL_PARKING
+              value: local
             {{- end }}
             - name: CONTROLLER_SERVICE
               value: {{ $name | quote }}

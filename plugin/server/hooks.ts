@@ -78,7 +78,7 @@ async function repoBeforeDeadline(check: Promise<RepoInfo>, deadline: number): P
   }
 }
 
-// Returns the wrap for an opted-in workspace, creating its workspace if needed. `undefined` means run locally.
+// Returns the wrap for an opted-in workspace, starting its Pod if needed. `undefined` means run locally.
 export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap | undefined> {
   if (!input.workspaceId) return undefined;
   const config = await deps.configuration();

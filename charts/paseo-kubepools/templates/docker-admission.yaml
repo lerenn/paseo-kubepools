@@ -252,7 +252,7 @@ spec:
             !has(c.command) && !has(c.args) && !has(c.lifecycle) && !has(c.envFrom) &&
             !has(c.livenessProbe) && !has(c.startupProbe) &&
             (!has(c.readinessProbe) || !has(c.readinessProbe.exec)) &&
-            has(c.env) && size(c.env) == {{ if ne $controller $deployment }}1 + {{ end }}{{ add (ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 4 0 $controllerRolling) }}
+            has(c.env) && size(c.env) == {{ if (default dict $.Values.controller.manualParking).enabled }}1 + {{ end }}{{ if ne $controller $deployment }}1 + {{ end }}{{ add (ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 4 0 $controllerRolling) }}
               {{- if $controllerRolling }}
               + size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION'))
               {{- if (default dict $.Values.controller).drainDeadlineMs }}
@@ -260,9 +260,15 @@ spec:
               {{- end }} &&
               size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION')) <= 1
               {{- end }} &&
+            {{- if (default dict $.Values.controller.manualParking).enabled }}
+            c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1 &&
+            {{- end }}
             c.env.all(e,
               {{- if eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true" }}
               (e.name == 'SESSION_STORAGE_NFS_SYNC_EXPORT' && e.value == 'true' && !has(e.valueFrom)) ||
+              {{- end }}
+              {{- if (default dict $.Values.controller.manualParking).enabled }}
+              (e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)) ||
               {{- end }}
               (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
               {{- if $controllerRolling }}

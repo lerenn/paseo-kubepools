@@ -3,7 +3,7 @@
 // E2E_CANDIDATE_CHART and E2E_CANDIDATE_VERSION select and verify an unpublished chart.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
@@ -135,6 +135,12 @@ const edge = {
   },
 };
 
+const testParking = !forwardFromLegacy && !nodeGatewayChart;
+if (testParking) {
+  initial.controller.manualParking = { enabled: true };
+  edge.gateway.principals.operator.manualParking = { new: "standard" };
+}
+
 function rejectUpgrade(name, values, failure) {
   const result = spawnSync("helm", ["--kubeconfig", kubeconfig, "upgrade", name, chart, "-n", namespace,
     "--reset-values", "--dry-run=server", "-f", "-"], { input: JSON.stringify(values), encoding: "utf8", timeout: 90_000 });
@@ -193,7 +199,8 @@ function jsonRequest({ port, ...tls }, method, path, body, hold = false) {
   const result = new Promise((resolve, reject) => {
     const data = body && JSON.stringify(body);
     req = request({ host: "127.0.0.1", port, method, path, agent: false, ...tls, headers: {
-      ...auth, ...(data && { "content-type": "application/json", "content-length": Buffer.byteLength(data) }),
+      ...auth, ...(path.startsWith("/v1/gateway/parking/") && { "x-paseo-sandbox-api": "2" }),
+      ...(data && { "content-type": "application/json", "content-length": Buffer.byteLength(data) }),
     } }, async (response) => {
       try {
         const chunks = [];
@@ -264,11 +271,13 @@ function legacyValues() {
   backendValues.image = rollbackImage;
   delete backendValues.controller.serviceName;
   delete backendValues.controller.legacyWorkspaceNames;
+  delete backendValues.controller.manualParking;
   delete backendValues.controller.rollingUpdate;
   delete backendValues.controller.drainGraceMs;
   const gatewayValues = structuredClone(edge);
   gatewayValues.image = rollbackImage;
   delete gatewayValues.gateway.serviceName;
+  delete gatewayValues.gateway.principals.operator.manualParking;
   delete gatewayValues.gateway.rollingUpdate;
   delete gatewayValues.gateway.drainGraceMs;
   if (forwardFromLegacy) gatewayValues.gateway.stateClaimName = "legacy-routes";
@@ -278,6 +287,86 @@ function legacyValues() {
 function claimIdentity(name) {
   const claim = get("pvc", name);
   return { uid: claim.metadata.uid, volume: claim.spec.volumeName };
+}
+
+// Park the successor's cold workspace while "long" still has an active exec.
+async function parkAcrossRoll(server) {
+  const name = workspacePod("new");
+  const services = [backend, gateway];
+  const storage = () => ({
+    services: services.map(s => get("service", s).metadata.uid),
+    claims: ["sessions", "worktrees", "routes"].map(claimIdentity),
+  });
+  const retained = storage();
+  const original = get("pod", name);
+  const slot = `slots/${name}/${name}`;
+  const inode = dir => onNode("stat", "-c", "%d:%i", `/e2e/${namespace}/sessions/data/${dir}`).trim();
+  const session = inode(slot);
+  const file = '"$HOME/.claude/projects/parked.jsonl"';
+  assert.deepEqual(await exec(server, "new", `echo retained > ${file}`), { code: 0, stdout: "" });
+
+  async function rpc(edge, action, operationId, expectedRevision) {
+    const { status, body } = await call(edge, "POST", `/v1/gateway/parking/${action}`, {
+      workspaceId: "new", expectedProfile: settings.profile, expectedPrivileged: false, operationId, expectedRevision,
+    });
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.equal(body.workspaceId, "new");
+    if (operationId) {
+      assert.equal(body.operationId, operationId);
+      assert.equal(body.canPark, false);
+      assert.equal(body.canRequeue, false);
+    }
+    return body;
+  }
+  const eligible = await until("the idle workspace to allow Park", async () => {
+    const s = await rpc(server, "status");
+    return s.canPark && s;
+  });
+  // Mutations are each issued once. Only passive status reads may repeat.
+  const parkId = randomUUID();
+  const ack = await rpc(server, "park", parkId, eligible.revision);
+  assert.ok(["parking", "parked"].includes(ack.state), JSON.stringify(ack));
+  const parked = await until("the original writer to retire", async () => {
+    const s = await rpc(server, "status", parkId);
+    return s.state === "parked" && s;
+  });
+  function absent() {
+    assert.equal(k("get", "pod", name, "--ignore-not-found", "-o", "name").trim(), "");
+    assert.equal(inode(`workspaces/${name}`), session);
+  }
+  absent();
+
+  return async (edge, controllerPod, gatewayPod, restore = false) => {
+    absent();
+    assert.deepEqual(storage(), retained);
+    for (const [service, pod] of [[backend, controllerPod], [gateway, gatewayPod]]) {
+      const uid = pod.metadata.uid;
+      assert.equal(holder(service), uid);
+      assert.deepEqual(podsFor(service).filter(ready).map(p => p.metadata.uid), [uid]);
+      assert.ok(endpoint(service, uid));
+    }
+    assert.deepEqual(await rpc(edge, "status", parkId), parked);
+    const current = await rpc(edge, "status");
+    assert.equal(current.state, "parked");
+    assert.equal(current.operationId, parkId);
+    assert.equal(current.revision, parked.revision);
+    assert.equal(current.canRequeue, true);
+    absent();
+    if (!restore) return;
+
+    const returnId = randomUUID();
+    const accepted = await rpc(edge, "requeue", returnId, current.revision);
+    assert.equal(accepted.state, "restoring", JSON.stringify(accepted));
+    await until("explicit Requeue to restore the workspace", async () =>
+      (await rpc(edge, "status", returnId)).state === "running");
+    const replacement = get("pod", name);
+    assert.notEqual(replacement.metadata.uid, original.metadata.uid);
+    assert.ok(ready(replacement));
+    assert.deepEqual(storage(), retained);
+    assert.equal(inode(slot), session);
+    assert.deepEqual(await exec(edge, "new", `cat ${file}`), { code: 0, stdout: "retained\n" });
+    console.log("Kind kept the workspace parked across both rolls and restored its session only on explicit Requeue.");
+  };
 }
 
 function routeChecksums(claim) {
@@ -583,6 +672,7 @@ try {
   assert.equal(get("pod", workspacePod("new")).spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
   assert.equal(holder(backend), newBackend.metadata.uid);
 
+  const checkParked = testParking && await parkAcrossRoll(oldEdge);
   const pending = jsonRequest(oldEdge, "PUT", path("contended"), settings, true);
   pending.result.catch(() => {});
   await delay(1_000);
@@ -623,6 +713,7 @@ try {
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
   // Run the deadline fixture on the Helm-managed policy. The legacy migration stages its policy independently.
+  if (checkParked) await checkParked(newEdge, newBackend, newGateway);
   if (!forwardFromLegacy) {
     // Enable the deadline, then restart without changing the workspace pod revision.
     initial.controller.drainDeadlineMs = 12_000;
@@ -637,6 +728,7 @@ try {
       const probe = await exec(newEdge, "long", "echo deadline-ready");
       return probe.code === 0 && probe.stdout === "deadline-ready\n";
     });
+    if (checkParked) await checkParked(newEdge, deadlineBackend, newGateway, true);
     const retainedPod = get("pod", workspacePod("long"));
     const interrupted = (await until("an attached exec on the deadline-enabled controller", async () => {
       let attached;

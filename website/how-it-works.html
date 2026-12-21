@@ -29,7 +29,7 @@
     <h2 id="storage">Shared storage</h2>
     <p>The worktree mounts at the same path in the daemon and workspace. Linked worktrees also mount their common Git metadata. The pod can write to that storage, so pools should have separate storage roots for daemons that should have separate file access.</p>
     <h2 id="cleanup">Cleanup</h2>
-    <p>Archiving a Paseo workspace, opting out of its pool or choosing <strong>Stop workspace</strong> requests deletion of its Pod. The idle timeout defaults to two hours. Active commands and open terminals keep the Pod running. Deleting the Helm release removes the controller's pods through Service ownership. Shared storage persists across pod deletion. Changing an active pool requires confirming a stop first. Processes and temporary files are lost when that pod is removed.</p>
+    <p>Archiving a Paseo workspace, opting out of its pool or choosing <strong>Stop workspace</strong> requests deletion of its Pod. The idle timeout defaults to two hours. Active commands and open terminals keep the Pod running. Deleting the Helm release removes the controller's pods through Service ownership. Shared storage persists across pod deletion. Stop the workspace before changing its pool. Processes and temporary files are lost when that pod is removed.</p>
   </main>
 </div>
 <footer class="site"><div class="inner">KubePools for <a href="https://paseo.sh">Paseo</a>. Source on <a href="https://github.com/lerenn/paseo-kubepools">GitHub</a>.</div></footer>

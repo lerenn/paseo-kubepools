@@ -216,7 +216,14 @@ spec:
         object.spec.containers.all(c, c.name == 'controller' &&
           c.image.matches({{ printf "^%s[:@][^/]+$" (regexQuoteMeta (include "kubepools.imageRepository" .)) | toJson }}) &&
           !has(c.command) && !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) &&
-          has(c.env) && c.env.all(e,
+          has(c.env) &&
+            {{- if (default dict $.Values.controller.manualParking).enabled }}
+            c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1 &&
+            {{- end }}
+            c.env.all(e,
+            {{- if (default dict $.Values.controller.manualParking).enabled }}
+            (e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)) ||
+            {{- end }}
             (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
             {{- if $controllerRolling }}
             (e.name == 'PASEO_SANDBOX_POD_REVISION' && e.value.matches('^[a-f0-9]{64}$') && !has(e.valueFrom)) ||

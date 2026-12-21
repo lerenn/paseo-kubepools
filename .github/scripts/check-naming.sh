@@ -88,6 +88,39 @@ references() {
 }
 render standard
 references standard-pool-controller standard-pool-controller
+# The normal rollout keeps both Services and allows only one surge Pod.
+for release in standard gateway; do
+  yq -o=json 'select(.kind == "Deployment")' "$work/$release-legacy" |
+    jq -e '.spec.strategy == {"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}' >/dev/null
+done
+test "$(yq 'select(.kind == "Deployment") | .metadata.name' "$work/gateway-legacy")" = gateway-kubepools-gateway
+# Exercise the exact opt-in from the guide and the disabled default.
+! grep -q MANUAL_PARKING "$work/render"
+jq -e '[.Role.rules[].resources[]] | index("persistentvolumeclaims") == null' "$work/tree" >/dev/null
+awk '/^```yaml$/ { capture = 1; next } capture && /^```$/ { exit } capture' docs/manual-parking.md > "$work/parking-snippet"
+yq ea '. as $item ireduce ({}; . * $item)' "$shared" "$work/parking-snippet" > "$work/parking"
+"$helper" "$work/parking" gateway template gateway "$pkg" |
+  yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' |
+  jq -e '.principals["paseo-daemon"].manualParking == {"demo":"standard"}' >/dev/null
+"$helper" "$work/parking" standard > "$work/parking-backend"
+helm template standard "$pkg" -n standard -f "$work/parking-backend" > "$work/local"
+yq -o=json '.' "$work/local" | jq -se '
+  map(select(.kind)) | INDEX(.kind) |
+  (.Deployment.spec.template.spec.containers[0].env | map(select(.name=="MANUAL_PARKING"))) ==
+    [{"name":"MANUAL_PARKING","value":"local"}] and
+  [.Role.rules[] | select(.resources | index("persistentvolumeclaims"))] ==
+    [{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get"],
+      "resourceNames":["paseo-repositories","paseo-workspace-sessions","paseo-worktrees"]}]
+' >/dev/null
+grep -Fq "c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1" "$work/local"
+grep -Fq "e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)" "$work/local"
+for setting in allowDirectMigration=true manualParking.enabled=local manualParking.unexpected=true; do
+  if helm template standard "$pkg" -n standard -f "$work/parking-backend" --set "controller.$setting" >"$work/unexpected" 2>&1; then
+    echo "Expected parking configuration rejection for $setting" >&2
+    exit 1
+  fi
+  grep -Ei 'Gateway-only|manualParking.enabled' "$work/unexpected"
+done
 policy=$(jq -r '.ValidatingAdmissionPolicy.metadata.name' "$work/tree")
 render standard --set controller.serviceName=standard-sandbox-controller
 references standard-sandbox-controller standard-sandbox-controller

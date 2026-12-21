@@ -223,13 +223,15 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
 // A failed change may have committed. Resolve it by querying its original
 // operation ID. The caller supplies an already authorized Gateway connection.
 export async function parkingRequest(
-  connection: Connection,
+  connection: Connection & { expected?: { pool: string; privileged: boolean } },
   ...[action, input, beforeSend]: [action: "status", input: ParkingQuery] |
     [action: ParkingAction, input: ParkingChange, beforeSend?: () => void]
 ): Promise<ParkingStatus> {
   if (action !== "status" && action !== "park" && action !== "requeue") throw new Error("Invalid parking action.");
   const query = action === "status" ? parkingQuery.parse(input) : parkingChange.parse(input);
-  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, query, 15_000, false,
+  const body = connection.expected ? { ...query, expectedProfile: connection.expected.pool,
+    expectedPrivileged: connection.expected.privileged } : query;
+  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, body, 15_000, false,
     action === "status" ? undefined : beforeSend);
   return readParkingResult(action, query, result);
 }
@@ -252,7 +254,7 @@ export function keptFailure(error: unknown): InstanceFailure | undefined {
   return parsed.success ? { ...parsed.data, replaced: false } : undefined;
 }
 
-// The workspace's last workspace failure, if its pod died recently (controllers from v0.8.15).
+// The most recent Pod failure for this workspace (controllers from v0.8.15).
 export const getInstanceFailure = async (c: Connection, workspaceId: string) => {
   const result = await call<{ lastFailure?: unknown }>(c, "GET", instancePath(workspaceId), undefined, 5_000);
   const parsed = instanceFailure.safeParse(result.lastFailure);

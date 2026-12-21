@@ -24,6 +24,8 @@ principals:
   paseo-daemon:
     tokenSha256: "REPLACE_WITH_GATEWAY_TOKEN_SHA256"
     pools: [standard, docker]
+    # Enroll only the named workspace after enabling local parking on standard.
+    # manualParking: {demo: standard}
     backendPrincipals:
       standard: paseo-daemon
       docker: paseo-daemon
@@ -71,6 +73,7 @@ poolDefaults:
 
 controllers:
   standard:
+    # manualParking: {enabled: true}
     namespace:
       name: standard
       create: false

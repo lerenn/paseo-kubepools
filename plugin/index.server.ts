@@ -9,6 +9,7 @@ import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, pre
 import { isConfigured, workspaceRoute, poolSettings, type Configuration } from "./shared/settings.js";
 import { call, ControllerError, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance, type InstanceStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
+import { registerParking } from "./server/parking.js";
 import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { EnsureRetry, serveEnsureSocket } from "./server/ensure-socket.js";
@@ -72,8 +73,8 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const setupGate = createSetupGate();
-  // Once setup succeeded, and before launches proceed: start the workspace's workspace with the submodules
-  // setup created, replacing a pod that doesn't mount them (nothing ran in it yet).
+  // Before launching, mount the submodules created during setup. Replace the
+  // unused Pod if it lacks those mounts.
   const startAfterSetup = (paseo: PaseoApi, workspaceId: string, cwd: string) => async () => {
     await launch({ workspaceId, cwd, env: {} }, paseo, { gate: false, withSetup: false, timeoutMs: 5 * 60_000, replaceStale: true });
   };
@@ -432,6 +433,8 @@ export default function contribute(server: PluginServerContext) {
   async function workspaceProgress(config: Configuration, id: string, cwd: string): Promise<WorkspaceProgress> {
     const route = workspaceRoute(config, id);
     if (!route) return { sandbox: "absent" as const };
+    // Ordinary Pod status can retire a writer. Parking recovery only uses API 2.
+    if (parking.protectedWorkspace(id)) return { sandbox: "unknown" as const };
     const [lookup, checkout, setup] = await Promise.all([
       isConfigured(route.connection)
         ? getInstanceProgress(route.connection, id).then((instance) => ({ sandbox: state(instance) }), instanceLookupFailure)
@@ -461,6 +464,7 @@ export default function contribute(server: PluginServerContext) {
         const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
         return {
           id: w.id, name: w.name, title: w.title ?? undefined, directory, ...progress,
+          parking: parking.recovery(w.id),
           assignedPool: route?.workspace.pool, assignedPrivilege: route?.workspace.privileged,
           assignedConnection: route?.connection.id, createdWithPool: choice.success && choice.data !== "local",
         };
@@ -505,6 +509,15 @@ export default function contribute(server: PluginServerContext) {
   server.handle(instanceRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
 
   const forwards = createPortForwards();
+  const parking = registerParking(server, {
+    settings,
+    reserve() {
+      routingOperations++;
+      return () => { routingOperations--; };
+    },
+    unavailable: id => archived.has(id) || !!(save && save.expires > Date.now()),
+    busy: id => provisioning.has(id) || forwards.list(id).length > 0,
+  });
   function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
     return async () => {
       const config = await configuration();
@@ -574,6 +587,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(instanceStop, async ({ workspaceId, revision }, { paseo }) => {
+    const finishStop = parking.beginStop(workspaceId);
     routingOperations++;
     try {
       const current = await settings.read();
@@ -589,6 +603,7 @@ export default function contribute(server: PluginServerContext) {
       crashRecovery.forget(workspaceId);
       return {};
     } finally {
+      finishStop();
       routingOperations--;
     }
   });

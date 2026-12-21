@@ -19,9 +19,9 @@ func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Princip
 	action := strings.TrimPrefix(path, "/v1/parking/")
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(4 * time.Second))
-	q, ok := parking.ParseRequest(r.Body, action)
+	q, ok := parking.ParseGatewayRequest(r.Body, action)
 	_ = rc.SetReadDeadline(time.Time{})
-	if !ok || len(r.Header.Values("Authorization")) != 1 || r.Header.Get(workspaceAPIHeader) != initialWorkspaceAPI ||
+	if !ok || (q.ExpectedProfile != "" && !identifier.MatchString(q.ExpectedProfile)) || len(r.Header.Values("Authorization")) != 1 || r.Header.Get(workspaceAPIHeader) != initialWorkspaceAPI ||
 		!parkingHeader(r.Header, "Content-Type", "application/json") || len(r.Header.Values("Content-Encoding")) != 0 {
 		sendError(w, http.StatusBadRequest, "Invalid parking request.")
 		return
@@ -33,13 +33,14 @@ func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Princip
 
 // Use only the principal's preconfigured enrollment and its existing route.
 // Never create a route or start a workspace in response to a parking request.
-func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string, q parking.Request) parking.Result {
+func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string, q parking.GatewayRequest) parking.Result {
 	unavailable := q.Held("gateway_unavailable")
 	if q.OperationID != "" && action == "status" {
 		unavailable = q.Unknown()
 	}
 	route, ok := p.parking[q.WorkspaceID]
-	if !ok || g.leader == nil || !g.ready() {
+	if !ok || g.leader == nil || !g.ready() ||
+		(q.ExpectedPrivileged != nil && (q.ExpectedProfile != route.Alias || *q.ExpectedPrivileged != route.Privileged)) {
 		return unavailable
 	}
 	if action != "status" {
@@ -63,7 +64,7 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 	if err != nil || listed(pools, route) == nil || !g.ready() {
 		return unavailable
 	}
-	mapped := q
+	mapped := q.Request
 	mapped.WorkspaceID = strings.TrimPrefix(WorkspacePath(key, route.Alias), "/v1/sandboxes/")
 	payload, err := json.Marshal(mapped)
 	if err != nil {

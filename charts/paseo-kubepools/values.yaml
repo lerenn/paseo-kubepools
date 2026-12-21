@@ -67,6 +67,9 @@ controller:
   deploymentName: ""
   # Only for a planned rollback to a version that cannot read workspace- names.
   legacyWorkspaceNames: false
+  # Local parking is opt-in. Enroll individual IDs separately at the Gateway.
+  manualParking:
+    enabled: false
   # Normal upgrades require RWX or colocated RWO session storage.
   # Recreate with Lease leadership is reserved for the one-time maintenance bootstrap.
   rollingUpdate:

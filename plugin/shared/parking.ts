@@ -1,3 +1,4 @@
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const parkingId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/);
@@ -37,6 +38,21 @@ export const parkingStatus = z.strictObject({
   }
 });
 export type ParkingStatus = z.infer<typeof parkingStatus>;
+
+const managementChange = parkingChange.extend({ operationId: z.uuidv4() });
+export const parkingLookup = defineRpc({ name: "parking.status", input: parkingQuery, output: parkingStatus });
+export const parkWorkspace = defineRpc({ name: "parking.park", input: managementChange, output: parkingStatus });
+export const requeueWorkspace = defineRpc({ name: "parking.requeue", input: managementChange, output: parkingStatus });
+
+// A lost acknowledgment may resolve to a completed operation. Its action
+// must match even when the lookup itself is a generic status request.
+export function checkReceipt(op: ParkingChange & { action: ParkingAction }, result: ParkingStatus) {
+  if (result.workspaceId !== op.workspaceId || result.operationId !== op.operationId || result.canPark || result.canRequeue ||
+      result.revision === op.expectedRevision || (result.state !== "held" && result.state !== "unknown" &&
+        (op.action === "park" ? !["parking", "parked"].includes(result.state) : !["queued", "restoring", "running"].includes(result.state)))) {
+    throw new Error("Unconfirmed parking transition. Check the original operation ID.");
+  }
+}
 
 // History never confers authority over the next transition.
 export function readParkingResult(action: ParkingAction | "status", input: ParkingQuery | ParkingChange, value: unknown): ParkingStatus {

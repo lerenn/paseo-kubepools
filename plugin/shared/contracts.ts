@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { parkingChange } from "./parking.js";
 import { connectionSchema, poolId, settingsSchema } from "./settings.js";
 
 export const checkStatus = z.enum(["ok", "fail", "unknown"]);
@@ -109,6 +110,10 @@ export const workspaceLaunchStatus = defineRpc({
   output: workspaceProgress,
 });
 export const workspaceRow = workspaceProgress.extend({
+  parking: z.object({
+    parked: z.boolean(),
+    pending: parkingChange.extend({ action: z.enum(["park", "requeue"]), route: z.string() }).optional(),
+  }).optional(),
   id: z.string(),
   name: z.string(),
   title: z.string().optional(),
@@ -143,7 +148,7 @@ export const workspaceSetupRetry = defineRpc({
   input: z.object({ workspaceId: z.string().min(1).max(200) }),
   output: z.object({ setup: workspaceSetup }),
 });
-// The workspace's last workspace restart after a pod failure (for 10 minutes), or a crash kept by the crash-loop guard.
+// Report the last restart after a Pod failure for 10 minutes, or a crash kept by the crash-loop guard.
 // One call for every badge: the daemon's own record, never a controller request.
 export const instanceRestarts = defineRpc({
   name: "sandbox.restarts",

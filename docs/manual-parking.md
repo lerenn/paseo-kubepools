@@ -1,10 +1,55 @@
 # Manual parking
 
-Parking is off by default. It requires the existing Gateway, controller leadership, Gateway-only controller access and durable session storage. Set `MANUAL_PARKING=local` on the controller and leave the external parking backend unset. In the Gateway config, map each participating workspace ID to an already granted pool alias under the principal's `manualParking` field. For example, `{"manualParking":{"demo":"standard"}}` enrolls one workspace.
+Parking is off by default. It requires the existing Gateway, controller leadership, Gateway-only controller access and durable session storage. In the KubePools chart set `controller.manualParking.enabled: true`. This sets `MANUAL_PARKING=local` on the controller. Leave the external parking backend unset. In the Gateway config, map each participating workspace ID to an already granted pool alias under the principal's `manualParking` field. For example, `{"manualParking":{"demo":"standard"}}` enrolls one workspace.
+
+For shared installation values, merge the following fields into the [example](../config/installation-values.example.yaml). Upgrade the controller first, then the Gateway. With direct Helm values, use `controller.manualParking` on the backend and `gateway.principals` on the Gateway.
+
+```yaml
+controllers:
+  standard:
+    manualParking:
+      enabled: true
+principals:
+  paseo-daemon:
+    manualParking:
+      demo: standard
+```
+
+The enabled controller Role permits only `get` on the named retained PVCs configured for the pool, including session and worktree claims. Admission requires exactly one literal `MANUAL_PARKING=local`. Direct access is incompatible. The disabled chart grants no PVC access for parking. Leave parking disabled for storage layouts that require access to dynamically named claims.
 
 Launch the workspace through the Gateway after enrollment. Only a fresh cold Pod created by this leader can be parked. Other launches retain their pool behavior. Active workspace commands, port forwards, replacement or drain hold parking. Switching leaders before Park removes eligibility for that running Pod. An accepted Park is durable across controller restarts.
 
 Use authenticated API 2 JSON POSTs to `/v1/gateway/parking/status`, `/v1/gateway/parking/park` and `/v1/gateway/parking/requeue`. Query status with `workspaceId`. For each action, supply a new `operationId` and the current `expectedRevision`. Check the action flags first. If the result is uncertain, query status with the original operation ID. Never resubmit an ambiguous operation. The restoration acknowledgment reports `restoring`. Wait for status to report `running` before using the workspace.
+
+## Management client
+
+Upgrade the Gateway before using these controls. The plugin attaches `expectedProfile` and `expectedPrivileged` to every API 2 parking request, including operation lookups. The Gateway requires both fields together, checks the exact alias and privilege against the enrolled workspace and forwards only the original request to the controller. An older Gateway rejects the extra fields. The plugin never falls back to an unconditional write. Existing API 2 callers that omit both fields retain their existing behavior.
+
+In **KubePools → Workspaces**, select **Parking status** on the assigned workspace. Only a current status can enable **Park workspace** or **Requeue workspace**. Park stops temporary jobs and discards local files on temporary storage. Requeue restores the workspace and leaves paused jobs paused. **Check operation** looks up the original operation ID. After a completed operation, read **Parking status** again before choosing another action.
+
+A connected Paseo management client with `daemon.manage` can invoke the same RPCs. The following functions use an existing `@getpaseo/client/node` host client and the assigned workspace ID. Call each change separately, only on explicit request. Save the operation ID before submitting.
+
+```js
+const invoke = (method, input) => client.invokePluginRpc("kubernetes-sandbox", method, input)
+const current = () => invoke("parking.status", { workspaceId })
+const check = operationId => invoke("parking.status", { workspaceId, operationId })
+
+async function park(operationId) {
+  const status = await current()
+  if (!status.canPark) throw new Error("Parking unavailable")
+  return invoke("parking.park", { workspaceId, operationId, expectedRevision: status.revision })
+}
+
+async function requeue(operationId) {
+  const status = await current()
+  if (!status.canRequeue) throw new Error("Requeue unavailable")
+  return invoke("parking.requeue", { workspaceId, operationId, expectedRevision: status.revision })
+}
+```
+
+Generate a fresh UUID v4 with `crypto.randomUUID()` for each requested change. On a lost Gateway reply the plugin checks the original operation once. If the caller loses its reply or sees `unknown`, use `check(operationId)` with that same ID. Never retry a write on uncertainty. The screen keeps an unresolved operation tied to the original host, workspace and assignment across tab changes. Save the ID separately before closing the client. A definite busy refusal clears the pending operation. Operation history cannot authorize a new action. Wait for `parked` after Park and `running` after Requeue.
+
+The daemon resolves the assigned connection, pool and privilege internally. The Gateway checks the exact workspace and pool enrollment, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. No agent tool is added.
 
 ## Storage
 
