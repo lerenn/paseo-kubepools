@@ -1,6 +1,6 @@
 # KubePools
 
-**Unreleased naming changes.** The next chart is `paseo-kubepools`. Read the [upgrade and rollback guide](docs/naming.md) before changing an existing installation. For [v0.9.32](https://github.com/lerenn/paseo-kubepools/releases/tag/v0.9.32), use [the instructions at that tag](https://github.com/lerenn/paseo-kubepools/blob/v0.9.32/docs/setup.md) and its original chart.
+From [v0.9.33](https://github.com/lerenn/paseo-kubepools/releases/tag/v0.9.33) onward, the Helm chart is `paseo-kubepools`. Read the [upgrade and rollback guide](docs/naming.md) before changing an existing installation. For [v0.9.32](https://github.com/lerenn/paseo-kubepools/releases/tag/v0.9.32), use [the instructions at that tag](https://github.com/lerenn/paseo-kubepools/blob/v0.9.32/docs/setup.md) and its original chart.
 
 Run opted-in Paseo agents, terminals and commands in a Kubernetes pod. The Paseo daemon keeps the workspace and its file views. The pod mounts the same worktree at the same absolute path.
 

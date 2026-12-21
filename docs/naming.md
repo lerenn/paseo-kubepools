@@ -1,6 +1,6 @@
 # Upgrading to KubePools
 
-**Unreleased.** Use this guide only with a chart and binaries that include the rename. A pool defines how to provision workspaces. A warm workspace is a ready, unassigned instance in that pool. Its physical Pod name and session slot can differ from the assignment key. A Paseo workspace ID is a separate, opaque ID.
+**v0.9.33**. Use this guide only with a chart and binaries that include the rename. A pool defines how to provision workspaces. A warm workspace is a ready, unassigned instance in that pool. Its physical Pod name and session slot can differ from the assignment key. A Paseo workspace ID is a separate, opaque ID.
 
 ## Select the chart
 
