@@ -27,7 +27,7 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
-const setupGuide = "https://kubernetes-sandboxes.paseo.lerenn.dev/getting-started.html";
+const setupGuide = "https://kubepools.paseo.lerenn.dev/getting-started.html";
 
 const connectionFields = [
   {
