@@ -31,6 +31,17 @@ func (m Mount) Revision(id string) string {
 	}.render())
 }
 
+// SamePoolRevisions checks both persisted identifiers before a config reader
+// discards a duplicate definition. Semantic JSON equality alone is insufficient.
+func SamePoolRevisions(a, b []byte) (bool, error) {
+	execA, settingsA, err := executionRevisions(a)
+	if err != nil {
+		return false, err
+	}
+	execB, settingsB, err := executionRevisions(b)
+	return execA == execB && settingsA == settingsB, err
+}
+
 // Node's revisions hash JSON.stringify output. Preserve normal object-key
 // order from the configuration while spelling JSON scalars the same way.
 func executionRevisions(data []byte) (string, string, error) {
@@ -47,16 +58,26 @@ func executionRevisions(data []byte) (string, string, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return "", "", errors.New("invalid pool JSON")
 	}
+	// Under either spelling keep the old key and its original position.
+	// With both spellings, dropping either must produce the same revision.
+	current := slices.IndexFunc(fields, func(f jsonField) bool { return f.key == "poolChange" })
+	legacy := slices.IndexFunc(fields, func(f jsonField) bool { return f.key == "profileChange" })
+	if current >= 0 && legacy >= 0 {
+		if fields[current].value != fields[legacy].value {
+			return "", "", errors.New("poolChange and profileChange must agree")
+		}
+		for _, field := range fields[min(current, legacy)+1 : max(current, legacy)] {
+			if field.key != "optionalMounts" && field.key != "warmPoolSizing" {
+				return "", "", errors.New("keep poolChange next to profileChange to preserve the original field order")
+			}
+		}
+		fields = slices.Delete(fields, current, current+1)
+	} else if current >= 0 {
+		fields[current].key = "profileChange"
+	}
 	encode := func(skip ...string) string {
 		var kept orderedJSON
 		for _, field := range fields {
-			// Preserve the original wire key in revision hashes.
-			if field.key == "poolChange" {
-				if slices.ContainsFunc(fields, func(f jsonField) bool { return f.key == "profileChange" }) {
-					continue // identical legacy key already occupies its original position
-				}
-				field.key = "profileChange"
-			}
 			if !slices.Contains(skip, field.key) {
 				kept = append(kept, field)
 			}

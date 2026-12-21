@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 type object = map[string]json.RawMessage
@@ -60,6 +62,24 @@ func comparePools(root object, gateway bool) error {
 	}
 	if err := alias(comparable, "pools", "profiles"); err != nil {
 		return err
+	}
+	if !gateway {
+		var oldPools, pools object
+		if err := json.Unmarshal(root["profiles"], &oldPools); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(root["pools"], &pools); err != nil {
+			return err
+		}
+		for id, data := range pools {
+			same, err := podspec.SamePoolRevisions(oldPools[id], data)
+			if err != nil {
+				return fmt.Errorf("pool %q: %w", id, err)
+			}
+			if !same {
+				return fmt.Errorf("pool %q would change revision: copy the original field order from profiles into pools, including nested objects", id)
+			}
+		}
 	}
 	delete(root, "profiles")
 	return nil

@@ -233,6 +233,9 @@ func TestPoolChangeAliasesPreserveRevisions(t *testing.T) {
 			t.Fatal("matching aliases changed a pool revision", err)
 		}
 	}
+	if _, err := decode(`"profileChange":"graceful","idleMinutes":5,"poolChange":"graceful"`); err == nil || !strings.Contains(err.Error(), "field order") {
+		t.Fatal("accepted a shifted change policy that would change the execution revision", err)
+	}
 	for _, fields := range []string{`"poolChange":"immediate","profileChange":"graceful"`, `"poolChange":"immediate","profileChange":null`} {
 		if _, err := decode(fields); err == nil {
 			t.Fatal("accepted conflicting pool changes")

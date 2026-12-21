@@ -38,7 +38,15 @@ for component in standard docker gateway; do
   diff -u "$work/$component-legacy" "$work/mixed"
 done
 yq '.sandbox.profileChange = "graceful" | .poolDefaults.poolChange = "graceful"' "$work/matching" > "$work/changes"
-"$helper" "$work/changes" standard template standard "$pkg" > "$work/good"
+yq '.sandbox.profileChange = "graceful"' "$work/legacy" > "$work/old-order"
+yq '.poolDefaults.poolChange = "graceful"' "$shared" > "$work/new-order"
+for component in standard docker; do
+  for source in old-order changes new-order; do
+    "$helper" "$work/$source" "$component" template "$component" "$pkg" > "$work/$source-render"
+  done
+  diff -u "$work/old-order-render" "$work/changes-render"
+  diff -u "$work/old-order-render" "$work/new-order-render"
+done
 yq '.poolDefaults.profileChange = "immediate"' "$work/changes" > "$work/bad"
 reject "$helper" "$work/bad" standard
 yq '.controllers.standard.profile.id = "other"' "$work/matching" > "$work/conflict"

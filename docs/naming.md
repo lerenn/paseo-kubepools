@@ -32,7 +32,11 @@ scripts/helm-installation values.yaml standard upgrade standard "$chart" --reset
 | Plugin `requirePool`, execution and workspace `pool`, setup `pools` | `requireSandboxProfile`, `profile`, `profiles` |
 | Launcher `--pool` | `--profile` |
 
-Prefer the canonical spelling. During migration, both spellings may be present if the values match. Object key order can differ. Lists must have the same entries in the same order. Conflicting values stop validation. Upgrade the reader before writing new keys. Retain the old values and matching binaries for rollback. Existing Kubernetes security profiles keep their original names.
+Prefer the canonical spelling. During migration, both spellings may be present if the values match. Lists must have the same entries in the same order. Conflicting values stop validation.
+
+**Preserve field order for direct controller JSON.** The controller computes execution and settings revisions from ordered pool definitions. Copy each original definition from `profiles` into `pools` with the same field order at every level. Rename `profileChange` in place or put `poolChange` immediately beside it during the transition. A dual input that would change either revision is refused. When removing the old keys, retain the original order in the canonical definition. For a direct switch from legacy-only to canonical-only, the reader has no previous definition to compare. Reordering even `image` and `worktree` can cause a matching workspace to be replaced on next launch.
+
+Helm renders maps in a consistent order, so reordered matching YAML aliases are accepted. Compare the rendered pool JSON with the installed configuration before rollout, especially when moving from hand-written JSON to Helm. Upgrade the reader before writing new keys. Retain the old values and matching binaries for rollback. Existing Kubernetes security profiles keep their original names.
 
 The installed plugin ID `kubernetes-sandbox`, npm package `paseo-sandboxes`, metadata key `kubernetes-sandbox.execution`, screen and RPC IDs, reservation files, Git admin directories, credential paths, signed enrollment format and telemetry fields remain stable. The existing website DNS name, historical URLs, HTTP paths, headers, response keys, event reasons and Pod annotation names are compatibility contracts. They do not determine the sidebar label.
 

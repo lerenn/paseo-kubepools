@@ -15,6 +15,7 @@ import (
 
 	"github.com/lerenn/paseo-kubepools/internal/gateway"
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/poolconfig"
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 )
@@ -496,6 +497,59 @@ func testCommitRecovery(t *testing.T, f *manualFixture, p TransferPlan, routes g
 		}
 		if got, n, err := s.Parking(f.name); err != nil || n != seq || !bytes.Equal(got, raw) {
 			t.Fatal("rewrote committed journal")
+		}
+	}
+}
+
+func TestPoolKeyCutoverKeepsBothRevisions(t *testing.T) {
+	// Use a complete controller fixture so the assertion also exercises the
+	// same validation, revision stamps and replacement decision as startup.
+	load := func(config string) controllerPool {
+		t.Helper()
+		source, err := poolconfig.Normalize([]byte(config), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg controllerConfig
+		if err := json.Unmarshal(source, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		pools, _, err := loadPools(cfg.Pools, leadership.Metadata{Name: "controller", UID: "service"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pools["tools"]
+	}
+	old := func(def string) string { return `"profiles":{"tools":` + def + `}` }
+	current := func(def string) string { return `"pools":{"tools":` + def + `}` }
+	legacy := load("{" + old(parkingPool) + "}")
+	f := newManual(t, parkingPool)
+	for _, config := range []string{"{" + old(parkingPool) + "," + current(parkingPool) + "}", "{" + current(parkingPool) + "}"} {
+		got := load(config)
+		if got.executionRevision != legacy.executionRevision || got.settingsRevision != legacy.settingsRevision {
+			t.Fatal("an alias changed the execution or settings revision")
+		}
+		f.c.pools["tools"] = got
+		for annotation, stamp := range map[string]string{executionRevisionAnnotation: legacy.executionRevision, settingsAnnotation: legacy.settingsRevision} {
+			pod := &leadership.WorkspacePod{}
+			pod.Metadata.Annotations = map[string]string{poolAnnotation: "tools", annotation: stamp}
+			if item := f.c.stale(pod, "worker", f.name); item != nil {
+				t.Fatal("alias triggered replacement", item)
+			}
+		}
+	}
+	image := `"image":"sandbox:test"`
+	worktree := `"worktree":{"claimName":"trees","basePath":"/workspace","subPath":"projects","pathDepth":1}`
+	swapped := strings.NewReplacer(image, worktree, worktree, image).Replace(parkingPool)
+	for _, reordered := range []string{swapped, strings.Replace(parkingPool, `"claimName":"trees","basePath":"/workspace"`, `"basePath":"/workspace","claimName":"trees"`, 1)} {
+		got := load("{" + current(reordered) + "}")
+		if got.executionRevision == legacy.executionRevision || got.settingsRevision == legacy.settingsRevision {
+			t.Fatal("lost the historical ordered hash contract")
+		}
+		for _, mixed := range []string{old(parkingPool) + "," + current(reordered), current(parkingPool) + "," + old(reordered)} {
+			if _, err := poolconfig.Normalize([]byte("{"+mixed+"}"), false); err == nil || !strings.Contains(err.Error(), "original field order") {
+				t.Fatal("missing field order guidance", err)
+			}
 		}
 	}
 }
