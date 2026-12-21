@@ -7,6 +7,7 @@ import { Button, type Theme } from "./components.js";
 
 export type ParkingRow = {
   route: string;
+  parked?: boolean;
   pending?: ParkingChange & { action: ParkingAction };
   current?: ParkingStatus;
   receipt?: ParkingStatus;
@@ -14,6 +15,7 @@ export type ParkingRow = {
 
 export function parkingLabel(row?: ParkingRow) {
   if (row?.pending) return row.pending.action === "park" ? "Park pending" : "Requeue pending";
+  if (row?.parked) return "Parked";
   if (row?.receipt && row.receipt.state !== "held") return "Check current status";
   switch (row?.current?.state) {
     case "parked": return "Parked";
@@ -39,6 +41,7 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
   const current = row?.current;
   const receipt = row?.receipt;
   const pending = row?.pending;
+  const parked = row?.parked || current?.state === "parked";
   const moved = !!pending && row.route !== route;
 
   function submit(change: boolean) {
@@ -46,8 +49,9 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
     active.current = true;
     void run(async () => {
       if (!change && !pending) {
-        update({ route });
-        update({ route, current: await lookup({ workspaceId }) });
+        update({ route, parked });
+        const status = await lookup({ workspaceId });
+        update({ route, current: status, parked: status.state === "parked" || (parked && status.state === "held") });
         return;
       }
       let op = pending;
@@ -57,7 +61,7 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
         if (!globalThis.crypto?.randomUUID) throw new Error("This client cannot generate an operation ID.");
         const input = { workspaceId, operationId: globalThis.crypto.randomUUID(), expectedRevision: current.revision };
         op = { ...input, action: current.canPark ? "park" : "requeue" };
-        update({ route, pending: op });
+        update({ route, parked, pending: op });
         result = await (current.canPark ? park : requeue)(input);
       } else {
         if (!op) return;
@@ -65,7 +69,8 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
       }
       checkReceipt(op, result);
       const done = result.state === "held" || result.state === "running" || result.state === "parked";
-      update({ route, receipt: result, pending: done ? undefined : op });
+      update({ route, receipt: result, pending: done ? undefined : op,
+        parked: result.state === "held" && (parked || op.action === "requeue") });
     }).finally(() => { active.current = false; });
   }
 

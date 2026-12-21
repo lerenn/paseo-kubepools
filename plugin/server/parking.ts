@@ -105,6 +105,13 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       // A lost response can hide a committed change. Never repeat the write.
       if ((await resolve(id, context)).pin !== pin) throw new Error("Routing changed. Check the original operation ID.");
       return observe(await lookup({ workspaceId: id, operationId: input.operationId }), op);
+    } catch (error) {
+      // Only a new operation which never crossed the before-send boundary
+      // can be refused locally. Never clear a prior unresolved operation.
+      if (action !== "status" && !submitted.has(input.operationId) && !pending.has(id)) {
+        return { ...refused(input), holdReason: "gateway_unavailable" };
+      }
+      throw error;
     } finally {
       if (action !== "status") changing.delete(id);
       release();
@@ -118,6 +125,10 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   const protectedWorkspace = (id: string) => changing.has(id) || pending.has(id) || parked.has(id);
   return {
     protectedWorkspace,
+    recovery(id: string) {
+      const op = pending.get(id);
+      if (op || parked.has(id)) return { parked: parked.has(id), pending: op && { ...op } };
+    },
     beginStop(id: string) {
       if (protectedWorkspace(id) || stopping.has(id)) throw new Error("Check parking status before stopping this sandbox.");
       stopping.add(id);

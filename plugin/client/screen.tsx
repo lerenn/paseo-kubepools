@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { ParkingControls, parkingLabel, type ParkingRow } from "./parking.js";
 import { useEffect, useState } from "react";
 import type { z } from "zod";
@@ -159,6 +160,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
     forwards: Awaited<ReturnType<typeof forward>>["forwards"];
   } | null>(null);
   // Keep the original operation across tab, profile and port editor changes.
+  const cache = useQueryClient();
   const [parkingRows, setParkingRows] = useState(new Map<string, ParkingRow>());
   const [busy, setBusy] = useState(false);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
@@ -403,8 +405,23 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                     id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
                   const key = JSON.stringify([host.id, row.id]);
                   const route = JSON.stringify([revision, connection.id, row.assignedProfile, row.assignedPrivilege]);
-                  const saved = parkingRows.get(key);
-                  const parking = (saved?.pending || saved?.route === route) ? saved : undefined;
+                  // A new screen can recover from the daemon. The host cache
+                  // also covers a lost RPC reply before the next list refresh.
+                  const cacheKey = ["paseo-sandboxes.parking", host.id, row.id];
+                  const saved = parkingRows.get(key) ?? cache.getQueryData<ParkingRow>(cacheKey);
+                  const original = row.parking?.pending;
+                  const recovered = original && original.operationId !== saved?.receipt?.operationId
+                    ? { route: original.route, pending: original, parked: row.parking?.parked } : undefined;
+                  const parking = recovered ?? (saved?.pending || saved?.route === route ? saved :
+                    row.parking?.parked ? { route, parked: true } : undefined);
+                  const updateParking = (value: ParkingRow) => {
+                    // Cache only an unresolved request, never action permissions.
+                    if (value.pending) cache.setQueryData(cacheKey, { route: value.route, pending: value.pending, parked: value.parked });
+                    else cache.removeQueries({ queryKey: cacheKey, exact: true });
+                    setParkingRows(previous => new Map(previous).set(key, value));
+                    if (!value.pending) setRows(previous => previous?.map(item =>
+                      item.id === row.id ? { ...item, parking: undefined } : item) ?? null);
+                  };
                   const label = parkingLabel(parking);
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
@@ -474,7 +491,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                       </View>
                       {(parking?.pending || chosen && row.assignedPrivilege !== undefined && isConfigured(connection)) && !choosing && !confirming && !editingPorts &&
                         <ParkingControls route={route} row={parking}
-                          update={value => setParkingRows(previous => new Map(previous).set(key, value))}
+                          update={updateParking}
                           theme={theme} workspaceId={row.id} disabled={busy || !chosen || !isConfigured(connection)}
                           run={task => action(task, row.id)} />}
                       {!label && row.setup?.state === "failed" && (

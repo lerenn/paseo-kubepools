@@ -27,7 +27,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   const workspace = { id, metadata: { [executionKey]: assignment }, archivingAt: null as string | null };
   let duringDiscovery = () => {};
   const calls: unknown[] = [];
-  let lose = false;
+  let lose = false, failDiscovery = false;
   let reply: ParkingStatus = { workspaceId: id, revision: park.expectedRevision, state: "running", canPark: true, canRequeue: false };
   t.mock.module("node:https", { namedExports: {
     request(url: URL, opts: { method: string; headers: Record<string, string>; rejectUnauthorized: boolean; ca: Buffer },
@@ -42,6 +42,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
         end(body?: string) {
           const discovery = url.pathname === "/v1/gateway/profiles";
           assert.equal(opts.method, discovery ? "GET" : "POST");
+          if (discovery && failDiscovery) return req.emit("error", new Error("unavailable"));
           if (discovery) duringDiscovery();
           else {
             assert.equal(opts.headers["x-paseo-sandbox-api"], "2");
@@ -87,24 +88,28 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   await assert.rejects(status(park));
   await assert.rejects(submit({ ...park, operationId: "reused" }));
   await assert.rejects(submit({ workspaceId: id, operationId: "63000000-0000-4000-8000-000000000001" }));
-  await assert.rejects(submit({ ...park, workspaceId: "other" }));
+  assert.equal((await submit({ ...park, workspaceId: "other" })).state, "held");
   workspace.archivingAt = "2026-01-01";
-  await assert.rejects(submit(park));
+  assert.equal((await submit(park)).state, "held");
   workspace.archivingAt = null;
   config.localWorkspaces.push(id);
-  await assert.rejects(submit(park));
+  assert.equal((await submit(park)).state, "held");
   config.localWorkspaces.pop();
   privileged = false;
-  await assert.rejects(submit(park), /privilege/);
+  assert.equal((await submit(park)).state, "held");
+  failDiscovery = true;
+  assert.equal((await submit(park)).holdReason, "gateway_unavailable");
+  failDiscovery = false;
   privileged = true;
   duringDiscovery = () => { revision = "r2"; };
-  await assert.rejects(submit(park), /changed/);
+  assert.equal((await submit(park)).state, "held");
   duringDiscovery = () => { archived = true; };
-  await assert.rejects(submit(park), /unavailable/);
+  assert.equal((await submit(park)).state, "held");
   archived = false;
   duringDiscovery = () => { busy = true; };
   assert.equal((await submit(park)).holdReason, "not_eligible");
   assert.equal(guard.protectedWorkspace(id), false);
+  assert.equal(guard.recovery(id), undefined);
   const stopped = guard.beginStop(id);
   assert.equal((await submit(park)).state, "held");
   stopped();
@@ -150,6 +155,12 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   lose = true;
   reply = { ...reply, ...query };
   await assert.rejects(submit(next), /transition/);
+  const original = guard.recovery(id);
+  assert.deepEqual(original?.pending, { ...next, action: "park", route: JSON.stringify(["r2", "remote", "compute", true]) });
+  failDiscovery = true;
+  await assert.rejects(status(query), /verify/);
+  assert.deepEqual(guard.recovery(id), original);
+  failDiscovery = false;
   assert.throws(() => guard.beginStop(id));
   await assert.rejects(status({ workspaceId: id }), /original/);
   await assert.rejects(requeue(back), /original/);

@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { parkingChange } from "./parking.js";
 import { connectionSchema, profileId, settingsSchema } from "./settings.js";
 
 export const checkStatus = z.enum(["ok", "fail", "unknown"]);
@@ -109,6 +110,10 @@ export const workspaceLaunchStatus = defineRpc({
   output: workspaceProgress,
 });
 export const workspaceRow = workspaceProgress.extend({
+  parking: z.object({
+    parked: z.boolean(),
+    pending: parkingChange.extend({ action: z.enum(["park", "requeue"]), route: z.string() }).optional(),
+  }).optional(),
   id: z.string(),
   name: z.string(),
   title: z.string().optional(),

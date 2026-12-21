@@ -3,11 +3,13 @@ import { test } from "node:test";
 import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { z } from "zod";
 import { controllerCheck, podsList, portForwards, sandboxStop, workspacesList } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
-import { parkingLookup, parkSandbox, requeueSandbox, type ParkingChange, type ParkingQuery } from "../shared/parking.js";
+import type { ParkingChange, ParkingQuery } from "../shared/parking.js";
 
-test("Workspaces keeps uncertain operations across tabs and editors without allowing Stop or a second write", async (t) => {
+test("Workspaces distinguishes unsent refusals from lost replies and restores the original request on reopen", async (t) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   t.mock.module("react-native", { namedExports: {
     Text: "text", View: "view", Pressable: "button", StyleSheet: { create: (styles: unknown) => styles },
@@ -19,34 +21,66 @@ test("Workspaces keeps uncertain operations across tabs and editors without allo
   const workspaceId = "target";
   const revision = "a".repeat(64), next = "b".repeat(64);
   const values = settingsSchema.parse({ connections: [{ id: "remote", name: "Remote", gateway: true,
-    controllerUrl: "https://gateway.example.test", tokenFile: "/token" }] });
+    controllerUrl: "https://gateway.example.test", tokenFile: "/token" }],
+    workspaces: [{ id: workspaceId, connectionId: "remote", profile: "compute", privileged: true }] });
   const row = { id: workspaceId, name: "Sample", directory: "/sample", sandbox: "running",
     assignedConnection: "remote", assignedProfile: "compute", assignedPrivilege: true, createdWithProfile: true };
+  const granted = [{ id: "compute", label: "Compute", privileged: true }];
   const changes: ParkingChange[] = [];
   const reads: ParkingQuery[] = [];
-  let stops = 0;
+  let stops = 0, discover = true, lose = true, refuseReturn = true, includeRecovery = true;
+  t.mock.module(new URL("./controller.ts", import.meta.url), { namedExports: {
+    profiles: async () => {
+      if (!discover) throw new Error("Discovery unavailable");
+      return granted;
+    },
+    parkingRequest: async (_: unknown, action: string, input: ParkingChange, beforeSend?: () => void) => {
+      if (action === "status") {
+        reads.push(input);
+        if (!changes.length) return { workspaceId, state: "running", canPark: true, canRequeue: false, revision };
+        if (lose) {
+          lose = false;
+          throw new Error("Lookup unavailable");
+        }
+        const returning = changes.length === 3;
+        return { workspaceId, state: returning ? "running" : "parked", canPark: false,
+          canRequeue: !returning && !input.operationId, operationId: returning ? changes[2].operationId : changes[0].operationId,
+          revision: returning ? revision : next };
+      }
+      beforeSend!();
+      changes.push(input);
+      if (action === "park") throw new Error("Lost response");
+      assert.equal(action, "requeue");
+      if (refuseReturn) {
+        refuseReturn = false;
+        return { workspaceId, operationId: input.operationId, state: "held", revision: "unavailable",
+          canPark: false, canRequeue: false, holdReason: "not_eligible" };
+      }
+      return { workspaceId, state: "restoring", operationId: input.operationId, canPark: false, canRequeue: false, revision };
+    },
+  } });
+  const { registerParking } = await import("./parking.js");
+  const handlers = new Map<unknown, (input: unknown) => Promise<unknown>>();
+  const context = { paseo: { workspaces: { ref: () => ({ refresh: async () => row }) } } } as unknown as PluginHandlerContext;
+  const guard = registerParking({
+    handle(contract: { input: z.ZodType; output: z.ZodType }, fn: (input: unknown, ctx: PluginHandlerContext) => Promise<unknown>) {
+      handlers.set(contract, async input => contract.output.parse(await fn(contract.input.parse(input), context)));
+    },
+  } as unknown as PluginServerContext, {
+    settings: { read: async () => ({ status: "ready", revision: "r", values }), subscribe: () => () => {} },
+    reserve: () => () => {}, unavailable: () => false, busy: () => false,
+  });
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
     useSettings: () => ({ status: "ready", revision: "r", values }),
-    useRpc: (rpc: unknown) => async (input: ParkingChange) => {
-      if (rpc === workspacesList) return { workspaces: [row] };
-      if (rpc === controllerCheck) return { checks: [], profiles: [{ id: "compute", label: "Compute", privileged: true }] };
+    useRpc: (rpc: unknown) => async (input: unknown) => {
+      if (rpc === workspacesList) return workspacesList.output.parse({
+        workspaces: [{ ...row, parking: includeRecovery ? guard.recovery(workspaceId) : undefined }],
+      });
+      if (rpc === controllerCheck) return { checks: [], profiles: granted };
       if (rpc === podsList) return { pods: [], waiting: [], unavailable: [] };
       if (rpc === portForwards) return { forwards: [] };
       if (rpc === sandboxStop) { stops++; return {}; }
-      if (rpc === parkingLookup) {
-        reads.push(input);
-        if (changes.length < 2) return { workspaceId, state: "running", canPark: true, canRequeue: false, revision };
-        return { workspaceId, state: changes.length === 2 ? "parked" : "running", canPark: false,
-          canRequeue: !input.operationId, operationId: changes.at(-1)?.operationId, revision: changes.length === 2 ? next : revision };
-      }
-      changes.push(input);
-      if (rpc === parkSandbox) {
-        if (changes.length === 1) return { workspaceId, operationId: input.operationId, state: "held",
-          holdReason: "not_eligible", revision: "unavailable", canPark: false, canRequeue: false };
-        throw new Error("Lost response");
-      }
-      assert.equal(rpc, requeueSandbox);
-      return { workspaceId, state: "restoring", operationId: input.operationId, canPark: false, canRequeue: false, revision };
+      return handlers.get(rpc)!(input);
     },
   } });
   const { SandboxScreen } = await import("../client/screen.js");
@@ -54,10 +88,11 @@ test("Workspaces keeps uncertain operations across tabs and editors without allo
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
   const client = new QueryClient();
   let view!: ReactTestRenderer;
-  await act(async () => {
+  const open = async () => act(async () => {
     view = create(createElement(QueryClientProvider, { client },
       createElement(SandboxScreen as ElementType, { theme, host: { id: "remote" }, layout: { compact: true } })));
   });
+  await open();
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
   const labels = () => view.root.findAllByType(Button).map(b => b.props.label);
   const press = async (label: string) => {
@@ -70,9 +105,12 @@ test("Workspaces keeps uncertain operations across tabs and editors without allo
   };
   assert.equal(reads.length, 0);
   await press("Parking status");
-  assert.equal(changes.length, 0);
+  discover = false;
   await press("Park sandbox");
+  assert.equal(changes.length, 0);
   assert.ok(!labels().includes("Check operation"));
+  assert.equal(guard.recovery(workspaceId), undefined);
+  discover = true;
   await press("Forward ports");
   await press("Close");
   await press("Stop sandbox");
@@ -80,9 +118,20 @@ test("Workspaces keeps uncertain operations across tabs and editors without allo
   await press("Cancel");
   await press("Parking status");
   await press("Park sandbox");
-  const first = changes[1].operationId;
-  assert.ok(first && first !== changes[0].operationId);
-  assert.deepEqual(changes[1], { workspaceId, operationId: first, expectedRevision: revision });
+  const first = changes[0].operationId;
+  assert.ok(first);
+  assert.deepEqual(changes[0], { workspaceId, operationId: first, expectedRevision: revision });
+  assert.deepEqual(reads.at(-1), { workspaceId, operationId: first });
+  // Reopen before list propagation, then again with a fresh client cache.
+  for (const recover of [false, true]) {
+    await act(async () => view.unmount());
+    includeRecovery = recover;
+    if (recover) client.clear();
+    await open();
+    assert.ok(labels().includes("Check operation"));
+    assert.ok(JSON.stringify(view.toJSON()).includes(first));
+    assert.equal(changes.length, 1);
+  }
   await tab("Pods");
   await tab("Workspaces");
   assert.ok(!labels().some(l => ["Stop sandbox", "Forward ports", "Park sandbox"].includes(l)));
@@ -93,8 +142,14 @@ test("Workspaces keeps uncertain operations across tabs and editors without allo
   assert.deepEqual(reads.at(-1), { workspaceId });
   assert.ok(!labels().includes("Stop sandbox"));
   await press("Requeue sandbox");
+  assert.ok(!labels().some(l => ["Stop sandbox", "Forward ports", "Check operation", "Requeue sandbox"].includes(l)));
+  assert.match(JSON.stringify(view.toJSON()), /Parked/);
+  assert.throws(() => guard.beginStop(workspaceId));
+  await press("Parking status");
+  assert.deepEqual(reads.at(-1), { workspaceId });
+  await press("Requeue sandbox");
   const second = changes[2].operationId;
-  assert.ok(second && second !== first);
+  assert.ok(second && second !== first && second !== changes[1].operationId);
   assert.deepEqual(changes[2], { workspaceId, operationId: second, expectedRevision: next });
   await press("Check operation");
   assert.deepEqual(reads.at(-1), { workspaceId, operationId: second });

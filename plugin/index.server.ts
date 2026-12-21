@@ -464,6 +464,7 @@ export default function contribute(server: PluginServerContext) {
         const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
         return {
           id: w.id, name: w.name, title: w.title ?? undefined, directory, ...progress,
+          parking: parking.recovery(w.id),
           assignedProfile: route?.workspace.profile, assignedPrivilege: route?.workspace.privileged,
           assignedConnection: route?.connection.id, createdWithProfile: choice.success && choice.data !== "local",
         };
