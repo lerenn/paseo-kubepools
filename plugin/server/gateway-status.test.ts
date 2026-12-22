@@ -13,7 +13,7 @@ test("Gateway status distinguishes temporary transport failures from auth, versi
       });
     },
   } });
-  const { call, ControllerError, GatewayUnavailable, getInstanceProgress } = await import("./controller.js");
+  const { call, badgeInventory, ControllerError, GatewayUnavailable, getInstanceProgress } = await import("./controller.js");
   const connection = {
     controllerUrl: "https://gateway",
     tokenFile: new URL("./gateway-status.test.ts", import.meta.url).pathname,
@@ -56,6 +56,10 @@ test("Gateway status distinguishes temporary transport failures from auth, versi
       await assert.rejects(getInstanceProgress(connection, "workspace"),
         (error) => error instanceof GatewayUnavailable && error.previousController);
       assert.equal(requests, 1);
+      requests = 0;
+      await assert.rejects(badgeInventory(connection, ["workspace"]),
+        (error) => error instanceof GatewayUnavailable && error.previousController);
+      assert.equal(requests, 1, "inventory cannot replay IDs after a leadership change");
     }
   }
 

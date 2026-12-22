@@ -113,6 +113,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   assert.equal(guard.protectedWorkspace(id), false);
   assert.equal(guard.recovery(id), undefined);
   const stopped = guard.beginStop(id);
+  assert.equal(guard.observationVersion(id), undefined);
   assert.equal((await submit(park)).state, "held");
   stopped();
   busy = false;
@@ -132,6 +133,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
     assert.equal(held.operationId, competitor.operationId);
     await assert.rejects(submit(park), /already in progress/);
     assert.equal(guard.protectedWorkspace(id), true);
+    assert.equal(guard.observationVersion(id), undefined);
     assert.equal(guard.recovery(id), undefined);
     assert.equal(locked, 1);
   } finally {
@@ -162,9 +164,13 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   reply = parked();
   assert.equal((await status({ workspaceId: id })).canRequeue, true);
   reply = { workspaceId: id, state: "restoring", operationId: "63000000-0000-4000-8000-000000000002", revision: "c".repeat(64), canPark: false, canRequeue: false };
+  const beforeRequeue = guard.observationVersion(id);
+  assert.ok(beforeRequeue !== undefined);
   assert.equal((await requeue(back)).state, "restoring");
+  assert.equal(guard.observationVersion(id), undefined);
   reply = { ...reply, state: "running" };
   assert.deepEqual(await status({ workspaceId: id, operationId: "63000000-0000-4000-8000-000000000002" }), reply);
+  assert.notEqual(guard.observationVersion(id), beforeRequeue);
   assert.deepEqual(calls.slice(-2), [
     ["/v1/gateway/parking/requeue", { ...back, ...expected }],
     ["/v1/gateway/parking/status", { ...expected, workspaceId: id, operationId: "63000000-0000-4000-8000-000000000002" }],
@@ -180,6 +186,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   reply = { ...reply, ...query };
   await assert.rejects(submit(next), /transition/);
   const original = guard.recovery(id);
+  assert.equal(guard.observationVersion(id), undefined);
   await assert.rejects(submit(next), /original/);
   assert.equal((await submit(competitor)).state, "held");
   assert.deepEqual(guard.recovery(id), original);

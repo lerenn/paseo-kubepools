@@ -5,7 +5,7 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { z } from "zod";
-import { controllerCheck, podsList, portForwards, instanceStop, workspacesList } from "../shared/contracts.js";
+import { controllerCheck, podsList, portForwards, instanceStop, workspaceBadges, workspacesList } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
 import type { ParkingChange, ParkingQuery } from "../shared/parking.js";
 
@@ -15,14 +15,14 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     Text: "text", View: "view", Pressable: "button", StyleSheet: { create: (styles: unknown) => styles },
   } });
   t.mock.module("@getpaseo/plugin/client/ui", { namedExports: {
-    ExternalLink: "link", Icon: "icon", Loading: "loading", ScrollView: "scroll",
+    ExternalLink: "link", Icon: "icon", Loading: "loading", ScrollView: "scroll", WorkspaceRowBadge: "badge",
     Select: "select", SettingsSelect: "select", SettingsSwitch: "switch", TextInput: "input",
   } });
   const workspaceId = "target";
   const revision = "a".repeat(64), next = "b".repeat(64);
   const values = settingsSchema.parse({ connections: [{ id: "remote", name: "Remote", gateway: true,
     controllerUrl: "https://gateway.example.test", tokenFile: "/token" }],
-    workspaces: [{ id: workspaceId, connectionId: "remote", pool: "compute", privileged: true }] });
+    workspaces: [workspaceId, "other"].map(id => ({ id, connectionId: "remote", pool: "compute", privileged: true })) });
   const row = { id: workspaceId, name: "Sample", directory: "/sample", sandbox: "running",
     assignedConnection: "remote", assignedPool: "compute", assignedPrivilege: true, createdWithPool: true };
   const granted = [{ id: "compute", label: "Compute", privileged: true }];
@@ -71,8 +71,11 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     reserve: () => () => {}, unavailable: () => false, busy: () => false,
   });
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
+    usePaseo: () => ({}),
     useSettings: () => ({ status: "ready", revision: "r", values }),
     useRpc: (rpc: unknown) => async (input: unknown) => {
+      if (rpc === workspaceBadges) return values.workspaces.map(({ id }) =>
+        ({ workspaceId: id, pool: "compute", privileged: true, label: "Compute", sandbox: "absent", parked: true }));
       if (rpc === workspacesList) return workspacesList.output.parse({
         workspaces: [{ ...row, parking: includeRecovery ? guard.recovery(workspaceId) : undefined }],
       });
@@ -147,7 +150,19 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   assert.throws(() => guard.beginStop(workspaceId));
   await press("Parking status");
   assert.deepEqual(reads.at(-1), { workspaceId });
+  const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
+  let sidebar!: ReactTestRenderer;
+  await act(async () => {
+    sidebar = create(createElement(QueryClientProvider, { client },
+      ...[workspaceId, "other"].map(id => createElement(PoolWorkspaceBadge as ElementType,
+        { key: id, host: { id: "remote" }, workspaceId: id }))));
+  });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+  const badges = () => sidebar.root.findAllByType("badge" as ElementType).map(node => node.props.label);
+  assert.deepEqual(badges(), ["Compute · Parked", "Compute · Parked"]);
   await press("Requeue workspace");
+  assert.deepEqual(badges(), ["Compute", "Compute · Parked"]);
+  await act(async () => sidebar.unmount());
   const second = changes[2].operationId;
   assert.ok(second && second !== first && second !== changes[1].operationId);
   assert.deepEqual(changes[2], { workspaceId, operationId: second, expectedRevision: next });

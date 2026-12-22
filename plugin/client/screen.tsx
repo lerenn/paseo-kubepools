@@ -1,4 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { badgeQueryKey, clearParkedBadge } from "./badge-queries.js";
 import { ParkingControls, parkingLabel, type ParkingRow } from "./parking.js";
 import { useEffect, useState } from "react";
 import type { z } from "zod";
@@ -415,6 +416,14 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                   const parking = recovered ?? (saved?.pending || saved?.route === route ? saved :
                     row.parking?.parked ? { route, parked: true } : undefined);
                   const updateParking = (value: ParkingRow) => {
+                    // A change invalidates the sidebar observation immediately.
+                    // Even a completed operation receipt is not a current status.
+                    const queryKey = badgeQueryKey(host.id, revision ?? undefined, connection.id);
+                    if (value.pending || (value.current && value.current.state !== "parked")) {
+                      clearParkedBadge(cache, queryKey, row.id);
+                    } else if (value.receipt) {
+                      void cache.refetchQueries({ queryKey, type: "active" });
+                    }
                     // Cache only an unresolved request, never action permissions.
                     if (value.pending) cache.setQueryData(cacheKey, { route: value.route, pending: value.pending, parked: value.parked });
                     else cache.removeQueries({ queryKey: cacheKey, exact: true });

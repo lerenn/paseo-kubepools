@@ -24,6 +24,9 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   const pending = new Map<string, Pending>();
   const parked = new Set<string>();
   const submitted = new Set<string>();
+  // Invalidate outstanding observations even if a change finishes before the read returns.
+  const changes = new Map<string, number>();
+  const changed = (id: string) => changes.set(id, (changes.get(id) ?? 0) + 1);
 
   async function resolve(id: string, { paseo }: PluginHandlerContext) {
     const current = await routing.settings.read();
@@ -73,7 +76,10 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
     if (changing.has(id) || stopping.has(id)) throw new Error("A workspace change is already in progress.");
     if (action !== "status" && submitted.has(input.operationId)) throw new Error("Use a fresh operation ID.");
     const release = routing.reserve();
-    if (action !== "status") changing.set(id, input.operationId);
+    if (action !== "status") {
+      changed(id);
+      changing.set(id, input.operationId);
+    }
     try {
       const { connection, pin } = await resolve(id, context);
       const { pool, privileged } = connection.expected;
@@ -129,12 +135,17 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   const protectedWorkspace = (id: string) => changing.has(id) || pending.has(id) || parked.has(id);
   return {
     protectedWorkspace,
+    observationVersion(id: string) {
+      if (changing.has(id) || stopping.has(id) || pending.has(id) || routing.unavailable(id)) return;
+      return changes.get(id) ?? 0;
+    },
     recovery(id: string) {
       const op = pending.get(id);
       if (op || parked.has(id)) return { parked: parked.has(id), pending: op && { ...op } };
     },
     beginStop(id: string) {
       if (protectedWorkspace(id) || stopping.has(id)) throw new Error("Check parking status before stopping this workspace.");
+      changed(id);
       stopping.add(id);
       return () => stopping.delete(id);
     },

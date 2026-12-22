@@ -57,6 +57,7 @@ const instancePod = z.object({
   warmPool: z.boolean(),
   state: z.enum(["starting", "ready", "terminating", "terminated", "unknown"]),
   phase: z.string(),
+  stuckTerminatingSeconds: z.number().int().nonnegative().optional(),
   createdAt: z.iso.datetime({ offset: true }).optional().catch(undefined),
   reason: z.string().optional(),
 });
@@ -109,6 +110,25 @@ export const workspaceLaunchStatus = defineRpc({
   input: z.object({ workspaceId: z.string().min(1).max(200) }),
   output: workspaceProgress,
 });
+// A badge never needs an operation receipt, revision or permission to act.
+export const badgeAssignment = z.object({
+  workspaceId: z.string().min(1).max(200),
+  pool: poolId,
+  privileged: z.boolean().optional(),
+});
+export const workspaceBadges = defineRpc({
+  name: "workspace.badges",
+  input: z.object({ connectionId: poolId, revision: z.string(), rows: z.array(badgeAssignment).min(1).max(128) }),
+  output: z.array(workspaceProgress.extend({
+    ...badgeAssignment.shape,
+    label: z.string().optional(),
+    poolPrivilege: z.boolean().optional(),
+    parked: z.literal(true).optional(),
+  })),
+});
+export type BadgeAssignment = z.infer<typeof badgeAssignment>;
+export type WorkspaceBadge = z.infer<typeof workspaceBadges.output>[number];
+
 export const workspaceRow = workspaceProgress.extend({
   parking: z.object({
     parked: z.boolean(),

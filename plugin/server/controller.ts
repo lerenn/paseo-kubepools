@@ -104,7 +104,7 @@ function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
 }
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
-function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false, beforeRequest?: () => void): Promise<T> {
+function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, skipVersionRetry = false, beforeRequest?: () => void): Promise<T> {
   const parking = path.startsWith("/v1/parking/");
   const level = parking ? 2 : gatewayLevels.get(c.controllerUrl) ?? initialWorkspaceApi;
   return new Promise((resolve, reject) => {
@@ -199,7 +199,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
           }
           // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
           // The body is the same at every level today; see internal/gateway/upstream.go before adding a level.
-          if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !retried) {
+          if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !skipVersionRetry) {
             return void Promise.resolve().then(() => {
               beforeRequest?.();
               return requestGateway<T>(c, method, path, body, timeoutMs, true);
@@ -242,6 +242,10 @@ export const health = async (c: Connection) =>
   z.object({ ok: z.literal(true), type: z.literal("gateway") }).parse(await call(c, "GET", "/healthz"));
 export const pools = async (c: Connection, timeoutMs?: number) =>
   z.object({ profiles: z.array(executionPool) }).parse(await call(c, "GET", "/v1/profiles", undefined, timeoutMs)).profiles;
+// A badge poll authorizes this exact set of workspace IDs once. On rollout
+// or version refusal, leave rediscovery and authorization to the next poll.
+export const badgeInventory = (c: Connection, workspaceIds: string[]) =>
+  requestGateway(c, "POST", "/v1/pods", { workspaceIds }, 3_000, true);
 export const getInstance = async (c: Connection, workspaceId: string) =>
   statusResponse.parse(await call(c, "GET", instancePath(workspaceId))).sandbox;
 // Progress is polled by the client. Return the current refusal before the status RPC times out.
