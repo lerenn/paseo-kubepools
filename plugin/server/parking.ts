@@ -61,9 +61,10 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       canPark: false, canRequeue: false, holdReason: "not_eligible" };
   }
 
-  async function request(context: PluginHandlerContext, ...args: ["status", ParkingQuery] | [ParkingAction, ParkingChange]) {
-    const [action, input] = args;
+  async function request(context: PluginHandlerContext, ...args: ["status", ParkingQuery, true?] | [ParkingAction, ParkingChange]) {
+    const [action, input, availability] = args;
     const id = input.workspaceId;
+    const version = changes.get(id);
     const previous = pending.get(id);
     // Reserve the ID during discovery. Only a distinct, unsent request can
     // be refused here without losing the original operation on the client.
@@ -87,15 +88,20 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       const allowed = await pools(connection, 5_000).catch(() => {
         throw new Error("Could not verify the assigned Gateway pool.");
       });
-      if (!allowed.some(p => p.id === pool && p.privileged === privileged)) {
+      const grants = allowed.filter(p => p.id === pool);
+      if (grants.length !== 1 || grants[0].privileged !== privileged) {
         throw new Error("The assigned pool or its privilege is no longer authorized.");
       }
       if ((await resolve(id, context)).pin !== pin) throw new Error("Workspace routing changed. Refresh parking status.");
-      const lookup = (query: ParkingQuery) => parkingRequest(connection, "status", query).catch(() => {
+      const lookup = (query: ParkingQuery) => parkingRequest({ ...connection, availability }, "status", query).catch(() => {
         throw new Error("Parking status is unavailable. Keep the original operation ID for reconciliation.");
       });
       if (action === "status") {
         const result = await lookup(input);
+        if (!input.operationId && ((await resolve(id, context)).pin !== pin || version !== changes.get(id) ||
+            changing.has(id) || stopping.has(id) || pending.has(id))) {
+          throw new Error("Workspace changed. Refresh parking status.");
+        }
         // Unrelated history cannot change the current workspace controls.
         if ((input.operationId && !previous) || changing.has(id)) return result;
         return observe(result, previous);
@@ -123,12 +129,16 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       }
       throw error;
     } finally {
+      // Retire this workspace's earlier passive reads and refusal cooldowns
+      // on every explicit current lookup, including a failed verification.
+      // Historical receipts have no authority over the current observation.
+      if (action === "status" && !input.operationId) changed(id);
       if (action !== "status") changing.delete(id);
       release();
     }
   }
 
-  server.handle(parkingLookup, (input, context) => request(context, "status", input));
+  server.handle(parkingLookup, ({ availability, ...input }, context) => request(context, "status", input, availability));
   server.handle(parkWorkspace, (input, context) => request(context, "park", input));
   server.handle(requeueWorkspace, (input, context) => request(context, "requeue", input));
 

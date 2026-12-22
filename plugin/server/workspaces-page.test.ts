@@ -23,6 +23,11 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
     daemon,
     { ...assigned, id: "pending", name: "Pending workspace", directory: "/pending/" + "long-directory-".repeat(12), sandbox: "starting" },
     { ...assigned, id: "stopped", name: "Stopped workspace", directory: "/stopped", sandbox: "absent" },
+    { ...assigned, id: "ordinary", name: "Ordinary", directory: "/ordinary", sandbox: "unknown",
+      availability: "not_enrolled", inventoryClear: true, noVisiblePods: true },
+    { ...assigned, id: "held", name: "Held", directory: "/held", sandbox: "unknown", availability: "not_enrolled" },
+    { ...assigned, id: "retained", name: "Retained", directory: "/retained", sandbox: "absent",
+      availability: "no_active_instance", inventoryClear: true, noVisiblePods: true },
     { ...assigned, id: "checkout", name: "Checkout workspace", directory: "/checkout", sandbox: "running", checkout: "moving" },
     { ...assigned, id: "setup", name: "Setup workspace", directory: "/setup", sandbox: "running", setup },
     { ...assigned, id: "provisioning", name: "Provisioning workspace", directory: "/provisioning", sandbox: "absent", setup: { ...setup, provisioning: true } },
@@ -92,6 +97,9 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
   assert.match(display(), /In PR Paseo Playbooks PR #432/);
   assert.doesNotMatch(display(), /github\.com\/lerenn\/pa/);
   assert.match(display(), /Stopped workspace.*No running workspace.*Change pool for Stopped workspace/);
+  assert.match(display(), /Ordinary.*No visible Pods.*Parking is not enabled.*Change pool for Ordinary.*Use local execution for Ordinary/);
+  assert.match(display(), /Retained.*No active Pod.*retained session/);
+  assert.doesNotMatch(display(), /(?:Change pool|Use local execution|Forward ports|Stop workspace) for (?:Held|Retained)/);
   assert.match(display(), /Stop workspace for Pending workspace/);
   assert.match(display(), /Stuck stopping, ask an administrator/);
   assert.doesNotMatch(display(), /PPM daemon|Enable workspace|Stop workspace for Stuck workspace/);

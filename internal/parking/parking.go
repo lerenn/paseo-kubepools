@@ -18,6 +18,23 @@ type Operation struct {
 	ExpectedRevision string `json:"expectedRevision"`
 }
 
+// CompletedCycles accepts the alternating, append-only operations stored by
+// the local controller. Job receipts can precede the first Park.
+func CompletedCycles(history []Operation) bool {
+	if len(history)%2 != 0 {
+		return false
+	}
+	seen := make(map[string]bool)
+	for i, op := range history {
+		if op.Action != [2]string{"park", "requeue"}[i%2] || seen[op.ID] ||
+			!identifier.MatchString(op.ID) || !revision.MatchString(op.ExpectedRevision) {
+			return false
+		}
+		seen[op.ID] = true
+	}
+	return true
+}
+
 // Snapshot is a verified observation from the service that owns the durable
 // operation. A historical observation can never enable another action.
 type Snapshot struct {

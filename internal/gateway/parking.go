@@ -28,19 +28,39 @@ func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Princip
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	sendJSON(w, http.StatusOK, g.forwardParking(ctx, p, action, q))
+	details := q.ExpectedPrivileged != nil && q.Availability(action, r.Header.Values(parking.AvailabilityHeader))
+	if p.parking == nil && !details {
+		sendError(w, http.StatusNotFound, "Unknown endpoint.")
+		return
+	}
+	sendJSON(w, http.StatusOK, g.forwardParking(ctx, p, action, q, details))
 }
 
 // Use only the principal's preconfigured enrollment and its existing route.
 // Never create a route or start a workspace in response to a parking request.
-func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string, q parking.GatewayRequest) parking.Result {
+func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string, q parking.GatewayRequest, details bool) parking.Result {
 	unavailable := q.Held("gateway_unavailable")
 	if q.OperationID != "" && action == "status" {
 		unavailable = q.Unknown()
 	}
-	route, ok := p.parking[q.WorkspaceID]
-	if !ok || g.leader == nil || !g.ready() ||
-		(q.ExpectedPrivileged != nil && (q.ExpectedProfile != route.Alias || *q.ExpectedPrivileged != route.Privileged)) {
+	route, enrolled := p.parking[q.WorkspaceID]
+	if g.leader == nil || !g.ready() {
+		return unavailable
+	}
+	// Answer solely from this principal's enrollment and the requested
+	// grant. Never look up or reveal an unenrolled ID's saved route.
+	if !enrolled {
+		requested, ok := p.Route(q.ExpectedProfile)
+		if !details || !ok || q.ExpectedPrivileged == nil || *q.ExpectedPrivileged != requested.Privileged {
+			return unavailable
+		}
+		pools, err := g.authorizedPools(ctx, requested)
+		if err != nil || listed(pools, requested) == nil || ctx.Err() != nil || !g.ready() {
+			return unavailable
+		}
+		return q.Held("not_enrolled")
+	}
+	if q.ExpectedPrivileged != nil && (q.ExpectedProfile != route.Alias || *q.ExpectedPrivileged != route.Privileged) {
 		return unavailable
 	}
 	if action != "status" {
@@ -61,7 +81,7 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 		return unavailable
 	}
 	pools, err := g.authorizedPools(ctx, route)
-	if err != nil || listed(pools, route) == nil || !g.ready() {
+	if err != nil || listed(pools, route) == nil || !g.ready() || ctx.Err() != nil {
 		return unavailable
 	}
 	mapped := q.Request
@@ -74,6 +94,7 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 	if q.OperationID != "" {
 		unavailable = q.Unknown()
 	}
+	route.parkingAvailability = details
 	resp, err := g.upstream.RoundTrip(ctx, route, http.MethodPost, "/v1/parking/"+action, bytes.NewReader(payload), "application/json")
 	if err != nil {
 		return unavailable
@@ -84,7 +105,7 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 		len(resp.Header.Values("Content-Encoding")) != 0 {
 		return unavailable
 	}
-	result, valid := parking.ParseResult(resp.Body, action, mapped)
+	result, valid := parking.ParseControllerResult(resp.Body, action, mapped, details)
 	if !valid || ctx.Err() != nil || !g.ready() {
 		return unavailable
 	}

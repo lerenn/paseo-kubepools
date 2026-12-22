@@ -43,10 +43,14 @@ func TestManualGatewayCycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			g := gateway.NewGateway(policy, gateway.RouteStore{Directory: t.TempDir()}, gateway.Upstream{CredentialsDirectory: directory}, &stubLeader{accept: true})
+			var availability bool
 			request := func(method, path string, data any) *httptest.ResponseRecorder {
 				r := httptest.NewRequest(method, "/v1/gateway/"+path, strings.NewReader(string(wireJSON(data))))
 				r.Header.Set("Authorization", "Bearer "+token)
 				r.Header.Set(apiHeader, "2")
+				if availability {
+					r.Header.Set(parking.AvailabilityHeader, "1")
+				}
 				r.Header.Set("Content-Type", "application/json")
 				r.Header.Set("X-Paseo-Parking-Target", strings.TrimPrefix(gateway.WorkspacePath(gateway.WorkspaceKey("client", "ordinary"), "tools"), "/v1/sandboxes/"))
 				w := httptest.NewRecorder()
@@ -95,8 +99,43 @@ func TestManualGatewayCycle(t *testing.T) {
 					t.Fatalf("not ready %#v", s)
 				}
 			}
+			// A running receipt can outlive a restored Pod. Simulate idle
+			// retirement, then exercise both hops with old and new readers.
+			pod := f.api.pod
+			if err := f.api.DeleteWorkspace(t.Context(), pod, true); err != nil {
+				t.Fatal(err)
+			}
+			stoppedContainers(t, pod)
+			if err := f.c.writers.retireCandidate(t.Context(), pod); err != nil || f.api.pod != nil {
+				t.Fatal("retirement failed")
+			}
+			_, seq, err := f.c.parkingRecord(f.name)
+			if err != nil || seq == 0 {
+				t.Fatal("missing journal")
+			}
+			q := parking.Request{WorkspaceID: "demo"}
+			assigned := parking.GatewayRequest{Request: q, ExpectedProfile: "tools", ExpectedPrivileged: &no}
+			for _, availability = range []bool{false, true, false} {
+				w := request("POST", "parking/status", assigned)
+				var got parking.Result
+				want := q.Held("authority_unavailable")
+				if availability {
+					want = q.Held("no_active_instance")
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got != want {
+					t.Fatalf("negotiation %t: %#v", availability, got)
+				}
+				if _, ok := parking.ParseResult(w.Body, "status", q); ok == availability {
+					t.Fatal("legacy reader contract")
+				}
+				if call("status", "pause", "").State != "parked" || call("status", "restore", "").State != "unknown" {
+					t.Fatal("historical state changed")
+				}
+			}
+			if _, after, err := f.c.parkingRecord(f.name); err != nil || after != seq || f.api.creates != 2 || f.api.deletes != 2 {
+				t.Fatal("observation changed workspace")
+			}
 			// A caller cannot enroll a second workspace with its own body or headers.
-			f.api.pod = nil
 			f.api.pending = false
 			w := request("PUT", "sandboxes/ordinary", launch)
 			var reply struct{ Start struct{ Cold string } }

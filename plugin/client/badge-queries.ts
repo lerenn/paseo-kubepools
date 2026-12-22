@@ -55,7 +55,7 @@ export function useBadgeProgress(hostId: string, revision: string | undefined, w
       const rows = [...active.values()];
       const batches = [];
       for (let i = 0; i < rows.length; i += 128) {
-        batches.push(readBadges({ connectionId, revision, rows: rows.slice(i, i + 128) }));
+        batches.push(readBadges({ connectionId, revision, rows: rows.slice(i, i + 128), availability: true }));
       }
       const current = (await Promise.all(batches)).flat();
       const previous = queryClient.getQueryData<BadgeProgress[]>(statusKey);
@@ -64,23 +64,25 @@ export function useBadgeProgress(hostId: string, revision: string | undefined, w
         const last = previous?.find(p => p.workspaceId === row.workspaceId && p.pool === row.pool && p.privileged === row.privileged);
         // The next regular poll confirms the failure. Continuing failures never renew the window.
         if (row.instanceLookupError === "transient" && last?.instanceLookupError !== "transient") {
-          return { ...row, reconnectUntil: Date.now() + 2 * statusPollIntervalMs };
+          return { ...row, poll, reconnectUntil: Date.now() + 2 * statusPollIntervalMs };
         }
-        return row;
+        return { ...row, poll };
       });
     },
     enabled: Boolean(connectionId && poolId),
     refetchInterval: query => query.state.status === "error" || !query.state.data?.some(row =>
-      row.parked || row.checkout === "moving" || row.setup?.state === "pending" || row.reconnectUntil ||
+      row.parked || row.availability === "parking" || row.availability === "queued" || row.availability === "restoring" ||
+      row.checkout === "moving" || row.setup?.state === "pending" || row.reconnectUntil ||
       (row.sandbox !== "absent" && row.sandbox !== "unknown"))
       ? 30_000 : statusPollIntervalMs,
-    staleTime: 2 * statusPollIntervalMs,
+    staleTime: query => query.state.data?.some(row => row.parked || row.availability === "parking" ||
+      row.availability === "restoring" || row.availability === "queued") ? 2 * statusPollIntervalMs : 35_000,
     refetchOnMount: "always",
     gcTime: 0,
     retry: false,
   });
   const row = progress.data?.find(p => p.workspaceId === workspaceId && p.pool === poolId && p.privileged === privileged);
-  const parked = row?.parked && (row.poll ?? 0) > ignoreThrough && progress.isFetchedAfterMount &&
+  const fresh = (row?.poll ?? 0) > ignoreThrough && progress.isFetchedAfterMount &&
     !progress.isError && !progress.isStale;
-  return { scope, row, parked, isError: progress.isError };
+  return { scope, row, fresh, isError: progress.isError };
 }

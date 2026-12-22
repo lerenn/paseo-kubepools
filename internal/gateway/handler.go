@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 const rolloutRetryHeader = "X-Paseo-Rollout-Retry"
@@ -133,7 +134,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if principal.parking != nil && strings.HasPrefix(path, "/v1/parking/") {
+	availability := path == "/v1/parking/status" && r.Method == http.MethodPost && parkingHeader(r.Header, parking.AvailabilityHeader, "1")
+	if availability || principal.parking != nil && strings.HasPrefix(path, "/v1/parking/") {
 		g.serveParking(w, r, principal, path)
 		return
 	}

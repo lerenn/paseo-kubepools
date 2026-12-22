@@ -5,11 +5,11 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, poolMounts, readPoolMounts, readWarmPool, setPoolMount, instanceRestarts, instanceStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspaceBadges, workspacesList, type InstanceState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, poolMounts, readPoolMounts, readWarmPool, setPoolMount, instanceRestarts, instanceStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspaceBadges, workspacesList, workspaceProgress, type BadgeAssignment, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, poolSettings, type Configuration } from "./shared/settings.js";
-import { call, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance, type InstanceStatus } from "./server/controller.js";
+import { call, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
-import { createBadgeReader, instanceLookupFailure } from "./server/workspace-badges.js";
+import { createBadgeReader } from "./server/workspace-badges.js";
 import { registerParking } from "./server/parking.js";
 import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
@@ -33,13 +33,6 @@ import { resolveRepo } from "./server/repo.js";
 import { prepareGitProtection } from "./server/git.js";
 import { verifyBaseOnOrigin, verifyCheckout } from "./server/verify-checkout.js";
 import { runSafeGit } from "./server/safe-git.js";
-
-function state(instance: InstanceStatus): InstanceState {
-  if (!instance) return "absent";
-  if (instance.deleting) return instance.stuckTerminatingSeconds === undefined ? "stopping" : "stuck";
-  if (instance.phase === "Failed" || instance.phase === "Succeeded") return "failed";
-  return instance.ready ? "running" : "starting";
-}
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(poolSettings);
@@ -316,6 +309,7 @@ export default function contribute(server: PluginServerContext) {
         await checkRoutingChange(
           withWorkspaceExecution(current.values, entries),
           withWorkspaceExecution(values, entries),
+          undefined, id => parking.protectedWorkspace(id) || provisioning.has(id) || forwards.list(id).length > 0,
         );
       }
       const previous = current.status === "ready" ? current.values.defaultExecution : null;
@@ -421,47 +415,51 @@ export default function contribute(server: PluginServerContext) {
     const entries = await paseo.workspaces.list().then(({ entries }) => entries, () => []);
     return listPods(config, entries, setupSummary, planner.preparations());
   });
-  async function workspaceProgress(config: Configuration, id: string, cwd: string): Promise<WorkspaceProgress> {
-    const route = workspaceRoute(config, id);
+  // Ordinary workspace GET may retire a writer. Management and progress
+  // polling use the same passive, assignment-checked reader as the sidebar.
+  server.handle(workspaceLaunchStatus, async ({ workspaceId }, context) => {
+    recoveryApi = context.paseo;
+    const workspace = await context.paseo.workspaces.ref(workspaceId).refresh();
+    const snapshot = await settings.read();
+    if (!workspace || snapshot.status !== "ready") return { sandbox: "unknown" as const };
+    const route = workspaceRoute(withWorkspaceExecution(snapshot.values, [workspace]), workspaceId);
     if (!route) return { sandbox: "absent" as const };
-    // Ordinary Pod status can retire a writer. Parking recovery only uses API 2.
-    if (parking.protectedWorkspace(id)) return { sandbox: "unknown" as const };
-    const [lookup, checkout, setup] = await Promise.all([
-      isConfigured(route.connection)
-        ? getInstanceProgress(route.connection, id).then((instance) => ({ sandbox: state(instance) }), instanceLookupFailure)
-        : { sandbox: "unknown" as const },
-      reservations.checkoutStatus(cwd).catch(() => undefined),
-      setupSummary(id),
-    ]);
-    return { ...lookup, sandbox: lookup.sandbox === "absent" && provisioning.has(id) ? "starting" : lookup.sandbox, checkout, setup };
-  }
-  server.handle(workspaceLaunchStatus, async ({ workspaceId }, { paseo }) => {
-    recoveryApi = paseo;
-    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
-    if (!workspace) return { sandbox: "unknown" as const };
-    const config = withWorkspaceExecution(await configuration(), [workspace]);
-    return workspaceProgress(config, workspaceId, workspace.workspaceDirectory ?? workspace.projectRootPath);
+    const { pool, privileged, connectionId } = route.workspace;
+    if (!pool) return { sandbox: "unknown" as const };
+    const [row] = await observeWorkspaces({ connectionId, revision: snapshot.revision,
+      rows: [{ workspaceId, pool, privileged }] }, context);
+    return workspaceProgress.parse(row ?? { sandbox: "unknown" });
   });
-  server.handle(workspacesList, async (_, { paseo }) => {
-    const c = await configuration();
-    // Bots and other background workspaces can inherit a workspace at creation.
-    const list = await paseo.workspaces.list({ includeBackground: true });
-    const effective = withWorkspaceExecution(c, list.entries);
-    const rows = await Promise.all(
-      list.entries.map(async (w) => {
-        const route = workspaceRoute(effective, w.id);
-        const directory = w.workspaceDirectory ?? w.projectRootPath;
-        const progress = await workspaceProgress(effective, w.id, directory);
-        const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
-        return {
-          id: w.id, name: w.name, title: w.title ?? undefined, directory, ...progress,
-          parking: parking.recovery(w.id),
-          assignedPool: route?.workspace.pool, assignedPrivilege: route?.workspace.privileged,
-          assignedConnection: route?.connection.id, createdWithPool: choice.success && choice.data !== "local",
-        };
-      }),
-    );
-    return { workspaces: rows };
+  server.handle(workspacesList, async ({ availability }, context) => {
+    const snapshot = await settings.read();
+    if (snapshot.status !== "ready") throw new Error("Workspace settings are unavailable.");
+    const list = await context.paseo.workspaces.list({ includeBackground: true });
+    const effective = withWorkspaceExecution(snapshot.values, list.entries);
+    const groups = new Map<string, BadgeAssignment[]>();
+    const rows = list.entries.map(w => {
+      const assignment = workspaceRoute(effective, w.id)?.workspace;
+      if (assignment?.pool && !w.archivingAt) {
+        const { connectionId, pool, privileged } = assignment;
+        const group = groups.get(connectionId) ?? [];
+        group.push({ workspaceId: w.id, pool, privileged });
+        groups.set(connectionId, group);
+      }
+      const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
+      return {
+        id: w.id, name: w.name, title: w.title ?? undefined, directory: w.workspaceDirectory ?? w.projectRootPath,
+        assignedPool: assignment?.pool, assignedPrivilege: assignment?.privileged,
+        assignedConnection: assignment?.connectionId, createdWithPool: choice.success && choice.data !== "local",
+      };
+    });
+    const progress = new Map<string, WorkspaceProgress>();
+    await Promise.all([...groups].map(async ([connectionId, rows]) => {
+      const observed = await observeWorkspaces({ connectionId, revision: snapshot.revision, rows, availability }, context);
+      for (const row of observed) progress.set(row.workspaceId, workspaceProgress.parse(row));
+    }));
+    return { workspaces: rows.map(row => ({
+      ...row, sandbox: row.assignedConnection ? "unknown" as const : "absent" as const,
+      ...progress.get(row.id), parking: parking.recovery(row.id),
+    })) };
   });
   const setupSummary = async (workspaceId: string): Promise<WorkspaceSetup | undefined> => {
     const recorded = await setupGate.status(workspaceId);
@@ -509,13 +507,14 @@ export default function contribute(server: PluginServerContext) {
     unavailable: id => archived.has(id) || !!(save && save.expires > Date.now()),
     busy: id => provisioning.has(id) || forwards.list(id).length > 0,
   });
-  server.handle(workspaceBadges, createBadgeReader({
+  const observeWorkspaces = createBadgeReader({
     settings,
     observationVersion: parking.observationVersion,
     provisioning: id => provisioning.has(id),
     checkout: cwd => reservations.checkoutStatus(cwd),
     setup: setupSummary,
-  }));
+  });
+  server.handle(workspaceBadges, observeWorkspaces);
   function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
     return async () => {
       const config = await configuration();

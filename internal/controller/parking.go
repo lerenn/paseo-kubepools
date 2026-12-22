@@ -63,10 +63,11 @@ func (h *Handler) serveParking(w http.ResponseWriter, r *http.Request, principal
 		reject(w, http.StatusForbidden, "Unavailable parking pool.")
 		return
 	}
-	sendJSON(w, http.StatusOK, h.parkingResult(r.Context(), principal, pool, action, q))
+	details := q.Availability(action, r.Header.Values(parking.AvailabilityHeader))
+	sendJSON(w, http.StatusOK, h.parkingResult(r.Context(), principal, pool, action, q, details))
 }
 
-func (h *Handler) parkingResult(ctx context.Context, principal, pool, action string, q parking.Request) parking.Result {
+func (h *Handler) parkingResult(ctx context.Context, principal, pool, action string, q parking.Request, details bool) parking.Result {
 	unavailable := q.Held("authority_unavailable")
 	if action == "status" && q.OperationID != "" {
 		unavailable = q.Unknown()
@@ -82,11 +83,17 @@ func (h *Handler) parkingResult(ctx context.Context, principal, pool, action str
 		if err != nil {
 			return unavailable
 		}
-		key, _, err = c.resolveInstance(ctx, principal, key)
+		resolved, pod, err := c.resolveInstance(ctx, principal, key)
+		if err == nil && pod == nil && details && action == "status" && q.OperationID == "" &&
+			c.retiredSession(ctx, principal, pool, resolved) && h.ready() {
+			unlock()
+			return q.Held("no_active_instance")
+		}
 		unlock()
 		if err != nil {
 			return unavailable
 		}
+		key = resolved
 	}
 	read := func(id string) (parking.Snapshot, bool) {
 		s, err := h.parking.Lookup(ctx, principal, key, id)

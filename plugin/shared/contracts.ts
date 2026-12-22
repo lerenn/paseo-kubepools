@@ -98,9 +98,18 @@ export const podsList = defineRpc({
 export const instanceState = z.enum(["running", "starting", "stopping", "stuck", "failed", "absent", "unknown"]);
 export type InstanceState = z.infer<typeof instanceState>;
 export const checkoutState = z.enum(["moving", "failed"]);
+// Observations carry neither operation IDs nor permission to act. Empty
+// inventory describes visibility, not assignment, retirement or enrollment.
+export const parkingObservation = z.enum(["not_enrolled", "no_active_instance", "authority_unavailable",
+  "gateway_unavailable", "conflict", "transport", "parking", "queued", "restoring"]);
+export type ParkingObservation = z.infer<typeof parkingObservation>;
 export const workspaceProgress = z.object({
   checkout: checkoutState.optional(),
   sandbox: instanceState,
+  noVisiblePods: z.literal(true).optional(),
+  inventoryClear: z.literal(true).optional(),
+  availability: parkingObservation.optional(),
+  parked: z.literal(true).optional(),
   instanceLookupError: z.enum(["transient", "unauthorized", "controller-draining"]).optional(),
   setup: z.lazy(() => workspaceSetup).optional(),
 });
@@ -118,12 +127,11 @@ export const badgeAssignment = z.object({
 });
 export const workspaceBadges = defineRpc({
   name: "workspace.badges",
-  input: z.object({ connectionId: poolId, revision: z.string(), rows: z.array(badgeAssignment).min(1).max(128) }),
+  input: z.object({ connectionId: poolId, revision: z.string(), rows: z.array(badgeAssignment).min(1).max(128), availability: z.literal(true).optional() }),
   output: z.array(workspaceProgress.extend({
     ...badgeAssignment.shape,
     label: z.string().optional(),
     poolPrivilege: z.boolean().optional(),
-    parked: z.literal(true).optional(),
   })),
 });
 export type BadgeAssignment = z.infer<typeof badgeAssignment>;
@@ -145,7 +153,7 @@ export const workspaceRow = workspaceProgress.extend({
 });
 export const workspacesList = defineRpc({
   name: "workspaces.list",
-  input: z.object({}),
+  input: z.object({ availability: z.literal(true).optional() }),
   output: z.object({ workspaces: z.array(workspaceRow) }),
 });
 

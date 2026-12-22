@@ -18,6 +18,7 @@ import (
 
 	"github.com/lerenn/paseo-kubepools/internal/execstream"
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
 
@@ -265,6 +266,44 @@ func TestTemporaryWorkloadCycle(t *testing.T) {
 			j.pendingWorker = false
 			if sendWork(a, "PUT") != 201 || j.creates != 2 || sendWork(a, "DELETE") != 204 || sendWork(a, "DELETE") != 204 {
 				t.Fatal("fresh launch unavailable")
+			}
+			// A Job can disappear before its last worker. Even after an
+			// ordinary retirement, the worker still blocks a negative answer.
+			pod := f.api.pod
+			if err := f.api.DeleteWorkspace(t.Context(), pod, true); err != nil {
+				t.Fatal(err)
+			}
+			stoppedContainers(t, pod)
+			if err := f.c.writers.retireCandidate(t.Context(), pod); err != nil || f.api.pod != nil || j.worker == nil || j.job != nil {
+				t.Fatal("expected a lone worker after retirement")
+			}
+			q := parking.Request{WorkspaceID: f.call.Workspace}
+			checkAvailability := func(want string) {
+				t.Helper()
+				if got := f.h.parkingResult(t.Context(), "worker", "tools", "status", q, true); got != q.Held(want) {
+					t.Fatal(got)
+				}
+			}
+			j.worker.Metadata.Labels = nil
+			checkAvailability("authority_unavailable")
+			j.worker = nil
+			checkAvailability("no_active_instance")
+			r, n, err := f.c.parkingRecord(f.name)
+			if err != nil || len(r.History) != 2 {
+				t.Fatal("missing cycle")
+			}
+			first, last := r.History[0], r.History[1]
+			for _, history := range [][]parking.Operation{
+				{last}, {last, first}, {first, first}, {first, {Action: "requeue", ExpectedRevision: last.ExpectedRevision}},
+				{first, {Action: "requeue", ID: last.ID, ExpectedRevision: "invalid"}},
+				{first, {Action: "requeue", ID: first.ID, ExpectedRevision: last.ExpectedRevision}},
+			} {
+				r.History = history
+				if err := f.c.record(t.Context(), f.name, n, r); err != nil {
+					t.Fatal(err)
+				}
+				n++
+				checkAvailability("authority_unavailable")
 			}
 		})
 	}

@@ -83,6 +83,14 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   assert.deepEqual([...handlers.keys()], ["parking.status", "parking.park", "parking.requeue"]);
   const status = handlers.get("parking.status")!, submit = handlers.get("parking.park")!, requeue = handlers.get("parking.requeue")!;
   assert.equal((await status({ workspaceId: id })).canPark, true);
+  const initial = reply;
+  reply = { workspaceId: id, state: "held", revision: "unavailable", canPark: false, canRequeue: false, holdReason: "not_enrolled" };
+  await assert.rejects(status({ workspaceId: id }), /unavailable/);
+  assert.deepEqual(await status({ workspaceId: id, availability: true }), reply);
+  await assert.rejects(status({ workspaceId: id, operationId: park.operationId, availability: true }));
+  await assert.rejects(submit({ ...park, availability: true }));
+  assert.equal(guard.recovery(id), undefined);
+  reply = initial;
   calls.length = 0;
   for (const key of ["controllerUrl", "authorization", "connectionId", "pool", "profile", "privileged", "expectedProfile", "expectedPrivileged", "tokenFile", "caFile"]) {
     await assert.rejects(submit({ ...park, [key]: "other" }));

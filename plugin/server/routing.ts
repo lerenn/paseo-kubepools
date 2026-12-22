@@ -5,6 +5,7 @@ export async function checkRoutingChange(
   before: Configuration,
   after: Configuration,
   api = { status: getInstance, health, pools },
+  protectedWorkspace: (id: string) => boolean = () => false,
 ) {
   const migrating = needsGatewayMigration(before);
   if (after.connections.length > 1 || needsGatewayMigration(after)) {
@@ -52,6 +53,9 @@ export async function checkRoutingChange(
         oldRoute.workspace.privileged === newRoute.workspace.privileged &&
         sameConnection(oldRoute.connection, newRoute.connection)) return;
 
+    if (oldRoute && protectedWorkspace(id)) {
+      throw new Error("Resolve parking or workspace activity before changing its route.");
+    }
     if (oldRoute && isConfigured(oldRoute.connection) && await api.status(oldRoute.connection, id)) {
       throw new Error("Stop the existing workspace and wait for its status to show No running workspace before changing its route.");
     }

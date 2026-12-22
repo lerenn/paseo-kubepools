@@ -65,6 +65,10 @@ test("regular route changes require an absent workspace and a matching grant", a
     status: async () => ({ pool: "standard", phase: "Running", ready: true, deleting: false }),
   }), /wait for its status/);
   await assert.rejects(checkRoutingChange(migrated, proposed, { ...api, pools: async () => [allowed[0]!] }), /unavailable/);
+  await assert.rejects(checkRoutingChange(migrated, proposed, {
+    ...api, status: async () => assert.fail("queried a protected workspace"),
+  }, id => id === "a"), /Resolve parking/);
+  await checkRoutingChange(migrated, proposed, api, id => id === "b");
   await checkRoutingChange(migrated, proposed, api);
 });
 
