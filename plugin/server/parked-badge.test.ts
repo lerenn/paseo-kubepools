@@ -53,10 +53,10 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   await settle();
   assert.equal(calls, 1);
   assert.deepEqual(last, [a, b]);
-  assert.deepEqual(rows().map(row => row.label), ["Compute · Parked", "Pod", "Pod"]);
+  assert.deepEqual(rows().map(row => row.label), ["Compute", "Pod", "Pod"]);
   assert.equal(rows()[0].icon, "Pause");
   assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged, Parked");
-  assert.match(rows()[1].icon.svg, /#326CE5/);
+  assert.equal(rows()[1].icon, undefined);
 
   async function refresh(next: WorkspaceBadge[]) {
     result = next;
@@ -66,14 +66,14 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   const both = [paused, { ...running, sandbox: "absent", parked: true } as const];
   await refresh([{ ...a, label: "Compute", sandbox: "absent", availability: "no_active_instance" },
     { ...running, sandbox: "unknown", noVisiblePods: true, availability: "gateway_unavailable" }]);
-  assert.deepEqual(rows().map(r => r.label), ["Compute · No active Pod", "Pod · No visible Pods", "Pod · No visible Pods"]);
+  assert.deepEqual(rows().map(r => r.label), ["Compute", "Pod", "Pod"]);
   assert.ok(rows().every(r => r.icon === undefined));
-  assert.match(rows()[0].accessibilityLabel, /privileged, No active Pod, Parking requires a running workspace/);
+  assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged");
   const changeA = () => act(async () => clearParkedBadge(client, key, "a"));
   await refresh(both);
   assert.equal(rows()[1].icon, "Pause");
   await changeA();
-  assert.deepEqual(rows().map(r => r.label), ["Compute", "Pod · Parked", "Pod · Parked"]);
+  assert.deepEqual(rows().map(r => r.icon), [undefined, "Pause", "Pause"]);
   await refresh(both);
   fail = true;
   await refresh(both);
@@ -93,7 +93,7 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   assert.ok(rows().every(r => r.icon !== "Pause"), "changing A cannot restore B's pre-mount confirmation");
   resume();
   await settle();
-  assert.deepEqual(rows().map(r => r.label), ["Compute", "Pod · Parked", "Pod · Parked"],
+  assert.deepEqual(rows().map(r => r.icon), [undefined, "Pause", "Pause"],
     "a poll started before the change can only confirm unaffected rows");
   delay = undefined;
   await refresh([running]);
@@ -102,7 +102,7 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   await refresh([paused, running]);
   fail = true;
   await refresh([paused]);
-  assert.doesNotMatch(rows()[0].label, /Parked/);
+  assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged");
   assert.notEqual(rows()[0].icon, "Pause");
   fail = false;
   await refresh([paused]);
@@ -117,7 +117,8 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   await refresh([paused]);
   await refresh([{ ...a, label: "Compute", sandbox: "running" }]);
   assert.equal(rows()[0].label, "Compute");
-  assert.match(rows()[0].icon.svg, /#326CE5/);
+  assert.equal(rows()[0].icon, undefined);
+  assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged");
 
   await refresh([paused]);
   await act(async () => view.unmount());

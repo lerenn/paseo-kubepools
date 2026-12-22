@@ -26,18 +26,19 @@ export function workspaceDisplay(row?: WorkspaceProgress, reconnecting = false) 
   const explanation = parkingExplanation(reason);
   if (!row || row.checkout || row.setup && row.setup.state !== "done" || row.instanceLookupError ||
       row.sandbox !== "unknown" && row.sandbox !== "absent") {
-    const badge = phase === "Workspace ready" ? undefined : phase === "Workspace status unavailable" ? "Unavailable" : phase;
+    // Only lifecycle progress and failures add text to the sidebar. Keep parking details in the panel.
+    const badge = phase === "Workspace ready" || phase === "Workspace status unavailable" ? undefined : phase;
     return { phase, badge, explanation };
   }
-  if (row.parked) return { phase: "Parked", badge: "Parked", parked: true };
+  if (row.parked) return { phase: "Parked", parked: true };
   if (reason === "parking" || reason === "queued" || reason === "restoring") {
     const transition = { parking: "Parking", queued: "Queued", restoring: "Restoring" }[reason];
-    return { phase: transition, badge: transition };
+    return { phase: transition };
   }
-  if (reason === "no_route") return { phase: "No active route", badge: "No active route", explanation };
-  if (reason === "no_active_instance") return { phase: "No active Pod", badge: "No active Pod", explanation };
-  if (reason === "not_enrolled") return { phase: row.noVisiblePods ? "No visible Pods" : phase, badge: "Parking off", explanation };
-  if (row.noVisiblePods) return { phase: "No visible Pods", badge: "No visible Pods",
+  if (reason === "no_route") return { phase: "No active route", explanation };
+  if (reason === "no_active_instance") return { phase: "No active Pod", explanation };
+  if (reason === "not_enrolled") return { phase: row.noVisiblePods ? "No visible Pods" : phase, explanation };
+  if (row.noVisiblePods) return { phase: "No visible Pods",
     explanation: explanation ?? "Parking availability could not be verified." };
-  return { phase, badge: phase ? "Unavailable" : undefined, explanation };
+  return { phase, explanation };
 }
