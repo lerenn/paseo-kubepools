@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { executionOptions, workspaceLaunchStatus, type WorkspaceProgress } from "../shared/contracts.js";
+import { workspaceBadges, type WorkspaceProgress } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
 
 test("workspace badge bounds reconnection and keeps actionable states", async (t) => {
@@ -17,21 +17,20 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
     workspaces: [{ id: "test", connectionId: "demo", pool: "standard", privileged: false }],
   });
   let progress: WorkspaceProgress = { sandbox: "running" };
-  const discover = async () => ({ pools: [{ id: "standard", label: "Pod", privileged: false }] });
-  const getProgress = async () => progress;
+  const assignment = { workspaceId: "test", pool: "standard", label: "Pod", privileged: false };
+  const getProgress = async () => [{ ...assignment, ...progress }];
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
     useSettings: () => ({ status: "ready", revision: "r", values }),
     usePaseo: () => ({}),
     useRpc: (rpc: unknown) => {
-      if (rpc === executionOptions) return discover;
-      assert.equal(rpc, workspaceLaunchStatus);
+      assert.equal(rpc, workspaceBadges);
       return getProgress;
     },
   } });
   const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
   const client = new QueryClient();
-  const key = ["sandbox-launch", "demo", "test", "r", "demo", "standard", false];
-  client.setQueryData(key, progress);
+  const key = ["workspace-badges", "demo", "r", "demo"];
+  client.setQueryData(key, await getProgress());
   let view!: ReactTestRenderer;
   await act(async () => {
     view = create(createElement(QueryClientProvider, { client },
@@ -62,7 +61,7 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
   await refetch(transient);
   assert.equal(label(), "Pod · Workspace reconnecting…");
   await act(async () => {
-    client.setQueryData(key, { ...transient, reconnectUntil: Date.now() + 50 });
+    client.setQueryData(key, [{ ...assignment, ...transient, reconnectUntil: Date.now() + 50 }]);
   });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 75));

@@ -1,10 +1,10 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
-  usePaseo, useRpc, useSettings, type PluginWorkspaceRowBadgeItemProps,
+  usePaseo, useSettings, type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { displayLabel, executionOptions, workspaceLaunchStatus, type WorkspaceProgress } from "../shared/contracts.js";
+import { useBadgeProgress } from "./badge-queries.js";
+import { displayLabel } from "../shared/contracts.js";
 import { launchLabel } from "./worktree-setup.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { poolSettings } from "../shared/settings.js";
@@ -15,13 +15,9 @@ export const kubernetesIcon = {
 
 const poolBadgeIcon = { svg: kubernetesIcon.svg.replace('stroke="currentColor"', 'stroke="#326CE5"') };
 
-const statusPollIntervalMs = 5_000;
-type BadgeProgress = WorkspaceProgress & { reconnectUntil?: number };
-
 export function PoolWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(poolSettings);
   const paseo = usePaseo();
-  const discover = useRpc(executionOptions);
   const config = settings.status === "ready" ? settings.values : undefined;
   const revision = settings.status === "ready" ? settings.revision : undefined;
   const saved = config?.workspaces.find(({ id }) => id === workspaceId);
@@ -40,61 +36,45 @@ export function PoolWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadg
         if (current) setMetadata({ hostId: host.id, workspaceId, value: next?.metadata?.[executionKey] });
       }, () => {});
     }
-    return () => { current = false; };
+    const unsubscribe = workspace.subscribe(update => {
+      current = false;
+      setMetadata({ hostId: host.id, workspaceId, value: update.kind === "upsert" ? update.workspace.metadata?.[executionKey] : undefined });
+    });
+    return () => { current = false; unsubscribe(); };
   }, [host.id, paseo, useCreationChoice, workspaceId]);
 
   const choice = executionChoice.safeParse(useCreationChoice && metadata?.hostId === host.id && metadata.workspaceId === workspaceId ? metadata.value : undefined);
   const route = saved ?? (choice.success && choice.data !== "local" ? choice.data : undefined);
   const connectionId = route?.connectionId;
   const poolId = route?.pool;
-  const readProgress = useRpc(workspaceLaunchStatus);
-  const queryClient = useQueryClient();
-  const statusKey = ["sandbox-launch", host.id, workspaceId, revision, connectionId, poolId, route?.privileged];
-  const progress = useQuery<BadgeProgress>({
-    queryKey: statusKey,
-    queryFn: async () => {
-      const current = await readProgress({ workspaceId });
-      const previous = queryClient.getQueryData<BadgeProgress>(statusKey);
-      // The next regular poll confirms the failure. Continuing failures never renew the window.
-      if (current.instanceLookupError === "transient" && previous?.instanceLookupError !== "transient") {
-        return { ...current, reconnectUntil: Date.now() + 2 * statusPollIntervalMs };
-      }
-      return current;
-    },
-    enabled: Boolean(poolId),
-    refetchInterval: statusPollIntervalMs,
-    retry: false,
-  });
-  const reconnectUntil = progress.data?.reconnectUntil;
+  const privileged = route?.privileged;
+  const { row, scope, parked, isError } = useBadgeProgress(host.id, revision, workspaceId, connectionId, poolId, privileged);
+  const reconnectUntil = row?.reconnectUntil;
   const [expiredReconnect, setExpiredReconnect] = useState<number>();
   useEffect(() => {
-    if (reconnectUntil === undefined || progress.isError) return;
+    if (reconnectUntil === undefined || isError) return;
     const timer = setTimeout(() => setExpiredReconnect(reconnectUntil), Math.max(0, reconnectUntil - Date.now()));
     return () => clearTimeout(timer);
-  }, [reconnectUntil, progress.isError]);
+  }, [reconnectUntil, isError]);
   const reconnecting = reconnectUntil !== undefined && reconnectUntil !== expiredReconnect && Date.now() < reconnectUntil;
-  const phase = launchLabel(progress.isError ? { sandbox: "unknown" } : progress.data, reconnecting);
-  const [label, setLabel] = useState<{ key: string; value: string; privileged: boolean }>();
-  const key = JSON.stringify([host.id, revision, connectionId, poolId, route?.privileged]);
-  const privileged = route?.privileged;
 
+  // Keep the pool name while parking changes suppress observations. This
+  // cache holds no lifecycle state and cannot cross a settings or route change.
+  const labelKey = JSON.stringify([scope, poolId, privileged]);
+  const [last, setLast] = useState<{ key: string; label: string; privileged: boolean }>();
   useEffect(() => {
-    if (!connectionId || !poolId) return;
-    let current = true;
-    void discover({ connectionId }).then((options) => {
-      const pool = options.pools.find(({ id, privileged: actual }) =>
-        id === poolId && (privileged === undefined || privileged === actual));
-      if (current && pool?.label.trim()) setLabel({ key, value: displayLabel(pool), privileged: pool.privileged });
-    }, () => {});
-    return () => { current = false; };
-  }, [connectionId, discover, key, privileged, poolId]);
-
+    if (row?.label?.trim() && row.poolPrivilege !== undefined) {
+      setLast({ key: labelKey, label: row.label, privileged: row.poolPrivilege });
+    }
+  }, [labelKey, row?.label, row?.poolPrivilege]);
   if (!poolId) return null;
-  // Paseo keeps the badge to one line, so the privileged suffix is left to the accessibility label.
-  const known = label?.key === key ? label : undefined;
-  const text = known?.value ?? poolId;
-  const privilegedText = (known?.privileged ?? privileged) ? ", privileged" : "";
+  const phase = parked ? "Parked" : launchLabel(isError ? { sandbox: "unknown" } : row, reconnecting);
+  const known = last?.key === labelKey ? last : undefined;
+  const isPrivileged = row?.poolPrivilege ?? known?.privileged ?? privileged ?? false;
+  const label = row?.label?.trim() || known?.label;
+  const text = label ? displayLabel({ label, privileged: isPrivileged }) : poolId;
+  const privilegedText = isPrivileged ? ", privileged" : "";
   const phaseText = phase && phase !== "Workspace ready" ? ` · ${phase}` : "";
-  return <WorkspaceRowBadge icon={poolBadgeIcon} label={`${text}${phaseText}`}
+  return <WorkspaceRowBadge icon={parked ? "Pause" : poolBadgeIcon} label={`${text}${phaseText}`}
     accessibilityLabel={`Pool: ${text}${privilegedText}${phase ? `, ${phase}` : ""}`} />;
 }

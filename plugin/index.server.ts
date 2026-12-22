@@ -5,10 +5,11 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, poolMounts, readPoolMounts, readWarmPool, setPoolMount, instanceRestarts, instanceStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type InstanceState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, poolMounts, readPoolMounts, readWarmPool, setPoolMount, instanceRestarts, instanceStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspaceBadges, workspacesList, type InstanceState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, poolSettings, type Configuration } from "./shared/settings.js";
-import { call, ControllerError, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance, type InstanceStatus } from "./server/controller.js";
+import { call, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance, type InstanceStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
+import { createBadgeReader, instanceLookupFailure } from "./server/workspace-badges.js";
 import { registerParking } from "./server/parking.js";
 import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
@@ -38,16 +39,6 @@ function state(instance: InstanceStatus): InstanceState {
   if (instance.deleting) return instance.stuckTerminatingSeconds === undefined ? "stopping" : "stuck";
   if (instance.phase === "Failed" || instance.phase === "Succeeded") return "failed";
   return instance.ready ? "running" : "starting";
-}
-
-function instanceLookupFailure(error: unknown): Pick<WorkspaceProgress, "sandbox" | "instanceLookupError"> {
-  if (error instanceof GatewayUnavailable) {
-    return { sandbox: "unknown", instanceLookupError: error.previousController ? "controller-draining" : "transient" };
-  }
-  if (error instanceof ControllerError && (error.status === 401 || error.status === 403)) {
-    return { sandbox: "unknown", instanceLookupError: "unauthorized" };
-  }
-  return { sandbox: "unknown" };
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -518,6 +509,13 @@ export default function contribute(server: PluginServerContext) {
     unavailable: id => archived.has(id) || !!(save && save.expires > Date.now()),
     busy: id => provisioning.has(id) || forwards.list(id).length > 0,
   });
+  server.handle(workspaceBadges, createBadgeReader({
+    settings,
+    observationVersion: parking.observationVersion,
+    provisioning: id => provisioning.has(id),
+    checkout: cwd => reservations.checkoutStatus(cwd),
+    setup: setupSummary,
+  }));
   function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
     return async () => {
       const config = await configuration();
