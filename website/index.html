@@ -31,8 +31,20 @@
       <div class="connector" aria-hidden="true"></div>
       <div class="pool">
         <strong>Pool A</strong>
-        <div class="instance"><strong>Workspace A1</strong><small>Active · Assigned</small></div>
-        <div class="instance warm"><strong>Workspace A2</strong><small>Warm · Ready to assign</small></div>
+        <small>Example main container image</small>
+        <code class="pool-image">workspace:go</code>
+        <div class="instance">
+          <strong>Workspace A1</strong><small>Active · Assigned</small>
+          <div class="containers">
+            <span>Main container</span>
+          </div>
+        </div>
+        <div class="instance warm">
+          <strong>Workspace A2</strong><small>Warm · Ready to assign</small>
+          <div class="containers">
+            <span>Main container</span>
+          </div>
+        </div>
       </div>
     </div>
     <div class="branch">
@@ -40,13 +52,27 @@
       <div class="connector" aria-hidden="true"></div>
       <div class="pool">
         <strong>Pool B</strong>
-        <div class="instance"><strong>Workspace B1</strong><small>Active · Assigned</small></div>
-        <div class="instance warm"><strong>Workspace B2</strong><small>Warm · Ready to assign</small></div>
+        <small>Example main container image</small>
+        <code class="pool-image">workspace:node</code>
+        <div class="instance">
+          <strong>Workspace B1</strong><small>Active · Assigned</small>
+          <div class="containers">
+            <span>Main container</span>
+            <span class="sidecar">Docker sidecar</span>
+          </div>
+        </div>
+        <div class="instance warm">
+          <strong>Workspace B2</strong><small>Warm · Ready to assign</small>
+          <div class="containers">
+            <span>Main container</span>
+            <span class="sidecar">Docker sidecar</span>
+          </div>
+        </div>
       </div>
     </div>
   </div>
-  <figcaption id="pool-caption">The Gateway routes requests to the controller for each authorized pool.
-    Each pool can keep warm workspaces ready before assignment. You configure warm capacity separately for each pool.</figcaption>
+  <figcaption id="pool-caption">Each pool can use a different main container image and keep its own warm workspaces ready.
+    Docker is just an example. You can use any sidecar alongside the main container.</figcaption>
 </figure>
 <div class="cards">
   <a class="card" href="getting-started.html"><strong>Getting started</strong><span>Install with Helm, connect Paseo and opt in a workspace.</span></a>

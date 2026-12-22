@@ -183,6 +183,31 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outli
 .branch:last-child::before { left: 0; border-right: 1px solid var(--accent); }
 .branch .connector { height: 1rem; }
 .pool { padding: .875rem; border: 1px solid var(--accent); border-radius: var(--radius-lg); }
+.pool-image {
+  display: block;
+  margin-top: .25rem;
+  padding: .25rem;
+  background: var(--secondary);
+  color: var(--accent);
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+.containers { display: flex; gap: .5rem; margin-top: .5rem; }
+.containers span {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: .5rem .25rem;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+  color: var(--accent);
+  font-size: .875rem;
+  font-weight: 600;
+}
+.containers .sidecar { background: var(--secondary); border-color: var(--extra-muted-foreground); color: var(--foreground); }
+@media (max-width: 24rem) {
+  .pool { padding: .5rem; }
+}
 .instance { padding: .625rem; margin-top: .75rem; background: var(--background); border-radius: .5rem; }
 .instance small { color: var(--running); }
 .instance.warm small { color: var(--success); }
