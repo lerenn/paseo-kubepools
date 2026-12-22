@@ -145,7 +145,7 @@ func TestParkingBackendMTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := func(query parking.Request) parking.Result {
-		return h.parkingResult(t.Context(), "worker", "small", "park", query)
+		return h.parkingResult(t.Context(), "worker", "small", "park", query, false)
 	}
 	if got := run(q); got.State != "parked" || posts.Load() != 1 || reads.Load() != 2 {
 		t.Fatal(got)
@@ -180,7 +180,7 @@ func TestParkingRequiresMutualTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := h.parkingResult(t.Context(), "worker", "small", "park", q)
+	got := h.parkingResult(t.Context(), "worker", "small", "park", q, false)
 	if got.State != "held" || calls.Load() != 0 {
 		t.Fatal("request sent without mutual authentication")
 	}

@@ -4,19 +4,33 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { checkReceipt, parkingLookup, parkWorkspace, requeueWorkspace,
   type ParkingAction, type ParkingChange, type ParkingStatus } from "../shared/parking.js";
 import { Button, type Theme } from "./components.js";
+import { parkingExplanation } from "./availability.js";
+import type { WorkspaceProgress } from "../shared/contracts.js";
 
 export type ParkingRow = {
   route: string;
   parked?: boolean;
   pending?: ParkingChange & { action: ParkingAction };
   current?: ParkingStatus;
+  expires?: number;
+  failed?: boolean;
   receipt?: ParkingStatus;
 };
 
+// An explicit lookup can enable a change only while its independently
+// observed runtime agrees. A receipt is never such an observation.
+export function agrees(progress: WorkspaceProgress, current: ParkingStatus) {
+  if (current.state === "held") return current.holdReason !== "no_active_instance" || progress.availability === "no_active_instance";
+  if (progress.checkout || progress.setup && progress.setup.state !== "done" || progress.instanceLookupError) return false;
+  if (current.state === "running") return progress.sandbox === "running" && !progress.parked &&
+    !progress.noVisiblePods && !progress.availability;
+  if (current.state === "parked") return !!progress.parked && !progress.availability &&
+    (progress.sandbox === "unknown" || progress.sandbox === "absent");
+  return current.state === progress.availability;
+}
+
 export function parkingLabel(row?: ParkingRow) {
   if (row?.pending) return row.pending.action === "park" ? "Park pending" : "Requeue pending";
-  if (row?.parked) return "Parked";
-  if (row?.receipt && row.receipt.state !== "held") return "Check current status";
   switch (row?.current?.state) {
     case "parked": return "Parked";
     case "parking": return "Parking";
@@ -50,14 +64,20 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
     void run(async () => {
       if (!change && !pending) {
         update({ route, parked });
-        const status = await lookup({ workspaceId });
-        update({ route, current: status, parked: status.state === "parked" || (parked && status.state === "held") });
+        try {
+          const status = await lookup({ workspaceId, availability: true });
+          update({ route, current: status, expires: Date.now() + 30_000,
+            parked: status.state === "parked" || (parked && status.state === "held") });
+        } catch (error) {
+          update({ route, parked, failed: true });
+          throw error;
+        }
         return;
       }
       let op = pending;
       let result: ParkingStatus;
       if (change) {
-        if (op || !current || !(current.canPark || current.canRequeue)) return;
+        if (op || !current || !row?.expires || row.expires <= Date.now() || !(current.canPark || current.canRequeue)) return;
         if (!globalThis.crypto?.randomUUID) throw new Error("This client cannot generate an operation ID.");
         const input = { workspaceId, operationId: globalThis.crypto.randomUUID(), expectedRevision: current.revision };
         op = { ...input, action: current.canPark ? "park" : "requeue" };
@@ -83,7 +103,7 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
         onPress={() => submit(false)} />
       {moved && <Text style={style}>Routing changed. Check this operation on the original assignment.</Text>}
       {receipt && <Text style={style}>Operation result · {receipt.state}</Text>}
-      {reason && <Text style={style}>{reason.replaceAll("_", " ")}</Text>}
+      {reason && <Text style={style}>{parkingExplanation(reason) ?? reason.replaceAll("_", " ")}</Text>}
       {id && <Text selectable style={style}>Operation {id}</Text>}
       {current?.canPark && <Text style={style}>Park stops temporary jobs and discards local files on temporary storage. Persistent mounts and sessions are kept.</Text>}
       {current?.canRequeue && <Text style={style}>Requeue restores the workspace. Paused jobs stay paused.</Text>}

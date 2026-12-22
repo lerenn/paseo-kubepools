@@ -52,28 +52,48 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
   assert.equal(label(), "Pod · Workspace reconnecting…");
   assert.doesNotMatch(view.root.findByType("badge" as ElementType).props.accessibilityLabel, /ready/i);
   await refetch(transient);
-  assert.equal(label(), "Pod · Workspace status unavailable");
+  assert.equal(label(), "Pod · Unavailable");
   await refetch(transient);
-  assert.equal(label(), "Pod · Workspace status unavailable");
+  assert.equal(label(), "Pod · Unavailable");
 
   await refetch({ sandbox: "running" });
   assert.equal(label(), "Pod");
   await refetch(transient);
   assert.equal(label(), "Pod · Workspace reconnecting…");
   await act(async () => {
-    client.setQueryData(key, [{ ...assignment, ...transient, reconnectUntil: Date.now() + 50 }]);
+    const active = client.getQueryData<Array<{poll: number}>>(key)![0]!;
+    client.setQueryData(key, [{ ...assignment, ...transient, poll: active.poll, reconnectUntil: Date.now() + 50 }]);
   });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 75));
   });
-  assert.equal(label(), "Pod · Workspace status unavailable");
+  assert.equal(label(), "Pod · Unavailable");
+
+  await act(async () => { client.setQueryData(key, [{ ...assignment, ...transient }], { updatedAt: Date.now() - 60_000 }); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  assert.equal(label(), "Pod", "a cached error must not bypass freshness");
 
   await refetch({ sandbox: "unknown", instanceLookupError: "controller-draining" });
   assert.equal(label(), "Pod · Waiting for previous controller");
   await refetch({ sandbox: "unknown", instanceLookupError: "unauthorized" });
   assert.equal(label(), "Pod · Workspace access denied");
   await refetch({ sandbox: "unknown" });
-  assert.equal(label(), "Pod · Workspace status unavailable");
+  assert.equal(label(), "Pod · Unavailable");
+  await refetch({ sandbox: "unknown", noVisiblePods: true, availability: "gateway_unavailable" });
+  assert.equal(label(), "Pod · No visible Pods");
+  assert.match(view.root.findByType("badge" as ElementType).props.accessibilityLabel, /Gateway could not verify/);
+  await refetch({ sandbox: "unknown", noVisiblePods: true, availability: "not_enrolled" });
+  assert.equal(label(), "Pod · Parking off");
+  assert.match(view.root.findByType("badge" as ElementType).props.accessibilityLabel, /Parking is not enabled/);
+  await refetch({ sandbox: "absent", availability: "no_active_instance" });
+  assert.equal(label(), "Pod · No active Pod");
+  for (const availability of ["parking", "queued", "restoring"] as const) {
+    await refetch({ sandbox: "unknown", availability });
+    assert.equal(label().toLowerCase(), "pod · " + availability);
+    assert.notEqual(view.root.findByType("badge" as ElementType).props.icon, "Pause");
+  }
+  await refetch({ sandbox: "starting", availability: "not_enrolled" });
+  assert.equal(label(), "Pod · Provisioning workspace…");
   await refetch({ ...transient, setup: { state: "failed", startedAt: "2026-12-07" } });
   assert.equal(label(), "Pod · Setup failed");
 

@@ -107,7 +107,7 @@ func TestParkingOnlyReportsExactReceipt(t *testing.T) {
 	base, f, q := parkingHandler(t)
 	h := base.WithParkingBackend(f)
 	do := func(action string, query parking.Request) parking.Result {
-		return h.parkingResult(t.Context(), "worker", "small", action, query)
+		return h.parkingResult(t.Context(), "worker", "small", action, query, false)
 	}
 	status := parking.Request{WorkspaceID: q.WorkspaceID, OperationID: q.OperationID}
 	f.lost = true
@@ -161,7 +161,7 @@ func TestParkingFailsClosed(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			h, f, q := parkingHandler(t)
 			test.change(f)
-			got := h.WithParkingBackend(f).parkingResult(t.Context(), "worker", "small", "park", q)
+			got := h.WithParkingBackend(f).parkingResult(t.Context(), "worker", "small", "park", q, false)
 			if got.CanPark || got.CanRequeue || f.writes != test.wantWrites || test.wantWrites == 0 && got.State != "held" || test.wantWrites == 1 && got != q.Unknown() {
 				t.Fatal(got)
 			}

@@ -104,7 +104,7 @@ function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
 }
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
-function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, skipVersionRetry = false, beforeRequest?: () => void): Promise<T> {
+function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, skipVersionRetry = false, beforeRequest?: () => void, availability = false): Promise<T> {
   const parking = path.startsWith("/v1/parking/");
   const level = parking ? 2 : gatewayLevels.get(c.controllerUrl) ?? initialWorkspaceApi;
   return new Promise((resolve, reject) => {
@@ -140,6 +140,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
         timeout: timeoutMs,
         headers: {
           [workspaceApiHeader]: String(level),
+          ...(availability ? { "x-paseo-parking-availability": "1" } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
         },
@@ -223,7 +224,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
 // A failed change may have committed. Resolve it by querying its original
 // operation ID. The caller supplies an already authorized Gateway connection.
 export async function parkingRequest(
-  connection: Connection & { expected?: { pool: string; privileged: boolean } },
+  connection: Connection & { expected?: { pool: string; privileged: boolean }; availability?: boolean },
   ...[action, input, beforeSend]: [action: "status", input: ParkingQuery] |
     [action: ParkingAction, input: ParkingChange, beforeSend?: () => void]
 ): Promise<ParkingStatus> {
@@ -231,9 +232,10 @@ export async function parkingRequest(
   const query = action === "status" ? parkingQuery.parse(input) : parkingChange.parse(input);
   const body = connection.expected ? { ...query, expectedProfile: connection.expected.pool,
     expectedPrivileged: connection.expected.privileged } : query;
-  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, body, 15_000, false,
-    action === "status" ? undefined : beforeSend);
-  return readParkingResult(action, query, result);
+  const details = !!connection.expected && connection.availability === true && action === "status" && !query.operationId;
+  const result = await requestGateway<unknown>(connection, "POST", "/v1/parking/" + action, body, 15_000, true,
+    action === "status" ? undefined : beforeSend, details);
+  return readParkingResult(action, query, result, details);
 }
 
 const instancePath = (workspaceId: string) => `/v1/sandboxes/${encodeURIComponent(workspaceId)}`;

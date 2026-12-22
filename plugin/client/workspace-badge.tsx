@@ -5,7 +5,7 @@ import {
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { useBadgeProgress } from "./badge-queries.js";
 import { displayLabel } from "../shared/contracts.js";
-import { launchLabel } from "./worktree-setup.js";
+import { workspaceDisplay } from "./availability.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { poolSettings } from "../shared/settings.js";
 
@@ -15,7 +15,7 @@ export const kubernetesIcon = {
 
 const poolBadgeIcon = { svg: kubernetesIcon.svg.replace('stroke="currentColor"', 'stroke="#326CE5"') };
 
-export function PoolWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+export function PoolWorkspaceBadge({ host, layout, workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(poolSettings);
   const paseo = usePaseo();
   const config = settings.status === "ready" ? settings.values : undefined;
@@ -48,7 +48,7 @@ export function PoolWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadg
   const connectionId = route?.connectionId;
   const poolId = route?.pool;
   const privileged = route?.privileged;
-  const { row, scope, parked, isError } = useBadgeProgress(host.id, revision, workspaceId, connectionId, poolId, privileged);
+  const { row, scope, fresh, isError } = useBadgeProgress(host.id, revision, workspaceId, connectionId, poolId, privileged);
   const reconnectUntil = row?.reconnectUntil;
   const [expiredReconnect, setExpiredReconnect] = useState<number>();
   useEffect(() => {
@@ -68,13 +68,17 @@ export function PoolWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadg
     }
   }, [labelKey, row?.label, row?.poolPrivilege]);
   if (!poolId) return null;
-  const phase = parked ? "Parked" : launchLabel(isError ? { sandbox: "unknown" } : row, reconnecting);
+  const observed = fresh ? row : undefined;
+  const { phase, badge, parked, explanation } = workspaceDisplay(isError ? { sandbox: "unknown" } : observed, reconnecting);
   const known = last?.key === labelKey ? last : undefined;
   const isPrivileged = row?.poolPrivilege ?? known?.privileged ?? privileged ?? false;
   const label = row?.label?.trim() || known?.label;
   const text = label ? displayLabel({ label, privileged: isPrivileged }) : poolId;
   const privilegedText = isPrivileged ? ", privileged" : "";
-  const phaseText = phase && phase !== "Workspace ready" ? ` · ${phase}` : "";
-  return <WorkspaceRowBadge icon={parked ? "Pause" : poolBadgeIcon} label={`${text}${phaseText}`}
-    accessibilityLabel={`Pool: ${text}${privilegedText}${phase ? `, ${phase}` : ""}`} />;
+  const phaseText = badge ? ` · ${badge}` : "";
+  // Leave the full observation and pool name intact on compact rows.
+  // Only the confirmed Parked state needs its icon to convey status.
+  const compactStatus = layout?.compact && (badge === "No visible Pods" || badge === "No active Pod");
+  return <WorkspaceRowBadge icon={parked ? "Pause" : compactStatus ? undefined : poolBadgeIcon} label={`${text}${phaseText}`}
+    accessibilityLabel={`Pool: ${text}${privilegedText}${phase ? `, ${phase}` : ""}${explanation ? `, ${explanation}` : ""}`} />;
 }

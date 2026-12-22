@@ -51,6 +51,21 @@ Generate a fresh UUID v4 with `crypto.randomUUID()` for each requested change. O
 
 The daemon resolves the assigned connection, pool and privilege internally. The Gateway checks the exact workspace and pool enrollment, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. No agent tool is added.
 
+### Reading availability
+
+The sidebar and Workspaces panel use passive Pod inventory and current parking observations. Neither poll uses the ordinary workspace status GET, which can retire a Pod. Only a fresh **Parked** observation shows the pause icon. **Parking status** checks whether an action is available now. A receipt from **Check operation** describes that operation only.
+
+| Display | Evidence |
+| --- | --- |
+| No visible Pods | The assigned controller returned an empty inventory for the authorized viewer. The workspace may still have retained state. |
+| Parking off | The Gateway verified the requested grant and confirmed that this workspace lacks enrollment for the caller. |
+| No active Pod | The controller resolved the enrolled assignment and verified an unbound retained session without a live Pod, conflicting writer, transition or unresolved Job. This can follow idle retirement or a normal stop. The session stays on the original pool. |
+| Unavailable | The plugin could not verify current state. Refresh status and check the reported cause. |
+
+Roll out the controller, Gateway and plugin in that order. Existing clients keep their API 2 responses throughout. The plugin RPC accepts `{ workspaceId, availability: true }` for current `parking.status`. It negotiates `X-Paseo-Parking-Availability: 1` on the current status POST with both assignment preconditions. The Gateway independently opts in on the controller request. Only these reads may receive the additional held reasons `not_enrolled` (Gateway) and `no_active_instance` (controller). Both action flags remain false. History and mutations keep their existing contracts. Older peers can return generic holds, which establish neither enrollment nor runtime state. No extra grants are required.
+
+Route editing for ordinary inactive workspaces still requires the separate save-time route and pool checks. A parking hold alone cannot authorize a change. Resolve pending operations on the original assignment. Keep retained enrolled sessions there until they can be transferred safely.
+
 ## Storage
 
 The existing pool's `podSpec.volumes` and `container.volumeMounts` determine the lifetime of each mount. For example, this fragment keeps a project directory and resets its nested cache.

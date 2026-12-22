@@ -2,9 +2,21 @@ package parking
 
 import "io"
 
+// API 2 readers validate the exact set of hold reasons. Negotiate extensions
+// on each hop, only for current observations (never receipts or commands).
+const AvailabilityHeader = "X-Paseo-Parking-Availability"
+
+func (q Request) Availability(action string, values []string) bool {
+	return action == "status" && q.OperationID == "" && len(values) == 1 && values[0] == "1"
+}
+
 // ParseResult checks the controller's response before the Gateway translates
 // the workspace back to the caller's address space.
 func ParseResult(body io.Reader, action string, q Request) (Result, bool) {
+	return ParseControllerResult(body, action, q, false)
+}
+
+func ParseControllerResult(body io.Reader, action string, q Request, availability bool) (Result, bool) {
 	var v Result
 	if !decode(body, &v) || v.WorkspaceID != q.WorkspaceID || q.OperationID != "" && v.OperationID != q.OperationID {
 		return Result{}, false
@@ -15,6 +27,8 @@ func ParseResult(body io.Reader, action string, q Request) (Result, bool) {
 			return Result{}, false
 		}
 		switch v.HoldReason {
+		case "no_active_instance":
+			return v, availability && action == "status" && q.OperationID == "" && v == q.Held(v.HoldReason)
 		case "authority_unavailable", "revision_changed", "not_eligible", "operation_conflict":
 			return v, v == q.Held(v.HoldReason)
 		}

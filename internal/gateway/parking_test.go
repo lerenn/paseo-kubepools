@@ -26,9 +26,10 @@ func TestManualParkingRoute(t *testing.T) {
 	mapped := strings.TrimPrefix(WorkspacePath(key, "standard"), "/v1/sandboxes/")
 	var calls, posts int
 	var mode string
+	var optIn, forwarded bool
 	backend := backendFunc(func(ctx context.Context, r Route, method, path string, body io.Reader, ct string) (*http.Response, error) {
 		calls++
-		if r.Principal != "worker" || r.Alias != "standard" || r.Pool != "small" {
+		if r.Principal != "worker" || r.Alias != "standard" && !(r.Alias == "other" && path == "/v1/profiles") || r.Pool != "small" {
 			t.Fatal("wrong route")
 		}
 		resp := &http.Response{StatusCode: 200, Header: make(http.Header)}
@@ -39,6 +40,7 @@ func TestManualParkingRoute(t *testing.T) {
 			return resp, nil
 		}
 		posts++
+		forwarded = r.parkingAvailability
 		action := strings.TrimPrefix(path, "/v1/parking/")
 		data, ok := parking.ParseRequest(body, action)
 		if !ok || method != "POST" || data.WorkspaceID != mapped || ct != "application/json" || path != "/v1/parking/"+action {
@@ -54,6 +56,10 @@ func TestManualParkingRoute(t *testing.T) {
 			result.Revision = strings.Repeat("c", 64)
 		}
 		switch mode {
+		case "retired":
+			result = data.Held("no_active_instance")
+		case "forged":
+			result = data.Held("not_enrolled")
 		case "held":
 			result = data.Held("authority_unavailable")
 		case "lost":
@@ -91,6 +97,9 @@ func TestManualParkingRoute(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set(workspaceAPIHeader, "2")
 		req.Header.Set("Content-Type", "application/json")
+		if optIn {
+			req.Header.Set(parking.AvailabilityHeader, "1")
+		}
 		w := httptest.NewRecorder()
 		g.ServeHTTP(w, req)
 		if w.Code != code || leader.active.Load() != 0 || w.Header().Get(rolloutRetryHeader) != "" {
@@ -104,6 +113,24 @@ func TestManualParkingRoute(t *testing.T) {
 	}
 	query := `{"workspaceId":"sample"}`
 	call("status", query, 404)
+	// With no enrollments the endpoint stays closed to legacy readers,
+	// history and mutations. Only a granted, paired current query opts in.
+	optIn = true
+	paired := `{"workspaceId":"sample","expectedProfile":"standard","expectedPrivileged":false}`
+	call("status", query, 404)
+	call("status", strings.Replace(paired, "}", `,"operationId":"first"}`, 1), 404)
+	for _, action := range []string{"park", "requeue"} {
+		call(action, strings.Replace(paired, "}", `,"operationId":"first","expectedRevision":"`+strings.Repeat("a", 64)+`"}`, 1), 404)
+	}
+	if got := call("status", strings.Replace(paired, "false", "true", 1), 200); got.HoldReason != "gateway_unavailable" || calls != 0 {
+		t.Fatal(got)
+	}
+	if got := call("status", paired, 200); got != (parking.Request{WorkspaceID: "sample"}).Held("not_enrolled") || posts != 0 || calls != 1 {
+		t.Fatal(got)
+	}
+	calls = 0
+	optIn = false
+	call("status", paired, 404)
 	front.ManualParking = map[string]string{"sample": "other"}
 	config.Principals["client"] = front
 	if _, err := NewPolicy(config); err == nil {
@@ -172,6 +199,50 @@ func TestManualParkingRoute(t *testing.T) {
 	if _, ok := parking.ParseRequest(strings.NewReader(assigned(park, exact)), "park"); ok {
 		t.Fatal("unextended parser accepted a conditional write")
 	}
+	missing := assigned(`{"workspaceId":"different"}`, exact)
+	if got := call("status", missing, 200); got.HoldReason != "gateway_unavailable" {
+		t.Fatal(got)
+	}
+	optIn = true
+	beforeDetails := posts
+	if err := store.Save(WorkspaceKey("client", "different"), route.Record); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"different", "another"} {
+		q := parking.Request{WorkspaceID: id}
+		for _, fields := range []string{exact, `"expectedProfile":"other","expectedPrivileged":false`} {
+			if got := call("status", assigned(`{"workspaceId":"`+id+`"}`, fields), 200); got != q.Held("not_enrolled") || posts != beforeDetails {
+				t.Fatal(got)
+			}
+		}
+	}
+	for _, fields := range []string{`"expectedProfile":"standard","expectedPrivileged":true`, `"expectedProfile":"unknown","expectedPrivileged":false`} {
+		if got := call("status", assigned(`{"workspaceId":"different"}`, fields), 200); got.HoldReason != "gateway_unavailable" || posts != beforeDetails {
+			t.Fatal(got)
+		}
+	}
+	if got := call("status", assigned(query, exact), 200); !forwarded || !got.CanRequeue {
+		t.Fatal("old controller response rejected")
+	}
+	mode = "retired"
+	if got := call("status", assigned(query, exact), 200); !forwarded || got.HoldReason != "no_active_instance" {
+		t.Fatal(got)
+	}
+	if got := call("status", query, 200); forwarded || got.HoldReason != "gateway_unavailable" {
+		t.Fatal("unconditional query negotiated details")
+	}
+	mode = "forged"
+	if got := call("status", assigned(query, exact), 200); got.HoldReason != "gateway_unavailable" {
+		t.Fatal("backend claimed knowledge of Gateway enrollment")
+	}
+	mode = ""
+	for action, body := range map[string]string{"park": park, "status": history, "requeue": back} {
+		call(action, assigned(body, exact), 200)
+		if forwarded {
+			t.Fatal("availability header forwarded on history or change")
+		}
+	}
+	optIn = false
 	start := calls
 	for _, fields := range []string{
 		`"expectedProfile":"standard"`, `"expectedPrivileged":false`,

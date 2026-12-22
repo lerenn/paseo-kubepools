@@ -1,8 +1,8 @@
 import type { PluginHandlerContext, PluginSettings } from "@getpaseo/plugin/server";
 import type { z } from "zod";
-import { podInventory, type WorkspaceBadge, type WorkspaceProgress, type workspaceBadges } from "../shared/contracts.js";
+import { podInventory, type ParkingObservation, type WorkspaceBadge, type WorkspaceProgress, type workspaceBadges } from "../shared/contracts.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
-import { parkingId } from "../shared/parking.js";
+import { parkingId, type ParkingStatus } from "../shared/parking.js";
 import { isConfigured, type settingsSchema } from "../shared/settings.js";
 import { badgeInventory, ControllerError, GatewayUnavailable, parkingRequest, pools } from "./controller.js";
 
@@ -27,6 +27,18 @@ type Dependencies = {
 type Request = z.infer<typeof workspaceBadges.input>;
 const podStates = { ready: "running", starting: "starting", terminating: "stopping", terminated: "failed", unknown: "unknown" } as const;
 
+type Observation = ParkingObservation | "parked" | "running";
+
+function observation(status: ParkingStatus): Observation {
+  if (status.state === "unknown") return "transport";
+  if (status.state !== "held") return status.state;
+  switch (status.holdReason) {
+    case "gateway_unavailable": case "authority_unavailable": case "not_enrolled": case "no_active_instance":
+      return status.holdReason;
+    default: return "conflict";
+  }
+}
+
 // Slow parking lookups must not hold linked rows until the plugin RPC timeout.
 async function before<T>(deadline: number, work: Promise<T>): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout>;
@@ -43,10 +55,11 @@ async function before<T>(deadline: number, work: Promise<T>): Promise<T | undefi
 // Only the daemon's current assignment can authorize a lookup. Client inputs
 // select visible rows and pin the route the result will be displayed against.
 export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
-  const attempts = new Map<string, { started: number; seen: number; retryAt: number }>();
-  const pending = new Map<string, Promise<boolean>>();
+  type Attempt = { started: number; seen: number; retryAt: number; refusal?: ParkingObservation };
+  const attempts = new Map<string, Attempt>();
+  const pending = new Map<string, Promise<Observation | undefined>>();
 
-  return async ({ connectionId, revision, rows }: Request, { paseo }: PluginHandlerContext): Promise<WorkspaceBadge[]> => {
+  return async ({ connectionId, revision, rows, availability }: Request, { paseo }: PluginHandlerContext): Promise<WorkspaceBadge[]> => {
     const deadline = Date.now() + budgetMs;
     const settings = await before(deadline, deps.settings.read());
     if (settings?.status !== "ready" || settings.revision !== revision) return [];
@@ -94,7 +107,7 @@ export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
         .then(value => podInventory.parse(value)).catch(instanceLookupFailure),
       pools(connection, 3_000).catch(() => []),
       Promise.all(workspaceIds.map(async (id): Promise<WorkspaceBadge> => ({
-        ...requested.get(id)!, sandbox: "absent",
+        ...requested.get(id)!, sandbox: "unknown",
         checkout: await deps.checkout(assigned.get(id)!).catch(() => undefined),
         setup: await deps.setup(id),
       }))),
@@ -123,29 +136,40 @@ export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
       const linked = inventory.pods.filter(p => p.workspaceId === id);
       if (!grant || row.poolPrivilege === undefined || inventory.unavailable.some(
         name => !name || !grant.controller || name === grant.controller)) continue;
-      const key = JSON.stringify([revision, connectionId, id, row.pool, row.privileged, versions.get(id)]);
+      const key = JSON.stringify([revision, connectionId, id, row.pool, row.privileged, versions.get(id), availability]);
       if (linked.length) {
+        attempts.delete(key);
         const [pod] = linked;
         if (linked.length === 1 && !pod.warmPool && pod.pool === row.pool &&
             (!grant.controller || pod.controller === grant.controller)) {
           row.sandbox = pod.state === "terminating" && pod.stuckTerminatingSeconds !== undefined
             ? "stuck" : podStates[pod.state];
-          attempts.delete(key);
-        }
+        } else if (availability) row.availability = "conflict";
         continue;
       }
       // A legacy assignment can still report linked progress, but cannot pin a parking read.
       if (row.privileged === undefined || row.sandbox === "starting" || row.checkout ||
           row.setup && row.setup.state !== "done" || !parkingId.safeParse(id).success) continue;
+      // Older Gateways can report a complete empty inventory, but do not
+      // acknowledge a missing link. An unlinked Pod might be this workspace.
+      if (!grant.controller || inventory.pods.some(p => !p.controller)) continue;
+      const visible = inventory.pods.filter(p => p.controller === grant.controller);
+      const active = visible.filter(p => !p.warmPool);
+      if (active.some(p => !p.workspaceId) || new Set(active.map(p => p.workspaceId)).size !== active.length) continue;
+      if (availability) {
+        row.inventoryClear = true;
+        if (!visible.length) row.noVisiblePods = true;
+      }
       const previous = attempts.get(key);
       if (previous) previous.seen = now;
       if (!previous || previous.retryAt <= now) candidates.push({ row, key });
+      else if (availability) row.availability = previous.refusal;
     }
 
     // Give unobserved rows first turn on the next poll if a group runs out
     // of time. Share only in-flight reads. Never cache a positive result.
     candidates.sort((a, b) => (attempts.get(a.key)?.started ?? 0) - (attempts.get(b.key)?.started ?? 0));
-    const confirmed = new Set<string>();
+    const confirmed = new Map<string, Observation>();
     for (let i = 0; i < candidates.length && Date.now() < deadline; i += 4) {
       const current = await before(deadline, assignments());
       if (!current || Date.now() >= deadline) break;
@@ -154,19 +178,26 @@ export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
         if (!current.has(id) || !unchanged(id) || deps.provisioning(id)) return;
         let read = pending.get(key);
         if (!read) {
-          const attempt = { started: Date.now(), seen: now, retryAt: 0 };
+          const attempt: Attempt = { started: Date.now(), seen: now, retryAt: 0 };
           attempts.set(key, attempt);
           const expected = { pool: row.pool, privileged: row.privileged! };
-          read = parkingRequest({ ...connection, expected }, "status", { workspaceId: id }).then(status => {
-            if (status.state === "held") attempt.retryAt = Date.now() + 60_000;
-            return status.workspaceId === id && status.state === "parked" && Date.now() < deadline;
+          read = parkingRequest({ ...connection, expected, availability }, "status", { workspaceId: id }).then(status => {
+            if (status.workspaceId !== id || Date.now() >= deadline) return;
+            const result = observation(status);
+            if (result !== "running" && result !== "parked" && status.state === "held" && result !== "no_active_instance") {
+              attempt.retryAt = Date.now() + (result === "not_enrolled" ? 25_000 : 60_000);
+              attempt.refusal = result;
+            }
+            return result;
           }).catch(() => {
             attempt.retryAt = Date.now() + 30_000;
-            return false;
+            attempt.refusal = "transport";
+            return attempt.refusal;
           }).finally(() => pending.delete(key));
           pending.set(key, read);
         }
-        if (await before(deadline, read)) confirmed.add(id);
+        const result = await before(deadline, read);
+        if (result && Date.now() < deadline) confirmed.set(id, result);
       });
       await Promise.all(group);
     }
@@ -175,7 +206,21 @@ export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
     const latest = await before(deadline + 1_000, assignments());
     if (!latest) return [];
     return badges.filter(row => latest.has(row.workspaceId) && unchanged(row.workspaceId)).map(row => {
-      if (confirmed.has(row.workspaceId) && !deps.provisioning(row.workspaceId)) row.parked = true;
+      const result = confirmed.get(row.workspaceId);
+      if (deps.provisioning(row.workspaceId)) {
+        row.sandbox = "starting";
+        delete row.availability;
+        delete row.noVisiblePods;
+        delete row.inventoryClear;
+      } else if (result === "parked") row.parked = true;
+      else if (result === "running") {
+        row.sandbox = "running";
+        delete row.noVisiblePods;
+        delete row.inventoryClear;
+      } else if (result && availability) {
+        row.availability = result;
+        if (result === "no_active_instance") row.sandbox = "absent";
+      }
       return row;
     });
   };

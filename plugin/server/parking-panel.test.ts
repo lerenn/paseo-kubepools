@@ -29,6 +29,8 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   const changes: ParkingChange[] = [];
   const reads: ParkingQuery[] = [];
   let stops = 0, discover = true, lose = true, refuseReturn = true, includeRecovery = true;
+  let observed = "running";
+  let badgeReads = 0;
   t.mock.module(new URL("./controller.ts", import.meta.url), { namedExports: {
     pools: async () => {
       if (!discover) throw new Error("Discovery unavailable");
@@ -74,10 +76,15 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     usePaseo: () => ({}),
     useSettings: () => ({ status: "ready", revision: "r", values }),
     useRpc: (rpc: unknown) => async (input: unknown) => {
-      if (rpc === workspaceBadges) return values.workspaces.map(({ id }) =>
-        ({ workspaceId: id, pool: "compute", privileged: true, label: "Compute", sandbox: "absent", parked: true }));
+      if (rpc === workspaceBadges) {
+        badgeReads++;
+        return values.workspaces.map(({ id }) =>
+          ({ workspaceId: id, pool: "compute", privileged: true, label: "Compute", sandbox: "absent", parked: true }));
+      }
       if (rpc === workspacesList) return workspacesList.output.parse({
-        workspaces: [{ ...row, parking: includeRecovery ? guard.recovery(workspaceId) : undefined }],
+        workspaces: [{ ...row, parking: includeRecovery ? guard.recovery(workspaceId) : undefined,
+          ...(observed === "parked" ? { sandbox: "unknown", parked: true } :
+            observed === "empty" ? { sandbox: "unknown", noVisiblePods: true, availability: "gateway_unavailable" } : {}) }],
       });
       if (rpc === controllerCheck) return { checks: [], pools: granted };
       if (rpc === podsList) return { pods: [], waiting: [], unavailable: [] };
@@ -107,6 +114,14 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     await act(async () => view.root.findAllByProps({ accessibilityRole: "tab", accessibilityLabel: name })[0]!.props.onPress());
   };
   assert.equal(reads.length, 0);
+  observed = "empty";
+  await press("Refresh status");
+  assert.match(JSON.stringify(view.toJSON()), /No visible Pods/);
+  await press("Parking status");
+  assert.doesNotMatch(JSON.stringify(view.toJSON()), /No visible Pods|Park workspace/);
+  assert.match(JSON.stringify(view.toJSON()), /Conflicting workspace information/);
+  observed = "running";
+  await press("Refresh status");
   await press("Parking status");
   discover = false;
   await press("Park workspace");
@@ -115,7 +130,12 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   assert.equal(guard.recovery(workspaceId), undefined);
   discover = true;
   await press("Forward ports");
+  observed = "parked";
+  await press("Refresh status");
+  assert.ok(view.root.findAllByType(Button).find(b => b.props.label === "Apply forwards")!.props.disabled);
   await press("Close");
+  observed = "running";
+  await press("Refresh status");
   await press("Stop workspace");
   assert.ok(!labels().includes("Park workspace"));
   await press("Cancel");
@@ -141,13 +161,16 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   await press("Check operation");
   assert.deepEqual(reads.at(-1), { workspaceId, operationId: first });
   assert.ok(!labels().includes("Requeue workspace"));
+  observed = "parked";
+  await press("Refresh status");
   await press("Parking status");
   assert.deepEqual(reads.at(-1), { workspaceId });
   assert.ok(!labels().includes("Stop workspace"));
   await press("Requeue workspace");
   assert.ok(!labels().some(l => ["Stop workspace", "Forward ports", "Check operation", "Requeue workspace"].includes(l)));
-  assert.match(JSON.stringify(view.toJSON()), /Parked/);
+  assert.doesNotMatch(JSON.stringify(view.toJSON()), /Parked/, "a prior Park alone is not current after a refused Requeue");
   assert.throws(() => guard.beginStop(workspaceId));
+  await press("Refresh status");
   await press("Parking status");
   assert.deepEqual(reads.at(-1), { workspaceId });
   const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
@@ -160,6 +183,11 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
   const badges = () => sidebar.root.findAllByType("badge" as ElementType).map(node => node.props.label);
   assert.deepEqual(badges(), ["Compute · Parked", "Compute · Parked"]);
+  const before = badgeReads;
+  await press("Parking status");
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+  assert.ok(badgeReads > before);
+  assert.equal(badges()[0], "Compute · Parked");
   await press("Requeue workspace");
   assert.deepEqual(badges(), ["Compute", "Compute · Parked"]);
   await act(async () => sidebar.unmount());

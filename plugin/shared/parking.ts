@@ -14,6 +14,7 @@ export type ParkingQuery = z.infer<typeof parkingQuery>;
 export type ParkingChange = z.infer<typeof parkingChange>;
 
 const refusal = z.enum(["gateway_unavailable", "authority_unavailable", "operation_conflict", "revision_changed", "not_eligible"]);
+const availabilityReason = z.enum(["not_enrolled", "no_active_instance"]);
 export const parkingStatus = z.strictObject({
   workspaceId: parkingId,
   revision: z.union([revision, z.literal("unavailable")]),
@@ -25,7 +26,8 @@ export const parkingStatus = z.strictObject({
 }).refine((s) => {
   if (s.canPark && s.state !== "running" || s.canRequeue && s.state !== "parked") return false;
   if ((s.canPark || s.canRequeue) && s.holdReason !== undefined) return false;
-  if (s.state === "held") return s.revision === "unavailable" && refusal.safeParse(s.holdReason).success;
+  if (s.state === "held") return s.revision === "unavailable" && (refusal.safeParse(s.holdReason).success ||
+    !s.operationId && availabilityReason.safeParse(s.holdReason).success);
   if (s.state === "unknown") return s.revision === "unavailable" && !!s.operationId && s.holdReason === "operation_unknown";
   if (s.revision === "unavailable" || s.state !== "running" && !s.operationId) return false;
   switch (s.state) {
@@ -40,7 +42,10 @@ export const parkingStatus = z.strictObject({
 export type ParkingStatus = z.infer<typeof parkingStatus>;
 
 const managementChange = parkingChange.extend({ operationId: z.uuidv4() });
-export const parkingLookup = defineRpc({ name: "parking.status", input: parkingQuery, output: parkingStatus });
+// Existing SDK callers use the original API 2 result vocabulary. This flag
+// selects current observations only and never becomes part of the JSON wire.
+const lookupInput = parkingQuery.extend({ availability: z.literal(true).optional() }).refine(q => !q.availability || !q.operationId);
+export const parkingLookup = defineRpc({ name: "parking.status", input: lookupInput, output: parkingStatus });
 export const parkWorkspace = defineRpc({ name: "parking.park", input: managementChange, output: parkingStatus });
 export const requeueWorkspace = defineRpc({ name: "parking.requeue", input: managementChange, output: parkingStatus });
 
@@ -55,11 +60,12 @@ export function checkReceipt(op: ParkingChange & { action: ParkingAction }, resu
 }
 
 // History never confers authority over the next transition.
-export function readParkingResult(action: ParkingAction | "status", input: ParkingQuery | ParkingChange, value: unknown): ParkingStatus {
+export function readParkingResult(action: ParkingAction | "status", input: ParkingQuery | ParkingChange, value: unknown, availability = false): ParkingStatus {
   const parsed = parkingStatus.safeParse(value);
   if (!parsed.success) throw new Error("Invalid parking response.");
   const s = parsed.data;
   if (s.workspaceId !== input.workspaceId ||
+      availabilityReason.safeParse(s.holdReason).success && (!availability || action !== "status" || input.operationId) ||
       action === "status" && input.operationId && s.state === "held" ||
       input.operationId && (s.operationId !== input.operationId || s.canPark || s.canRequeue) ||
       (s.state === "running" || s.state === "held" || s.state === "unknown") && input.operationId !== s.operationId ||

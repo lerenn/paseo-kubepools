@@ -156,7 +156,7 @@ func (f *manualFixture) status(t *testing.T, id string) parking.Snapshot {
 }
 func (f *manualFixture) apply(t *testing.T, action, id string, s parking.Snapshot) parking.Result {
 	t.Helper()
-	return f.h.parkingResult(t.Context(), "worker", "tools", action, parking.Request{WorkspaceID: f.call.Workspace, OperationID: id, ExpectedRevision: s.Revision})
+	return f.h.parkingResult(t.Context(), "worker", "tools", action, parking.Request{WorkspaceID: f.call.Workspace, OperationID: id, ExpectedRevision: s.Revision}, false)
 }
 
 func (f *manualFixture) park(t *testing.T) {
@@ -197,6 +197,62 @@ func (f *manualFixture) terminate(t *testing.T, p *leadership.WorkspacePod) {
 	stoppedContainers(t, p)
 	if err := f.c.writers.retireCandidate(t.Context(), p); err != nil || f.api.pod != nil {
 		t.Fatalf("retirement %v", err)
+	}
+}
+
+func TestParkingAvailabilityRequiresAnUnboundSession(t *testing.T) {
+	f := newManual(t, parkingPool)
+	q := parking.Request{WorkspaceID: f.call.Workspace}
+	check := func(want string) {
+		t.Helper()
+		if got := f.h.parkingResult(t.Context(), "worker", "tools", "status", q, true); got != q.Held(want) {
+			t.Fatalf("expected %s, got %#v", want, got)
+		}
+	}
+	check("authority_unavailable")
+	if _, err := f.c.Launch(t.Context(), f.call); err != nil {
+		t.Fatal(err)
+	}
+	p := f.api.pod
+	f.api.pod = nil
+	check("authority_unavailable") // disappeared without releasing the binding
+	f.api.pod = p
+	if err := f.api.DeleteWorkspace(t.Context(), p, true); err != nil {
+		t.Fatal(err)
+	}
+	stoppedContainers(t, p)
+	if err := f.c.writers.retireCandidate(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	check("no_active_instance")
+	f.c.writers.draining = func(string) bool { return true }
+	check("authority_unavailable")
+	f.c.writers.draining = nil
+	f.c.touch(f.name, 1)
+	check("authority_unavailable")
+	f.c.touch(f.name, -1)
+	// No Job list grant. Check exact journal pins and the complete Pod list.
+	j := &jobFixture{parkingAPI: f.api, t: t}
+	f.c.jobs, f.c.client = j, j
+	r := parkingRecord{State: "running", Launch: coldLaunch{Sandbox: f.name, Principal: "worker", Pool: "tools",
+		ServiceUID: "service", PodUID: p.Metadata.UID}, Jobs: []jobPin{{Pod: f.name, ParentUID: p.Metadata.UID, Label: "parent", Name: "task"}}}
+	if err := f.c.record(t.Context(), f.name, 0, r); err != nil {
+		t.Fatal(err)
+	}
+	check("authority_unavailable")
+	r.Jobs[0].UID = "task-uid"
+	if err := f.c.record(t.Context(), f.name, 1, r); err != nil {
+		t.Fatal(err)
+	}
+	j.job = &leadership.TemporaryJob{Metadata: leadership.Metadata{Name: "task"}}
+	check("authority_unavailable")
+	j.job = nil
+	j.failList = true
+	check("authority_unavailable")
+	j.failList = false
+	check("no_active_instance")
+	if j.inventories == 0 || j.creates != 0 || j.removes != 0 {
+		t.Fatal("expected only passive evidence")
 	}
 }
 

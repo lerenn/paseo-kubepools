@@ -1,13 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { badgeQueryKey, clearParkedBadge } from "./badge-queries.js";
-import { ParkingControls, parkingLabel, type ParkingRow } from "./parking.js";
-import { useEffect, useState } from "react";
+import { agrees, ParkingControls, parkingLabel, type ParkingRow } from "./parking.js";
+import { useEffect, useRef, useState } from "react";
 import type { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ExternalLink, Icon, Loading, ScrollView, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useRpc, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { controllerCheck, portForwards, prepareSettingsSave, instanceStop, workspaceSetupRetry, workspacesList, type ExecutionPool } from "../shared/contracts.js";
-import { WorktreeSetupCard, launchLabel } from "./worktree-setup.js";
+import { WorktreeSetupCard } from "./worktree-setup.js";
+import { workspaceDisplay } from "./availability.js";
 import {
   isConfigured, needsGatewayMigration, namedConnectionSchema, poolSettings, settingsSchema, standardConnectionId,
   type Configuration, type NamedConnection,
@@ -169,6 +170,44 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
   const [discoveryRun, setDiscoveryRun] = useState(0);
   const revision = settings.status === "ready" ? settings.revision : null;
   const checks = discovery?.revision === revision ? discovery.checks : undefined;
+  const latestList = useRef(0);
+
+  useEffect(() => {
+    const expires = Math.min(...[...parkingRows.values()].map(row => row.current && row.expires || Infinity));
+    if (!Number.isFinite(expires)) return;
+    const timer = setTimeout(() => setParkingRows(previous => new Map([...previous].map(([key, row]) =>
+      [key, row.expires && row.expires <= Date.now() ? { ...row, current: undefined } : row]))), Math.max(0, expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [parkingRows]);
+
+  // A refresh may overlap an explicit action or a settings change. Only
+  // the newest result may update observations. Retain recovery separately.
+  async function refreshRows() {
+    const request = ++latestList.current;
+    try {
+      const { workspaces } = await list({ availability: true });
+      if (request !== latestList.current) return;
+      setRows(workspaces);
+      setParkingRows(previous => {
+        const next = new Map(previous);
+        for (const [key, saved] of previous) {
+          if (!saved.current) continue;
+          const row = workspaces.find(w => JSON.stringify([host.id, w.id]) === key);
+          if (row && saved.current.state !== "held" && agrees(row, saved.current)) continue;
+          next.set(key, { ...saved, current: undefined });
+        }
+        return next;
+      });
+    } catch (error) {
+      if (request !== latestList.current) return;
+      setRows(previous => previous?.map(row => ({
+        ...row, sandbox: "unknown", instanceLookupError: undefined, setup: undefined, checkout: undefined,
+        availability: undefined, noVisiblePods: undefined, inventoryClear: undefined, parked: undefined,
+      })) ?? null);
+      setParkingRows(previous => new Map([...previous].map(([key, saved]) => [key, { ...saved, current: undefined }])));
+      throw error;
+    }
+  }
 
   useEffect(() => {
     if (settings.status !== "ready") return;
@@ -179,9 +218,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
     setSelection(null);
     setConfirmation(null);
     setPortEditor(null);
-    void list({}).then(({ workspaces }) => {
-      if (current) setRows(workspaces);
-    }, () => {
+    void refreshRows().catch(() => {
       if (current) setError("The workspace list could not be read.");
     });
     for (const connection of settings.values.connections.filter(isConfigured)) {
@@ -194,8 +231,8 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
       }
       void check(connection).then(record, () => record(null));
     }
-    return () => { current = false; };
-  }, [revision, discoveryRun]);
+    return () => { current = false; latestList.current++; };
+  }, [host.id, revision, discoveryRun]);
 
   useEffect(() => {
     if (tab !== "workspaces" || !revision || busy) return;
@@ -203,18 +240,12 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
     let timer: ReturnType<typeof setTimeout>;
     const poll = () => {
       timer = setTimeout(() => {
-        void list({}).then(({ workspaces }) => {
-          if (current) setRows(workspaces);
-        }, () => {
-          if (current) setRows((previous) => previous?.map((row) => ({
-            ...row, sandbox: "unknown", instanceLookupError: undefined, setup: undefined, checkout: undefined,
-          })) ?? null);
-        }).finally(() => { if (current) poll(); });
+        void refreshRows().catch(() => {}).finally(() => { if (current) poll(); });
       }, 5_000);
     };
     poll();
     return () => { current = false; clearTimeout(timer); };
-  }, [tab, revision, busy, discoveryRun]);
+  }, [host.id, tab, revision, busy, discoveryRun]);
 
   async function action(fn: () => Promise<void>, workspaceId?: string) {
     setBusy(true);
@@ -396,7 +427,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces"
             headerActions={<Button theme={theme} label="Refresh status" icon="RefreshCw" quiet disabled={busy || settings.status !== "ready"}
-              onPress={() => void action(async () => setRows((await list({})).workspaces))} />}>
+              onPress={() => void action(refreshRows)} />}>
             {workspaceRows?.length === 0 && <Text style={text}>No pool workspaces on this host.</Text>}
             {!available.length && workspaceRows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one pool.</Text> : null}
             {workspaceRows && workspaceRows.length > 0 &&
@@ -413,25 +444,50 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                   const original = row.parking?.pending;
                   const recovered = original && original.operationId !== saved?.receipt?.operationId
                     ? { route: original.route, pending: original, parked: row.parking?.parked } : undefined;
-                  const parking = recovered ?? (saved?.pending || saved?.route === route ? saved :
+                  const parking: ParkingRow | undefined = recovered ?? (saved?.pending || saved?.route === route ? saved :
                     row.parking?.parked ? { route, parked: true } : undefined);
                   const updateParking = (value: ParkingRow) => {
+                    latestList.current++;
                     // A change invalidates the sidebar observation immediately.
                     // Even a completed operation receipt is not a current status.
                     const queryKey = badgeQueryKey(host.id, revision ?? undefined, connection.id);
-                    if (value.pending || (value.current && value.current.state !== "parked")) {
+                    if (value.pending || value.current || value.failed || value.receipt) {
                       clearParkedBadge(cache, queryKey, row.id);
-                    } else if (value.receipt) {
-                      void cache.refetchQueries({ queryKey, type: "active" });
+                      if (!value.pending) void cache.refetchQueries({ queryKey, type: "active" });
                     }
                     // Cache only an unresolved request, never action permissions.
                     if (value.pending) cache.setQueryData(cacheKey, { route: value.route, pending: value.pending, parked: value.parked });
                     else cache.removeQueries({ queryKey: cacheKey, exact: true });
-                    setParkingRows(previous => new Map(previous).set(key, value));
-                    if (!value.pending) setRows(previous => previous?.map(item =>
-                      item.id === row.id ? { ...item, parking: undefined } : item) ?? null);
+                    const conflict = value.current && !agrees(row, value.current);
+                    setParkingRows(previous => new Map(previous).set(key, conflict ? { ...value, current: undefined } : value));
+                    if (value.current || value.failed || value.pending || value.receipt) {
+                      setRows(previous => previous?.map(item => {
+                        if (item.id !== row.id) return item;
+                        if (conflict || value.failed || value.current?.state === "held" && item.availability !== value.current.holdReason) {
+                          const live = ["running", "starting", "stopping", "stuck", "failed"].includes(item.sandbox);
+                          return { ...item, parking: undefined, parked: undefined, inventoryClear: undefined,
+                            availability: conflict ? "conflict" : value.failed ? "transport" : undefined,
+                            sandbox: live && !conflict ? item.sandbox : "unknown", noVisiblePods: conflict ? undefined : item.noVisiblePods };
+                        }
+                        if (value.pending || value.receipt) return {
+                          ...item, parking: undefined, parked: undefined, availability: undefined,
+                          sandbox: value.receipt && value.receipt.state !== "held" ? "unknown" : item.sandbox,
+                          inventoryClear: undefined, noVisiblePods: undefined,
+                        };
+                        return { ...item, parking: undefined };
+                      }) ?? null);
+                    }
                   };
+                  const display = workspaceDisplay(row);
                   const label = parkingLabel(parking);
+                  const recovering = !!(label || parking?.parked || parking?.receipt && parking.receipt.state !== "held" ||
+                    parking?.current?.state === "held" || row.parked || row.parking?.parked);
+                  const protectedRow = recovering || !!row.availability || row.sandbox === "unknown";
+                  // Empty, fully linked inventory permits reviewing an ordinary
+                  // assignment only. Saving still requires checkRoutingChange.
+                  const reviewRoute = !!chosen && !recovering && !row.checkout && (!row.setup || row.setup.state === "done") &&
+                    (row.sandbox === "absent" && !row.availability ||
+                     row.sandbox === "unknown" && row.inventoryClear && row.availability === "not_enrolled");
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;
@@ -440,7 +496,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                   const title = rawTitle.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]*(?:\)|$)/g, "$1");
                   const rowActionLabel = (label: string) => `${label} for ${title}`;
                   const hasInstance = row.sandbox !== "absent";
-                  const phase = launchLabel(row);
+                  const phase = display.phase;
                   const status = label ?? (row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox]);
                   const statusColor = row.sandbox === "stuck" || status.includes("failed") || status.includes("denied")
                     ? theme.colors.statusDanger
@@ -462,12 +518,14 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                             <View style={[workspaceList.dot, { backgroundColor: statusColor }]} />
                             <Text style={[workspaceList.statusText, { color: theme.colors.foreground }]}>{status}</Text>
                           </View>
+                          {!label && !parking?.current && display.explanation &&
+                            <Text style={text}>{display.explanation}</Text>}
                           <Text style={[workspaceList.path, { color: chosen?.privileged ? theme.colors.statusWarning : theme.colors.foregroundMuted }]}>
                             {chosen?.label ?? row.assignedPool ?? "Choose a pool"}
                           </Text>
                         </View>
                         <View style={[workspaceList.wrap, !layout.compact && workspaceList.actions]}>
-                          {!label && !hasInstance && !choosing && (
+                          {reviewRoute && !choosing && (
                             <Button theme={theme} label="Change pool" icon="Layers" quiet
                               accessibilityLabel={rowActionLabel("Change pool")}
                               disabled={busy || !available.length}
@@ -476,7 +534,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                                 choose(row.id, connection.id, chosen?.id);
                               }} />
                           )}
-                          {!label && isConfigured(connection) && !editingPorts && (
+                          {!protectedRow && isConfigured(connection) && !editingPorts && (
                             <Button theme={theme} label="Forward ports" icon="Cable" quiet accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
                               onPress={() => void action(async () => {
                                 const { forwards } = await forward({ workspaceId: row.id });
@@ -484,11 +542,11 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                                 setPortEditor({ workspaceId: row.id, input, forwards });
                               }, row.id)} />
                           )}
-                          {!label && hasInstance && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
+                          {!protectedRow && hasInstance && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
                             <Button theme={theme} label="Stop workspace" icon="Square" quiet accessibilityLabel={rowActionLabel("Stop workspace")} disabled={busy || !isConfigured(connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
                           )}
-                          {!label && !hasInstance && !choosing && !config.requirePool && (
+                          {reviewRoute && !choosing && !config.requirePool && (
                             <Button theme={theme} label="Use local execution" icon="Ban" quiet accessibilityLabel={rowActionLabel("Use local execution")} disabled={busy}
                               onPress={() => void action(() => save({
                                 ...config,
@@ -511,7 +569,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                               accessibilityLabel={rowActionLabel(row.setup.provisioning ? "Retry provisioning" : "Retry setup")} disabled={busy}
                               onPress={() => void action(async () => {
                                 await retrySetup({ workspaceId: row.id });
-                                setRows((await list({})).workspaces);
+                                await refreshRows();
                               }, row.id)} />
                           </View>
                         </View>
@@ -525,7 +583,8 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                             <Text key={podPort} style={text} selectable>{`${host}:${hostPort} on the daemon → pod port ${podPort}`}</Text>
                           ))}
                           <View style={workspaceList.wrap}>
-                            <Button theme={theme} label="Apply forwards" disabled={busy} onPress={() => void action(async () => {
+                            <Button theme={theme} label="Apply forwards" disabled={busy || protectedRow} onPress={() => void action(async () => {
+                              if (protectedRow) return;
                               const input = editingPorts.input.trim();
                               const ports = input ? input.split(",").map((entry) => {
                                 const match = /^([0-9]{1,5})(?::([0-9]{1,5}))?$/.exec(entry.trim());
@@ -539,7 +598,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                           </View>
                         </View>
                       )}
-                      {!label && confirming && (
+                      {!protectedRow && confirming && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
                           <Text style={text}>Stopping removes the workspace pod. Your Paseo workspace stays available. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -554,7 +613,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                                 });
                                 if (editingPorts) setPortEditor(null);
                                 setConfirmation(null);
-                                setRows((await list({})).workspaces);
+                                await refreshRows();
                               }, row.id)} />
                           </View>
                         </View>
@@ -572,9 +631,9 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                             <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setSelection(null)} />
                             <Button theme={theme} label="Save workspace route" primary
                               accessibilityLabel={rowActionLabel("Save workspace route")}
-                              disabled={busy || !selected || hasInstance}
+                              disabled={busy || !selected || !reviewRoute}
                               onPress={() => void action(async () => {
-                                if (!selected) return;
+                                if (!selected || !reviewRoute) return;
                                 await save({ ...config, localWorkspaces: config.localWorkspaces.filter((id) => id !== row.id), workspaces: [
                                   ...config.workspaces.filter((w) => w.id !== row.id),
                                   { id: row.id, connectionId: choosing.connectionId, pool: selected.id, privileged: selected.privileged },

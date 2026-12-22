@@ -13,6 +13,7 @@ test("manual parking sends one validated request after the final local check", a
   const change = { ...query, expectedRevision: "a".repeat(64) };
   const parked = { ...query, state: "parked", revision: "b".repeat(64), canPark: false, canRequeue: false };
   const sent: string[] = [];
+  let availability: string | undefined;
   let statusCode = 200;
   let headers: Record<string, string> = { "x-paseo-sandbox-api": "2", "content-type": "application/json" };
   let body = JSON.stringify(parked);
@@ -20,7 +21,8 @@ test("manual parking sends one validated request after the final local check", a
   let trust = "";
   let loseReply = false;
   t.mock.module("node:https", { namedExports: {
-    request(url: URL, options: { method: string; ca: Buffer }, receive: (r: EventEmitter) => void) {
+    request(url: URL, options: { method: string; ca: Buffer; headers: Record<string, string> }, receive: (r: EventEmitter) => void) {
+      availability = options.headers["x-paseo-parking-availability"];
       sent.push(options.method + " " + url.pathname);
       trust = options.ca.toString();
       const request = new EventEmitter();
@@ -81,6 +83,29 @@ test("manual parking sends one validated request after the final local check", a
   await assert.rejects(parkingRequest(c, "status", query));
   assert.equal((await parkingRequest(c, "status", { workspaceId: "sample" })).canRequeue, true);
   const held = { ...parked, state: "held", revision: "unavailable", holdReason: "authority_unavailable" };
+  const assigned = { ...c, expected: { pool: "tools", privileged: false } };
+  const opted = { ...assigned, availability: true };
+  const current = { workspaceId: query.workspaceId };
+  for (const holdReason of ["not_enrolled", "no_active_instance", "gateway_unavailable", "authority_unavailable"]) {
+    body = JSON.stringify({ ...held, operationId: undefined, holdReason });
+    assert.equal((await parkingRequest(opted, "status", current)).holdReason, holdReason);
+    assert.equal(availability, "1");
+    assert.deepEqual(wire, { ...current, expectedProfile: "tools", expectedPrivileged: false });
+  }
+  for (const holdReason of ["not_enrolled", "no_active_instance"]) {
+    body = JSON.stringify({ ...held, operationId: undefined, holdReason });
+    await assert.rejects(parkingRequest(assigned, "status", current));
+    assert.equal(availability, undefined);
+    await assert.rejects(parkingRequest({ ...c, availability: true }, "status", current));
+    assert.equal(availability, undefined);
+    body = JSON.stringify({ ...held, holdReason });
+    await assert.rejects(parkingRequest(opted, "status", query));
+    assert.equal(availability, undefined);
+    for (const action of ["park", "requeue"] as const) {
+      await assert.rejects(parkingRequest(opted, action, change));
+      assert.equal(availability, undefined);
+    }
+  }
   body = JSON.stringify(held);
   await assert.rejects(parkingRequest(c, "status", query), /Unconfirmed/);
   assert.deepEqual(await parkingRequest(c, "park", change), held);

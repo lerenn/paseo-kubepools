@@ -64,6 +64,11 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
     await settle();
   }
   const both = [paused, { ...running, sandbox: "absent", parked: true } as const];
+  await refresh([{ ...a, label: "Compute", sandbox: "absent", availability: "no_active_instance" },
+    { ...running, sandbox: "unknown", noVisiblePods: true, availability: "gateway_unavailable" }]);
+  assert.deepEqual(rows().map(r => r.label), ["Compute · No active Pod", "Pod · No visible Pods", "Pod · No visible Pods"]);
+  assert.ok(rows().every(r => r.icon === undefined));
+  assert.match(rows()[0].accessibilityLabel, /privileged, No active Pod, Parking requires a running workspace/);
   const changeA = () => act(async () => clearParkedBadge(client, key, "a"));
   await refresh(both);
   assert.equal(rows()[1].icon, "Pause");

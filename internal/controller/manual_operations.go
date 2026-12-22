@@ -16,6 +16,42 @@ type parkingView struct {
 	manifest podManifest
 }
 
+// Under the workspace lock, after resolving both spellings and warm assignments,
+// distinguish an unbound session from a missing target. A running journal entry
+// survives ordinary retirement. It is neither a live Pod nor a Park receipt.
+func (c *Controller) retiredSession(ctx context.Context, principal, pool, name string) bool {
+	if !c.live(ctx, name) || c.replacements.has(name) {
+		return false
+	}
+	if held, err := c.replacements.handoffFor(name); err != nil || held != nil {
+		return false
+	}
+	inode, err := c.store.SessionInode(name, "")
+	if err != nil || inode == 0 {
+		return false
+	}
+	r, n, err := c.parkingRecord(name)
+	if err != nil {
+		return false
+	}
+	if n != 0 {
+		if r.State != "running" || r.Launch.Principal != principal || r.Launch.Pool != pool ||
+			r.Launch.Session != 0 && r.Launch.Session != inode ||
+			!parking.CompletedCycles(r.History) {
+			return false
+		}
+		for _, job := range r.Jobs {
+			if job.Pod != name || job.ParentUID != r.Launch.PodUID || job.Name == "" || job.UID == "" || job.Label == "" {
+				return false
+			}
+		}
+		if !c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
+			return false
+		}
+	}
+	return c.live(ctx, name)
+}
+
 func (l localParking) Lookup(ctx context.Context, principal, name, id string) (parking.Snapshot, error) {
 	unlock, err := l.c.lockWorkspace(ctx, name)
 	if err != nil {

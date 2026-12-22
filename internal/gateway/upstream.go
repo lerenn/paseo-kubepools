@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
+	"github.com/lerenn/paseo-kubepools/internal/parking"
 	"github.com/lerenn/paseo-kubepools/internal/tlsfiles"
 )
 
@@ -54,6 +55,9 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 		return nil, err
 	}
 	req.Header.Set(backendPrincipalHeader, route.Principal)
+	if route.parkingAvailability && method == http.MethodPost && path == "/v1/parking/status" {
+		req.Header.Set(parking.AvailabilityHeader, "1")
+	}
 	if route.parkingTarget != "" && method == http.MethodPut && path == "/v1/sandboxes/"+route.parkingTarget {
 		req.Header.Set("X-Paseo-Parking-Target", route.parkingTarget)
 	}
