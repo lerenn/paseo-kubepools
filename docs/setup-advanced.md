@@ -801,7 +801,7 @@ the measured p90.
 
 <a name="warm-pods"></a><a name="prepared-checkouts"></a>
 
-Every pool, Standard or Docker, uses one lifecycle:
+By default, pools use the following lifecycle.
 
 1. **Prepare.** In **New workspace**, choosing a registered Git project and base branch tells the daemon its target, together with the selected **Execution**. The plugin creates a detached checkout at its final path, `<PASEO_HOME>/worktrees/<project hash>/<id>`, which is the layout Paseo uses for its own worktrees. It does not run repository hooks. The checkout's Git metadata is parked under `<repository>/.git/paseo-sandbox-reserved/<id>`, so `git worktree list` and Paseo do not show it while it is reserved.
 2. **Warm pod.** For each controller pool with `warmPoolCount: N`, the plugin keeps N reserved checkouts and publishes their mount plans to the controller. Each pod mounts the worktree, the repository's Git metadata and read-only source checkout, and the linked submodule Git metadata used by a cold launch. Repositories with gitlinks in an authorized warm pool are prepared automatically. The plugin checks the base against origin's default branch or the repository's existing daemon-side base policy, verifies every recorded gitlink, and uses Git to initialize missing submodule repositories. It accepts HTTPS and Git SSH URLs on the parent origin's host and port, including relative URLs that Git resolves there. Unsafe URLs, mismatched Git configuration or checkout data, or an unreachable origin fall back to a normal cold checkout. Repositories without gitlinks do not need an origin for warming. Configured setup commands and Paseo workspace scripts keep their normal post-claim timing. Warm pods carry the labels `paseo.dev/pool=<pool>` and `paseo.dev/reservation=<id>`. The controller must report Ready before the checkout is eligible for a warm claim, and it checks readiness and the exact mount plan again at assignment.
@@ -819,6 +819,54 @@ Register projects by their real path; a symlinked path gets no prepared checkout
 
 The background fetch also pins each remote's URL as first seen (`fetch-urls.json`). It refuses to fetch when that URL changes or the repository rewrites URLs with `url.*`. These checks are defence in depth: the read-only mount of `.git` in workspaces is the primary protection.
 5. **Fallback.** If there is no reserved checkout, or a check fails, Paseo checks out normally. If the in-place update fails, the reservation and its warm pod are kept for the next workspace. If the claimed checkout has no warm pod for the selected pool, the workspace starts cold with the same exact mounts. Checkouts of existing branches and change requests always use Paseo's normal path.
+
+**Persistent checkouts without standby Pods.** To keep one fully populated checkout per
+pool, add `warmTargets` to the host plugin settings. This example uses a registered
+Git project on two pools of an existing Gateway connection. Replace the IDs and
+remote-tracking ref with your own. Each target must match a daemon-side
+`worktreeSetup` entry for the repository and pool.
+
+```json
+{
+  "warmTargets": [
+    { "mode": "files-only", "projectId": "prj_example", "connectionId": "demo", "pool": "build", "ref": "refs/remotes/origin/main" },
+    { "mode": "files-only", "projectId": "prj_example", "connectionId": "demo", "pool": "test", "ref": "refs/remotes/origin/main" }
+  ]
+}
+```
+
+- Before enabling a target, set the controller pool's `warmPoolCount` to zero,
+  omit `warmPoolSizing`, and verify both discovery and the absence of standbys.
+  Changing the count can change the execution revision. First establish compatibility
+  with every assigned or parked workspace and any retained session or recovery
+  state. Leave the existing configuration in place if compatibility is uncertain.
+- Each connection and pool can have one target, up to 20 targets per host.
+  Use one daemon owner. Preparation resumes once a Paseo callback supplies the
+  project directory API after startup. The target stays configured without recent
+  use. The base ref must already resolve in the registered checkout. Fetch it
+  through your normal authorized workflow first. The daemon checks the current
+  project, grant, setup rule, origin and [submodule destinations](warm-submodule-endpoints.md). An unavailable directory or Gateway suspends preparation.
+- For a branch-off request, the daemon matches the project, pool, privilege, base
+  and exact branch and slug. Ambiguous or canceled requests cannot claim a spare.
+  It checks the reserved files and recursive gitlinks again
+  before creating the branch in place. A miss takes the normal checkout path.
+  Configured setup still runs after checkout. The assigned workspace follows its
+  normal launch process. The daemon replenishes the spare in the background,
+  one preparation at a time. Allow disk and inode space for the new copy.
+- A reservation event with `mode: files-only` and outcome `ready` means the
+  files are prepared. These checkouts have no Pod lease or warm Pod inventory
+  entry. They do not start a workspace or change its parking status. If the
+  daemon reports `submodule-destination-unapproved`, review the destination
+  policy above. Cached modules require the same approval.
+- To disable a target, remove its entry while this plugin version is running.
+  Allow cleanup to finish. Inspect retained checkouts separately. An uncertain
+  checkout and its journal stay in place and block refill for that pool.
+  If the inventory cannot be read, the daemon pauses reconciliation and retries
+  the scan before assuming a slot is free. Let shutdown finish before a
+  downgrade, finish in-flight claims and stop the newer publisher. Keep Pod
+  counts at zero with automatic sizing disabled through rollback. Older plugins
+  ignore the separate `files-` records but can resume publishing ordinary warm
+  reservations if the controller allows them.
 
 **How the pool picks a project and base.** Each New workspace draft and each created workspace records its (project, base branch) as the most recent target for its Execution pool. A pool with `warmPoolCount: N` assigns its N slots round-robin to its N most recently used targets. A target expires after 7 days without use. After a claim, the pool prepares a replacement for the same target. A draft whose target has no reserved checkout yet also gets one unbound checkout for 10 minutes, so Local and cold launches still skip the Git checkout. The draft's Execution decides which reserved checkout a new workspace claims first.
 

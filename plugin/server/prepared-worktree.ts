@@ -1,4 +1,5 @@
-import { lifecycle, type AdoptionStep } from "./lifecycle-log.js";
+import { lifecycle, type AdoptionStep, type PreparationStep } from "./lifecycle-log.js";
+import type { WorktreeSetupEntry } from "./worktree-setup.js";
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -6,7 +7,11 @@ import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 import { knowRepository, runSafeGit } from "./safe-git.js";
 import { prepareGitProtection } from "./git.js";
 import { UnsupportedCheckoutConversion, verifiedGitlinks, verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
-import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, prunePreparedSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
+import {
+  checkPreparedChildren, checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules,
+  prunePreparedSubmodules, removePreparedSubmodules, UnapprovedSubmoduleDestination,
+  warmSubmodulePolicy, type PreparedSubmodule, type WarmSubmodulePolicy,
+} from "./warm-checkout.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -19,6 +24,9 @@ import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, 
 // and runs native setup. Any failed check falls back to Paseo's normal checkout.
 
 const id = /^[0-9a-f]{32}$/;
+// Older versions only load, sweep or publish bare hex IDs. Keep this namespace
+// distinct for the record, parked admin directory and final worktree path.
+const filesId = /^files-[0-9a-f]{32}$/;
 const parkDirectory = "paseo-sandbox-reserved";
 // Ignored output a project setup script regenerates; anything else (such as .env) may be user data.
 const disposable = /^(?:[^/]+\/)*(?:node_modules|\.venv|venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.cache|dist|build|target|coverage)(?:\/|$)/;
@@ -35,6 +43,8 @@ export type Reservation = {
   commit: string;
   path: string;
   pool: PoolKey | null;
+  // Binding to the project, Gateway and grant for files-only inventory. Never a Pod lease.
+  files?: string;
   phase: Phase;
   created: number;
   claimedAt?: number;
@@ -157,8 +167,9 @@ export function createReservationStore(worktreesBase: string, options: {
   async function save(r: Reservation) {
     await mkdir(recordsDirectory, { recursive: true, mode: 0o700 });
     const file = join(recordsDirectory, `${r.id}.json`);
-    await writeFile(file + ".tmp", JSON.stringify(r), { mode: 0o600 });
-    await rename(file + ".tmp", file);
+    const tmp = r.files ? file + "." + randomBytes(8).toString("hex") + ".tmp" : file + ".tmp";
+    await writeFile(tmp, JSON.stringify(r), { mode: 0o600, flag: r.files ? "wx" : "w" });
+    await rename(tmp, file);
   }
 
   async function drop(r: Reservation) {
@@ -188,10 +199,31 @@ export function createReservationStore(worktreesBase: string, options: {
         ...(r.submodules ? ["--ignore-submodules=all"] : [])) === "";
   }
 
+  // Check both directions before moving metadata. A parked admin directory has the
+  // same depth as its registered location, so its relative commondir still resolves.
+  async function filesOwned(r: Reservation, dir: string) {
+    if (!await owned(r) || await realpath(dir) !== dir || r.commonDir !== join(r.repo, ".git")) return false;
+    for (const path of [join(r.path, ".git"), ...["gitdir", "commondir", "HEAD"].map(name => join(dir, name))]) {
+      const file = await lstat(path);
+      if (!file.isFile() || file.nlink !== 1) return false;
+    }
+    const common = (await readFile(join(dir, "commondir"), "utf8")).trim();
+    return common === "../.." && (await readFile(join(dir, "gitdir"), "utf8")).trim() === join(r.path, ".git");
+  }
+
   async function parkedOwned(r: Reservation) {
     if (await realpath(r.path).catch(() => undefined) !== r.path || await exists(admin(r))) return false;
+    if (r.files) return filesOwned(r, parked(r)).catch(() => false);
     const pointer = await readFile(join(parked(r), "gitdir"), "utf8").catch(() => "");
     return pointer.trim() === join(r.path, ".git") && await owned(r);
+  }
+
+  // Only one claimant (or cleaner) can win the rename, even with a second
+  // reader of a pre-handoff record. Never take over an already open checkout.
+  async function takeParked(r: Reservation) {
+    if (!await parkedOwned(r)) return false;
+    await mkdir(join(r.commonDir, "worktrees"), { recursive: true });
+    return rename(parked(r), admin(r)).then(() => true, () => false);
   }
 
   async function unpark(r: Reservation) {
@@ -233,8 +265,16 @@ export function createReservationStore(worktreesBase: string, options: {
 
   // Keeps a reserved checkout on the current commit of its base without touching its warm pod.
   // The checkout stays parked throughout, so Paseo never sees it as an existing worktree.
-  async function refresh(r: Reservation, surge: boolean) {
+  async function refresh(r: Reservation, surge: boolean, entry?: WorktreeSetupEntry) {
     if (r.phase !== "ready") return;
+    if (r.files) {
+      // Replace a moved base while detached. Never move an assigned branch asynchronously.
+      if (!entry || !await parkedOwned(r)) return;
+      // Use this pass's authorized entry. Claims always perform fresh discovery.
+      const current = await resolveCommit(r.repo, r.ref).catch(() => undefined);
+      if (current !== r.commit || (await warmSubmodulePolicy(entry, r))?.key !== r.setupKey) return retire(r);
+      return "files-current" as const;
+    }
     if (surge && !await (async () => await parkedOwned(r) && await untouched(r, true))().catch(() => false)) {
       return retire(r);
     }
@@ -350,13 +390,71 @@ export function createReservationStore(worktreesBase: string, options: {
   }
 
   async function publishPrepared(r: Reservation, since: number) {
-    if (r.checkpoint && !await catchUpWarmBase(r)) return;
+    if (r.files) {
+      if (!r.setupKey || !r.submodules || !await parkedOwned(r) || !await currentWarmSetup(r)) {
+        throw new Error("The files-only checkout is no longer eligible.");
+      }
+      await checkWarmSubmoduleOrigins(r, r.submodules);
+    } else if (r.checkpoint && !await catchUpWarmBase(r)) return;
     r.phase = "ready";
     delete r.checkpoint;
     delete r.checkpointPolicy;
     await save(r);
-    lifecycle("reservation", "ready", { reservationId: r.id }, { since });
+    lifecycle("reservation", "ready", { reservationId: r.id,
+      ...(r.files && { connectionId: r.pool?.connectionId, profile: r.pool?.profile }) }, { since });
     return { ...r };
+  }
+
+  // Git status can hide modified files (e.g. skip-worktree). Use the same byte,
+  // mode and recursive gitlink proofs for adoption, recovery and removal.
+  async function verifyFilesRoot(r: Reservation) {
+    if (!r.setupKey || !Array.isArray(r.submodules) || await exists(parked(r)) ||
+        !await filesOwned(r, admin(r)) || (await readFile(join(admin(r), "HEAD"), "utf8")).trim() !== r.commit) {
+      throw new Error("Unverified checkout ownership or detached base.");
+    }
+    await prepareGitProtection({ root: r.path, commonDir: r.commonDir, layout: "linked", admin: r.id });
+    const checked = await verifyCheckout({ worktree: r.path, commit: r.commit, commonDir: r.commonDir, noPrograms: true });
+    checkPreparedChildren(r.submodules, r.path, undefined, checked.gitlinks);
+  }
+
+  async function verifyFilesCheckout(r: Reservation) {
+    await verifyFilesRoot(r);
+    await checkPreparedSubmodules(r, r.submodules!, true, { parallel: true, verifyFiles: true });
+    if (!await untouched(r) || !await filesOwned(r, admin(r))) throw new Error("The checkout changed.");
+  }
+
+  async function retain(r: Reservation) {
+    r.phase = "retained";
+    await save(r).catch(() => undefined);
+    lifecycle("cleanup", "retained", { reservationId: r.id });
+  }
+
+  // With the sole publisher quiesced on restart, either side of the admin
+  // rename is recoverable. Older receipts can still say ready after the move.
+  async function recoverFiles(r: Reservation, startup = false) {
+    try {
+      if (await exists(parked(r))) {
+        if (!await parkedOwned(r)) return retain(r);
+        if (r.phase === "ready") return;
+      } else {
+        if (!await filesOwned(r, admin(r))) return retain(r);
+        if (await git(r.path, "symbolic-ref", "-q", "HEAD").catch(() => "")) {
+          r.phase = "claimed";
+          r.claimedAt = Date.now();
+          await save(r);
+          return;
+        }
+        // A persisted claim may have been interrupted during verification.
+        // On startup replace a proven clean detached copy through normal refill.
+        if (startup && r.phase === "claiming") return retire(r);
+        await verifyFilesCheckout(r);
+        await rename(admin(r), parked(r));
+      }
+      r.phase = "ready";
+      await save(r);
+    } catch {
+      await retain(r);
+    }
   }
 
   // Removes an unclaimed checkout only while it is still exactly what was prepared.
@@ -364,12 +462,24 @@ export function createReservationStore(worktreesBase: string, options: {
     // A claimed record is kept while its workspace still waits on, or failed, its base update.
     if (r.phase === "claimed") return r.pending ? undefined : drop(r);
     // One retirement at a time, and claims skip a reservation being retired.
-    if (r.phase === "retiring") return;
+    if (r.phase === "retiring" || (r.files && r.phase === "retained")) return;
+    const preparing = r.phase === "preparing";
+    if (r.files && r.phase === "ready" && !await takeParked(r)) {
+      // Another owner may already have claimed it. Leave their journal intact.
+      r.phase = "retained";
+      return;
+    }
     r.phase = "retiring";
     const since = performance.now();
     readyUntil.delete(r.id);
     try {
       if (!await exists(r.path)) {
+        if (r.files) {
+          // A failure before worktree add leaves only our intent. Never prune
+          // an orphaned admin directory on the strength of a missing path.
+          if (preparing && !await exists(parked(r)) && !await exists(admin(r))) return drop(r);
+          return retain(r);
+        }
         await rm(parked(r), { recursive: true, force: true });
         // Remove only this reservation's own metadata, never a repository-wide prune.
         const pointer = await readFile(join(admin(r), "gitdir"), "utf8").catch(() => "");
@@ -378,10 +488,12 @@ export function createReservationStore(worktreesBase: string, options: {
         lifecycle("cleanup", "removed", { reservationId: r.id }, { since });
         return;
       }
+      if (r.files && await exists(parked(r)) && !await takeParked(r)) return retain(r);
       if (await owned(r) && await unpark(r) && await untouched(r)) {
+        if (r.files) await verifyFilesCheckout(r);
         if (r.submodules?.length) {
           if (!r.setupKey) throw new Error("The submodule preparation did not finish.");
-          await checkPreparedSubmodules(r, r.submodules);
+          if (!r.files) await checkPreparedSubmodules(r, r.submodules);
           await removePreparedSubmodules(r, r.submodules);
         }
         await runSafeGit(r.repo, ["worktree", "remove", ...(r.submodules?.length ? ["--force"] : []), r.path],
@@ -393,9 +505,7 @@ export function createReservationStore(worktreesBase: string, options: {
     } catch {
       // Keep anything whose state is uncertain.
     }
-    lifecycle("cleanup", "retained", { reservationId: r.id }, { since });
-    r.phase = "retained";
-    await save(r).catch(() => undefined);
+    await retain(r);
   }
 
   // Parked admin directories without a record (a crash before the record was saved, or a lost record):
@@ -588,7 +698,8 @@ export function createReservationStore(worktreesBase: string, options: {
     r: Reservation, request: PluginWorktreeCreateInput & { kind: "branch-off" }, prefer?: PoolKey | null, signal?: AbortSignal,
   ) {
     signal?.throwIfAborted();
-    if (r.phase !== "ready") return;
+    if (r.phase !== "ready" || !reservations.has(r.id)) return;
+    if (r.files && (!r.setupKey || !r.submodules || !options.warmSetup || !await parkedOwned(r))) return;
     if (r.pool && options.warmSetup) {
       const policyMatches = await measureAdoption(r.id, "policy", async () => {
         if (!await currentWarmSetup(r)) throw new Error("The verified warm setup changed.");
@@ -599,18 +710,26 @@ export function createReservationStore(worktreesBase: string, options: {
         readyUntil.delete(r.id);
         return;
       }
-      if (JSON.stringify(r.pool) !== JSON.stringify(prefer) || (readyUntil.get(r.id) ?? 0) <= Date.now()) return;
+      if (JSON.stringify(r.pool) !== JSON.stringify(prefer) || (!r.files && (readyUntil.get(r.id) ?? 0) <= Date.now())) return;
     }
     const now = Date.now();
     const holdUntil = r.pool && JSON.stringify(r.pool) === JSON.stringify(prefer) &&
       (readyUntil.get(r.id) ?? 0) > now ? now + claimHoldMs : undefined;
     readyUntil.delete(r.id);
+    if (r.files && !await parkedOwned(r)) return;
     r.phase = "claiming";
     r.claimHoldUntil = holdUntil;
     let verified = false;
+    let opened = false;
     try {
       await measureAdoption(r.id, "root-checkout", async () => {
+        // The journal must describe the handoff before Git can see the worktree.
         await save(r);
+        if (r.files) {
+          opened = await takeParked(r);
+          if (!opened) throw new Error("Reservation no longer parked.");
+          await verifyFilesRoot(r);
+        }
         if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
       });
       const modules = r.submodules;
@@ -620,6 +739,7 @@ export function createReservationStore(worktreesBase: string, options: {
         const holdSignal = remaining === undefined ? undefined : AbortSignal.timeout(remaining);
         const verification = {
           parallel: true,
+          verifyFiles: Boolean(r.files),
           signal: signal && holdSignal ? AbortSignal.any([signal, holdSignal]) : signal ?? holdSignal,
         };
         await measureAdoption(r.id, "submodule-checkouts", () => checkPreparedSubmodules(r, modules, true, verification));
@@ -628,10 +748,12 @@ export function createReservationStore(worktreesBase: string, options: {
       verified = true;
       signal?.throwIfAborted();
       const parallel = await measureAdoption(r.id, "base", async () => {
+        // Recheck the live grant, settings and trust after potentially slow module checks.
+        if (r.files && !await currentWarmSetup(r)) throw new Error("The files-only policy changed.");
         // Paseo fetches the base just before creating the worktree.
         const target = await resolveCommit(r.repo, r.ref);
         if (r.pool && target !== r.commit && (r.setupKey || await options.warmSetup?.({ ...r, commit: target }))) {
-          verified = false;
+          if (!r.files) verified = false;
           throw new Error("The verified warm base changed.");
         }
         const moveInBackground = target !== r.commit && options.parallel !== false && await configUnchanged(r, target);
@@ -666,6 +788,13 @@ export function createReservationStore(worktreesBase: string, options: {
       return { type: "created" as const, path: r.path };
     } catch {
       delete r.claimHoldUntil;
+      if (r.files) {
+        // A refusal never authorizes removal. Don't write through a lost rename.
+        if (!opened) r.phase = "ready";
+        else if (verified || signal?.aborted) await recoverFiles(r);
+        else await retain(r);
+        return "fallback" as const;
+      }
       if (verified && (holdUntil === undefined || holdUntil > Date.now())) {
         // Keep the reservation (and its warm pod) when it is still untouched; Paseo checks out normally.
         try {
@@ -679,42 +808,87 @@ export function createReservationStore(worktreesBase: string, options: {
           // Fall through to retirement, which keeps anything that changed.
         }
       }
+      // We still own the open checkout. Retirement checks detached HEAD and cleanliness.
       r.phase = "ready";
       await retire(r);
     }
+  }
+
+  // A file receipt may be the only evidence of a retained checkout. Scan
+  // the complete namespace before recovering even the first detached spare.
+  // An unreadable binding blocks all file slots until a later complete scan.
+  let inventoryPending: "all" | "files" | undefined;
+  async function inventory(signal?: AbortSignal) {
+    const ordinary: Reservation[] = [];
+    let files: Reservation[] | undefined = [];
+    // Ensure an empty first start is distinguishable from a failed listing.
+    await mkdir(recordsDirectory, { recursive: true, mode: 0o700 });
+    for (const name of await readdir(recordsDirectory)) {
+      if (signal?.aborted) return;
+      const key = name.slice(0, -5);
+      const file = filesId.test(key);
+      if (!name.endsWith(".json") || !(file ? files : inventoryPending === "all" && id.test(key))) continue;
+      try {
+        const r = JSON.parse(await readFile(join(recordsDirectory, name), "utf8")) as Reservation;
+        if (r.id !== key || r.path !== join(worktreesBase, projectHash(dirname(r.commonDir)), key)) {
+          if (file) files = undefined;
+          continue;
+        }
+        if (!file) {
+          if (r.files === undefined) ordinary.push(r);
+          continue;
+        }
+        if (!r.pool?.connectionId || !r.pool.profile || !/^[0-9a-f]{64}$/.test(r.files ?? "") ||
+            r.commonDir !== join(r.repo, ".git") || r.pending || r.phase === "refreshing") {
+          files = undefined;
+          continue;
+        }
+        if ((r.phase === "ready" || r.checkpoint) && (!r.setupKey || !Array.isArray(r.submodules))) r.phase = "retained";
+        files?.push(r);
+      } catch {
+        if (file) files = undefined;
+        else return;
+      }
+    }
+    return { records: files ? ordinary.concat(files) : ordinary, complete: !!files };
   }
 
   return {
     list: () => [...reservations.values()].map((r) => ({ ...r })),
 
     setPodReady(id: string, ready: boolean) {
-      if (ready && reservations.get(id)?.phase === "ready") readyUntil.set(id, Date.now() + readyLeaseMs);
+      if (ready && !filesId.test(id) && reservations.get(id)?.phase === "ready") readyUntil.set(id, Date.now() + readyLeaseMs);
       else readyUntil.delete(id);
     },
 
-    refresh: (reservationId: string, surge = false) => {
+    refresh: (reservationId: string, surge = false, entry?: WorktreeSetupEntry) => {
       const r = reservations.get(reservationId);
       // A claim owns the checkout until verification finishes. Keep the planner
       // free to publish the existing standby instead of waiting behind that claim.
-      return r && !locks.has(r.id) ? locked(r.id, () => refresh(r, surge)) : Promise.resolve();
+      return r && !locks.has(r.id) ? locked(r.id, () => refresh(r, surge, entry)) : Promise.resolve();
     },
 
     sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoots: readonly string[]) =>
       sweepLegacy(repo, workspaceDirectories, stateRoots),
 
-    load() {
+    needsRecovery: () => inventoryPending,
+    load(signal?: AbortSignal) {
+      inventoryPending ??= "all";
       loading = (async () => {
-      const names = await readdir(recordsDirectory).catch(() => [] as string[]);
-      for (const name of names) {
-        if (!name.endsWith(".json") || !id.test(name.slice(0, -5))) continue;
+      const snapshot = await inventory(signal).catch(() => undefined);
+      if (!snapshot || signal?.aborted) return;
+      for (const r of snapshot.records) {
+        if (signal?.aborted) return;
         try {
-          const r = JSON.parse(await readFile(join(recordsDirectory, name), "utf8")) as Reservation;
-          if (r.id !== name.slice(0, -5) || r.path !== join(worktreesBase, projectHash(dirname(r.commonDir)), r.id)) continue;
           delete r.claimHoldUntil;
           reservations.set(r.id, r);
           if (r.commonDir === join(r.repo, ".git")) {
             knowRepository(r.repo, r.commonDir);
             knowRepository(r.path, r.commonDir);
+          }
+          if (r.files && (r.phase === "ready" || r.phase === "claiming")) {
+            await recoverFiles(r, true);
+            continue;
           }
           if (r.phase === "preparing" && !r.checkpoint) await retire(r);
           // A refresh interrupted by a crash: keep the checkout if it is on either commit, untouched.
@@ -743,6 +917,10 @@ export function createReservationStore(worktreesBase: string, options: {
           // Leave unreadable records and their checkouts alone.
         }
       }
+      if (signal?.aborted) return;
+      const firstPass = inventoryPending === "all";
+      inventoryPending = snapshot.complete ? undefined : "files";
+      if (!firstPass) return;
       for (const [commonDir, repo] of new Map([...reservations.values()].map((r) => [r.commonDir, r.repo]))) {
         await sweepOrphans(commonDir, repo);
       }
@@ -765,6 +943,7 @@ export function createReservationStore(worktreesBase: string, options: {
         if (await Promise.race([loading.then(() => "loaded" as const), expired]) === "timeout") {
           throw new CheckoutWaitTimeout("KubePools is still loading prepared workspaces. Retry in a moment.");
         }
+        if (inventoryPending === "all") throw new WorkspaceNotReady("Could not read the checkout inventory. Retry in a moment.");
         const paths = await pathsOf(cwd);
         const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending && contains(entry, paths));
         if (!r) return;
@@ -811,6 +990,7 @@ export function createReservationStore(worktreesBase: string, options: {
     // worktree setup waits for it, since it must run on the final checkout.
     async whenMoved(cwd: string) {
       await loading;
+      if (inventoryPending === "all") throw new WorkspaceNotReady("Could not read the checkout inventory. Retry in a moment.");
       const paths = await pathsOf(cwd);
       const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending && contains(entry, paths));
       if (!r) return;
@@ -849,7 +1029,12 @@ export function createReservationStore(worktreesBase: string, options: {
     },
 
 
-    async prepare(projectId: string, repo: string, ref: string, pool: PoolKey | null) {
+    async prepare(projectId: string, repo: string, ref: string, pool: PoolKey | null, files?: string) {
+      if (inventoryPending) await loading;
+      if (inventoryPending === "all") return;
+      if (files) {
+        if (inventoryPending || !pool || !/^[0-9a-f]{64}$/.test(files)) return;
+      }
       if (await realpath(repo) !== repo) {
         console.error(`KubePools does not prepare checkouts for ${repo}: register the project by its real path (${await realpath(repo).catch(() => "unresolved")}).`);
         return;
@@ -863,7 +1048,7 @@ export function createReservationStore(worktreesBase: string, options: {
       const qualified = await qualifyBaseRef(repo, ref);
       if (!qualified) return;
       const checkpoint = [...reservations.values()].find((r) => r.repo === repo && r.ref === qualified &&
-        r.phase === "preparing" && r.checkpoint && r.pool?.profile === pool?.profile &&
+        r.files === files && r.projectId === projectId && r.phase === "preparing" && r.checkpoint && r.pool?.profile === pool?.profile &&
         r.pool?.connectionId === pool?.connectionId && !preparingIDs.has(r.id));
       if (checkpoint) {
         preparingIDs.add(checkpoint.id);
@@ -890,9 +1075,12 @@ export function createReservationStore(worktreesBase: string, options: {
       const projectDirectory = join(worktreesBase, projectHash(dirname(commonDir)));
       await mkdir(projectDirectory, { recursive: true, mode: 0o700 });
       if (await realpath(projectDirectory) !== projectDirectory) return;
-      const reservationId = randomBytes(16).toString("hex");
+      // Compare and reserve without an await in between, including concurrent refill requests.
+      if (files && [...reservations.values()].some(r => r.files && r.phase !== "claimed" &&
+          r.pool?.connectionId === pool?.connectionId && r.pool?.profile === pool?.profile)) return;
+      const reservationId = (files ? "files-" : "") + randomBytes(16).toString("hex");
       const r: Reservation = {
-        id: reservationId, projectId, repo, commonDir, ref: qualified, commit, pool,
+        id: reservationId, projectId, repo, commonDir, ref: qualified, commit, pool, ...(files && { files }),
         path: join(projectDirectory, reservationId), phase: "preparing", created: Date.now(),
       };
       const since = performance.now();
@@ -900,38 +1088,50 @@ export function createReservationStore(worktreesBase: string, options: {
       reservations.set(r.id, r);
       preparingIDs.add(r.id);
       knowRepository(r.path, commonDir);
+      let step: PreparationStep = "policy";
       try {
         const setup = pool ? await options.warmSetup?.(r) : undefined;
+        if (files && !setup) throw new Error("Files-only preparation requires a verified setup.");
+        step = "record";
         await save(r);
         if (setup) {
           r.setupKey = setup.key;
+          step = "origin";
           await (options.verifyOrigin ?? verifyBaseOnOrigin)({ sourceCheckout: repo, commit,
             expectedOrigin: setup.origin, branches: setup.baseBranches });
+          step = "source-git";
+          await prepareGitProtection({ root: repo, commonDir, layout: "standalone" });
         }
-        if (setup) await prepareGitProtection({ root: repo, commonDir, layout: "standalone" });
+        step = "worktree";
         await runSafeGit(repo, ["worktree", "add", "--detach", "--quiet", r.path, commit], { timeoutMs: 10 * 60_000, noPrograms: Boolean(setup) });
         if (!await owned(r)) throw new Error("Git chose another admin directory.");
         let gitlinks: Awaited<ReturnType<typeof verifyCheckout>>["gitlinks"] = [];
         if (setup) {
+          step = "root-checkout";
           await prepareGitProtection({ root: r.path, commonDir, layout: "linked", admin: r.id });
           ({ gitlinks } = await verifyCheckout({ worktree: r.path, commit, commonDir, noPrograms: true }));
         }
+        step = "park-metadata";
         await mkdir(join(commonDir, parkDirectory), { recursive: true, mode: 0o700 });
         await rename(admin(r), parked(r));
         if (setup) {
+          step = "submodules";
           r.submodules = [];
           await prepareSubmodules(r, setup, gitlinks, r.submodules);
+          step = "checkpoint";
           r.checkpoint = true;
           r.checkpointPolicy = { commit, key: setup.key };
           await save(r);
         }
+        step = "publish";
         return await publishPrepared(r, since);
       } catch (error) {
         const identity = { reservationId, connectionId: pool?.connectionId, profile: pool?.profile };
         if (error instanceof UnsupportedCheckoutConversion) {
-          lifecycle("reservation", "ineligible", identity, { since, reason: "checkout-conversion" });
+          lifecycle("reservation", "ineligible", identity, { since, step, reason: "checkout-conversion" });
         } else {
-          lifecycle("reservation", "failed", identity, { since });
+          lifecycle("reservation", "failed", identity, { since, step,
+            reason: error instanceof UnapprovedSubmoduleDestination ? "submodule-destination-unapproved" : "other" });
         }
         await retire(r);
       } finally {
@@ -940,9 +1140,10 @@ export function createReservationStore(worktreesBase: string, options: {
     },
 
     // Worktree manager create: adopt a reserved checkout for this project and base in place.
-    async claim(request: PluginWorktreeCreateInput, prefer?: PoolKey | null, signal?: AbortSignal) {
+    async claim(request: PluginWorktreeCreateInput, prefer?: PoolKey | null, signal?: AbortSignal, files?: string) {
+      await loading;
       signal?.throwIfAborted();
-      if (request.kind !== "branch-off" || request.untrusted || request.startPoint) return;
+      if (inventoryPending === "all" || files && inventoryPending || request.kind !== "branch-off" || request.untrusted || request.startPoint) return;
       // An invalid or existing branch is Paseo's to report; leave the reservations untouched.
       try {
         await git(request.sourceCheckout, "check-ref-format", "--branch", request.branch);
@@ -952,10 +1153,11 @@ export function createReservationStore(worktreesBase: string, options: {
       if (await git(request.sourceCheckout, "show-ref", "--verify", "--quiet", `refs/heads/${request.branch}`)
         .then(() => true, () => false)) return;
       const candidates = [...reservations.values()].filter((r) =>
+        r.files === files && (!files || r.repo === request.repoRoot) &&
         (r.phase === "ready" || r.phase === "refreshing") && r.repo === request.sourceCheckout && r.ref === request.baseRef);
       const rank = (r: Reservation) => prefer === undefined ? 0 :
         JSON.stringify(r.pool) === JSON.stringify(prefer) ? 0 : r.pool === null ? 1 : 2;
-      candidates.sort((a, b) => rank(a) - rank(b) || a.created - b.created);
+      candidates.sort((a, b) => Number(!!b.files) - Number(!!a.files) || rank(a) - rank(b) || a.created - b.created);
       const since = performance.now();
       for (const candidate of candidates) {
         const queuedAt = performance.now();
@@ -979,6 +1181,7 @@ export function createReservationStore(worktreesBase: string, options: {
     },
 
     retire: async (reservationId: string) => {
+      if (inventoryPending === "all" || inventoryPending && filesId.test(reservationId)) return;
       const r = reservations.get(reservationId);
       if (r) await locked(r.id, async () => {
         if (!preparingIDs.has(r.id) && r.phase !== "claiming") await retire(r);

@@ -21,6 +21,7 @@ import { InstanceRepositoryPending, wrapFor, type LaunchInput } from "./server/h
 import { executionChoice, executionKey, executionPools, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
 import { listPods } from "./server/pods.js";
+import { createFileClaims, createFileTargets, registeredProject } from "./server/files-only.js";
 import { createWarmPlanner } from "./server/warm-pool.js";
 import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
 import { warmSubmodulePolicy } from "./server/warm-checkout.js";
@@ -46,8 +47,15 @@ export default function contribute(server: PluginServerContext) {
   // Programs a repository legitimately configures (git-crypt, LFS…) are trusted as first seen.
   configureSafeGit({ trustFile: trustFileName(paseoHome) });
   const worktreesBase = join(paseoHome, "worktrees");
+  // Paseo supplies its project directory API on callbacks, not at contribution time.
+  let projects: PaseoApi["projects"] | undefined;
+  const fileClaims = createFileClaims();
+  const fileTargets = createFileTargets({
+    configuration, discover: pools, projects: async () => (await projects?.list())?.projects,
+  });
   const reservations = createReservationStore(worktreesBase, {
     async warmSetup(reservation) {
+      if (reservation.files) return fileTargets.policy(reservation);
       const { repo, pool } = reservation;
       if (!pool) return;
       const config = await configuration();
@@ -82,13 +90,21 @@ export default function contribute(server: PluginServerContext) {
     return entry && { worktree: repo.root, sourceCheckout, entry, before };
   }
   const planner = createWarmPlanner({
-    configuration, store: reservations, backgroundPreparation: true, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
+    configuration, store: reservations, files: fileTargets.resolve, backgroundPreparation: true, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
   });
   void planner.start().catch(() => console.error("KubePools could not load prepared checkouts."));
-  async function gitProject(paseo: PaseoApi, projectId: string | undefined) {
-    if (!projectId) return undefined;
+  let disposed = false;
+  function attachProjects(paseo: PaseoApi) {
+    const next = paseo?.projects;
+    if (disposed || !next || projects === next) return;
+    projects = next;
+    planner.replenish();
+  }
+  async function gitProject(paseo: PaseoApi, projectId: string | undefined, cwd?: string) {
+    // Only callback entry can replace the planner's project directory.
+    if (disposed || !projectId && !cwd) return;
     const { projects } = await paseo.projects.list();
-    return projects.find((entry) => entry.projectId === projectId && entry.projectKind === "git");
+    return registeredProject(projects, projectId, cwd);
   }
   const legacySweeps = new Map<string, number>();
   // Remove v0.6.x prepared checkouts no workspace uses, at most every 30 minutes per project.
@@ -118,10 +134,11 @@ export default function contribute(server: PluginServerContext) {
     }
   }
   server.handle(prepareCheckout, async ({ projectId, ref, execution }, { paseo }) => {
+    attachProjects(paseo);
     const project = await gitProject(paseo, projectId);
-    if (project) {
+    if (project && !disposed) {
       await planner.draft(project.projectId, project.projectRootPath, ref, execution);
-      void sweepLegacy(paseo, project.projectRootPath).catch(() => undefined);
+      if (!disposed) void sweepLegacy(paseo, project.projectRootPath).catch(() => undefined);
     }
     return {};
   });
@@ -296,6 +313,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(prepareSettingsSave, async ({ revision, values }, { paseo }) => {
+    attachProjects(paseo);
     const current = await settings.read();
     if (current.revision !== revision) throw new Error("Settings changed. Try again.");
     if (routingOperations || (save?.revision === revision && save.expires > Date.now())) {
@@ -325,7 +343,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const poolRequests = new Map<string, ReturnType<typeof pools>>();
-  server.handle(executionOptions, async ({ connectionId }) => {
+  server.handle(executionOptions, async ({ connectionId }, { paseo }) => {
+    attachProjects(paseo);
     const snapshot = await settings.read();
     if (snapshot.status !== "ready") throw new Error("KubePools settings are unavailable.");
     const config = snapshot.values;
@@ -398,8 +417,12 @@ export default function contribute(server: PluginServerContext) {
     return withDaemonPaths(poolMounts.parse(await call(connection, update ? "PUT" : "GET",
       `/v1/profiles/${encodeURIComponent(pool)}/mounts`, update)), homedir());
   }
-  server.handle(readPoolMounts, ({ connectionId, pool }) => mountRequest(connectionId, pool));
-  server.handle(readWarmPool, async ({ connectionId, pool }) => {
+  server.handle(readPoolMounts, ({ connectionId, pool }, { paseo }) => {
+    attachProjects(paseo);
+    return mountRequest(connectionId, pool);
+  });
+  server.handle(readWarmPool, async ({ connectionId, pool }, { paseo }) => {
+    attachProjects(paseo);
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
     if (!connection) throw new Error("The selected Gateway connection is unavailable.");
@@ -407,10 +430,16 @@ export default function contribute(server: PluginServerContext) {
     if (!observed) throw new Error("Warm pool data is unavailable for this pool.");
     return observed;
   });
-  server.handle(setPoolMount, ({ connectionId, pool, id, enabled, revision }) =>
-    mountRequest(connectionId, pool, { id, enabled, revision }));
-  server.handle(controllerCheck, async (connection) => checkController(connection, { health, pools }));
+  server.handle(setPoolMount, ({ connectionId, pool, id, enabled, revision }, { paseo }) => {
+    attachProjects(paseo);
+    return mountRequest(connectionId, pool, { id, enabled, revision });
+  });
+  server.handle(controllerCheck, async (connection, { paseo }) => {
+    attachProjects(paseo);
+    return checkController(connection, { health, pools });
+  });
   server.handle(podsList, async (_, { paseo }) => {
+    attachProjects(paseo);
     const config = await configuration();
     const entries = await paseo.workspaces.list().then(({ entries }) => entries, () => []);
     return listPods(config, entries, setupSummary, planner.preparations());
@@ -418,6 +447,7 @@ export default function contribute(server: PluginServerContext) {
   // Ordinary workspace GET may retire a writer. Management and progress
   // polling use the same passive, assignment-checked reader as the sidebar.
   server.handle(workspaceLaunchStatus, async ({ workspaceId }, context) => {
+    attachProjects(context.paseo);
     recoveryApi = context.paseo;
     const workspace = await context.paseo.workspaces.ref(workspaceId).refresh();
     const snapshot = await settings.read();
@@ -431,6 +461,7 @@ export default function contribute(server: PluginServerContext) {
     return workspaceProgress.parse(row ?? { sandbox: "unknown" });
   });
   server.handle(workspacesList, async ({ availability }, context) => {
+    attachProjects(context.paseo);
     const snapshot = await settings.read();
     if (snapshot.status !== "ready") throw new Error("Workspace settings are unavailable.");
     const list = await context.paseo.workspaces.list({ includeBackground: true });
@@ -468,8 +499,12 @@ export default function contribute(server: PluginServerContext) {
         ? "Worktree setup finished. Retry workspace provisioning."
         : "Worktree setup could not finish. Check the setup configuration before retrying." }) };
   };
-  server.handle(workspaceSetupStatus, async ({ workspaceId }) => ({ setup: await setupSummary(workspaceId) }));
+  server.handle(workspaceSetupStatus, async ({ workspaceId }, { paseo }) => {
+    attachProjects(paseo);
+    return { setup: await setupSummary(workspaceId) };
+  });
   server.handle(workspaceSetupRetry, async ({ workspaceId }, { paseo }) => {
+    attachProjects(paseo);
     const recorded = await setupGate.status(workspaceId);
     if (recorded?.state !== "failed") throw new Error("Only a failed workspace setup can be retried.");
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();
@@ -495,11 +530,14 @@ export default function contribute(server: PluginServerContext) {
     return { setup };
   });
 
-  server.handle(instanceRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
+  server.handle(instanceRestarts, async (_, { paseo }) => {
+    attachProjects(paseo);
+    return { restarts: crashRecovery.recentRestarts() };
+  });
 
   const forwards = createPortForwards();
   const parking = registerParking(server, {
-    settings,
+    settings, attachProjects,
     reserve() {
       routingOperations++;
       return () => { routingOperations--; };
@@ -514,7 +552,10 @@ export default function contribute(server: PluginServerContext) {
     checkout: cwd => reservations.checkoutStatus(cwd),
     setup: setupSummary,
   });
-  server.handle(workspaceBadges, observeWorkspaces);
+  server.handle(workspaceBadges, (input, context) => {
+    attachProjects(context.paseo);
+    return observeWorkspaces(input, context);
+  });
   function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
     return async () => {
       const config = await configuration();
@@ -561,6 +602,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(portForwards, async ({ workspaceId, ports }, { paseo }) => {
+    attachProjects(paseo);
     const resolveRoute = resolveForwardRoute(workspaceId, paseo);
     if (ports === undefined) {
       await resolveRoute();
@@ -584,6 +626,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(instanceStop, async ({ workspaceId, revision }, { paseo }) => {
+    attachProjects(paseo);
     const finishStop = parking.beginStop(workspaceId);
     routingOperations++;
     try {
@@ -607,24 +650,39 @@ export default function contribute(server: PluginServerContext) {
 
   const removers = [
     server.registerWorktreeManager({
-      create: (request, { signal }) => reservations.claim(request,
-        request.kind === "branch-off" ? planner.preference(request.sourceCheckout, request.baseRef) : undefined, signal),
+      async create(request, { signal, paseo }) {
+        if (disposed) return;
+        attachProjects(paseo);
+        const slot = fileClaims.take(request);
+        const preferred = request.kind === "branch-off" ? planner.preference(request.sourceCheckout, request.baseRef) : undefined;
+        const result = await reservations.claim(request, slot?.pool ?? preferred, signal, slot?.files);
+        if (slot) planner.replenish();
+        return result;
+      },
     }),
-    server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
-      const prepared = await prepareWorkspaceCreation(await configuration(), request, pools);
+    server.addHook("workspace.create.before", async ({ request }, { paseo, signal }) => {
+      attachProjects(paseo);
+      const intent = fileClaims.begin(request, signal);
+      const config = await configuration();
+      const prepared = await prepareWorkspaceCreation(config, request, pools);
       const { source } = request;
-      if (source.kind === "worktree" && source.action !== "checkout" && source.baseBranch) {
-        const choice = (prepared ?? request).metadata?.[executionKey];
-        const execution = executionChoice.safeParse(choice);
-        // Keep this project and base warm for the pool it was created with.
-        // Awaited so the worktree manager prefers the checkout reserved for this workspace's Execution.
-        await gitProject(paseo, source.projectId).then((project) => project && planner.created(
-          project.projectId, project.projectRootPath, source.baseBranch!, execution.success ? execution.data : undefined,
-        )).catch(() => undefined);
+      if (source.kind === "worktree" && source.action !== "checkout" && (source.baseBranch || config.warmTargets?.length)) {
+        const project = await gitProject(paseo, source.projectId, config.warmTargets?.length ? source.cwd : undefined)
+          .catch(() => undefined);
+        if (project) {
+          const input = prepared ?? request;
+          const execution = executionChoice.safeParse(input.metadata?.[executionKey]);
+          if (source.baseBranch) {
+            await planner.created(project.projectId, project.projectRootPath, source.baseBranch,
+              execution.success ? execution.data : undefined).catch(() => undefined);
+          }
+          if (config.warmTargets?.length) return fileClaims.remember(config, input, project.projectRootPath, project.projectId, intent) ?? prepared;
+        }
       }
       return prepared;
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+      attachProjects(paseo);
       const notes: string[] = [];
       let wrap;
       try {
@@ -668,10 +726,12 @@ export default function contribute(server: PluginServerContext) {
       };
     }),
     server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
+      attachProjects(paseo);
       const wrap = await launch({ workspaceId: request.workspaceId, cwd: request.cwd, env: request.env, wrap: request.wrap }, paseo);
       return wrap ? { ...request, wrap } : undefined;
     }),
     server.addHook("command.run.before", async ({ request }, { paseo }) => {
+      attachProjects(paseo);
       const wrap = await launch({
         workspaceId: request.workspaceId,
         cwd: request.cwd,
@@ -684,6 +744,7 @@ export default function contribute(server: PluginServerContext) {
     // Claim the warm pod as soon as the workspace exists, while its checkout finishes moving to
     // the base; launches still wait for the checkout.
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+      attachProjects(paseo);
       // Start the configured setup without holding the hook: once the checkout reached its base, before
       // anything ran in it. Launches wait for it. Registered synchronously (see createSetupGate).
       const config = configuration().then((values) => withWorkspaceExecution(values, [workspace]));
@@ -703,18 +764,21 @@ export default function contribute(server: PluginServerContext) {
     // A workspace pod that dies mid-turn fails the agent's turn: reopen the agent on a replacement pod
     // and ask it once to continue (server/crash-recovery.ts).
     server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+      attachProjects(paseo);
       recoveryApi = paseo;
       if (agent.workspaceId) handoff.track(agent.id, agent.workspaceId);
       handoff.turnStarted(agent.id);
       crashRecovery.turnStarted(agent.id);
     }),
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
+      attachProjects(paseo);
       if (outcome.kind !== "failed") return;
       recoveryApi = paseo;
       if (handoff.turnFailed(agent.id, turnId, outcome.error.message)) return;
       void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id), turnId, outcome.error.message);
     }),
-    server.addHook("workspace.archive.after", async ({ workspace }) => {
+    server.addHook("workspace.archive.after", async ({ workspace }, { paseo }) => {
+      attachProjects(paseo);
       archived.add(workspace.id);
       handoff.forget(workspace.id);
       await forwards.stop(workspace.id);
@@ -761,7 +825,9 @@ export default function contribute(server: PluginServerContext) {
     return undefined;
   });
 
-  return () => {
+  return async () => {
+    disposed = true;
+    projects = undefined;
     handoffStopped = true;
     clearTimeout(handoffTimer);
     handoff.stop();
@@ -771,12 +837,13 @@ export default function contribute(server: PluginServerContext) {
     void readFile(executionCatalogPath, "utf8").then(async (contents) => {
       if (JSON.parse(contents).publisher === catalogPublisher) await rm(executionCatalogPath, { force: true });
     }).catch(() => undefined);
-    planner.stop();
+    const stopping = planner.stop();
     for (const remove of removers) remove();
     void ensureSocket.then((socket) => {
       if (!socket) return;
       clearEnsureSocket(socket.owner);
       return socket.close();
     });
+    await stopping;
   };
 }

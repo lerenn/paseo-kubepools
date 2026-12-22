@@ -201,13 +201,18 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     await planner.draft("p", repo, "main", "local");
     await planner.reconcileNow();
     await planner.reconcileNow();
-    planner.stop();
     assert.deepEqual(store.list().map((r) => [r.repo, r.pool]), [[repo, null]]);
     assert.equal(planner.preference(repo, "refs/heads/main"), null);
     assert.equal(planner.preference(repo, "refs/heads/other"), undefined);
     // The created workspace's actual Execution overrides the draft.
     await planner.created("p", repo, "main", { connectionId: "demo", pool: "docker" });
     assert.deepEqual(planner.preference(repo, "refs/heads/main"), { connectionId: "demo", profile: "docker" });
+    await planner.stop();
+    const saved = await readFile(join(root, "state", "targets.json"));
+    await planner.draft("p", repo, "main", "local");
+    await planner.created("p", repo, "main", "local");
+    assert.deepEqual(planner.preference(repo, "refs/heads/main"), { connectionId: "demo", profile: "docker" });
+    assert.deepEqual(await readFile(join(root, "state", "targets.json")), saved);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

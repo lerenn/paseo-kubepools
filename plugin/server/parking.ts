@@ -8,6 +8,7 @@ import { isConfigured, workspaceRoute, type settingsSchema } from "../shared/set
 import { parkingRequest, pools } from "./controller.js";
 
 type Routing = {
+  attachProjects?: (paseo: PluginHandlerContext["paseo"]) => void;
   settings: PluginSettings<typeof settingsSchema>;
   reserve: () => () => void;
   unavailable: (id: string) => boolean;
@@ -62,6 +63,7 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   }
 
   async function request(context: PluginHandlerContext, ...args: ["status", ParkingQuery, true?] | [ParkingAction, ParkingChange]) {
+    routing.attachProjects?.(context.paseo);
     const [action, input, availability] = args;
     const id = input.workspaceId;
     const version = changes.get(id);

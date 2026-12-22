@@ -214,7 +214,7 @@ process.exit(result.status ?? 1);
   }
 });
 
-test("only daemon-approved alternate and aliased endpoints can supply warm checkouts", async () => {
+test("only daemon-approved alternate and aliased endpoints can supply warm checkouts", async (t) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "warm-endpoint-"));
   const previous = { global: process.env.GIT_CONFIG_GLOBAL, ssh: process.env.GIT_SSH_COMMAND };
   const global = join(root, "gitconfig");
@@ -272,10 +272,30 @@ esac
     assert.ok(await store.claim(request, pool), "equivalent cached SSH forms remain claimable");
     const second = await store.prepare("endpoints", repo, "main", pool);
     assert.ok(second);
+    const files = "b".repeat(64);
+    const spare = await store.prepare("endpoints", repo, "main", pool, files);
+    assert.ok(spare?.submodules?.length === 1);
+    const next = { ...request, branch: "after-revocation", path: join(root, "after-revocation") };
     git(repo, "config", "--global", "--unset-all", policyKey);
     store.setPodReady(second.id, true);
-    assert.equal(await store.claim({ ...request, path: join(root, "after-revocation") }, pool), undefined);
+    assert.equal(await store.claim(next, pool), undefined);
+    assert.equal(await store.claim(next, pool, undefined, files), undefined);
+    git(repo, "config", "--global", policyKey, `${alias} ${approved}`);
+    assert.equal((await store.claim(next, pool, undefined, files))?.path, spare.path);
+    git(repo, "config", "--global", "--unset-all", policyKey);
+    const records: string[] = [];
+    t.mock.method(console, "log", (line: string) => records.push(line));
     assert.equal(await store.prepare("endpoints", repo, "main", pool), undefined);
+    const failed = () => records.map(line => JSON.parse(line)).filter(e => e.phase === "reservation" && e.outcome === "failed");
+    assert.deepEqual(failed().map(({ step, reason }) => [step, reason]), [["submodules", "submodule-destination-unapproved"]]);
+    const unavailable = createReservationStore(join(root, "unavailable"), {
+      warmSetup: (r) => warmSubmodulePolicy(undefined, r),
+      verifyOrigin: async () => { throw new Error("Unapproved submodule destination. private-canary " + parent); },
+    });
+    assert.equal(await unavailable.prepare("endpoints", repo, "main", pool), undefined);
+    assert.equal(failed()[1].step, "origin");
+    assert.equal(failed()[1].reason, "other");
+    assert.doesNotMatch(records.join(""), /private-canary|example\.test|warm-endpoint-|Unapproved submodule/);
     assert.ok(await store.prepare("endpoints", repo, "main", null), "the normal cold path remains available");
   } finally {
     if (previous.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
@@ -323,6 +343,17 @@ test("linked modules can warm through ten nesting levels", async () => {
     assert.equal(reservation.submodules.at(-1)?.module, names.slice(1).join("/modules/"));
     await store.retire(reservation.id);
     assert.deepEqual(store.list(), []);
+
+    const files = "c".repeat(64);
+    const spare = await store.prepare("deep", repo, "main", pool, files);
+    assert.ok(spare?.submodules?.length === 10);
+    const nested = spare.submodules[1]!.checkout;
+    git(nested, "update-index", "--skip-worktree", ".gitmodules");
+    await writeFile(join(nested, ".gitmodules"), "changed");
+    await store.retire(spare.id);
+    assert.equal(store.list().find(r => r.id === spare.id)?.phase, "retained");
+    assert.equal(await readFile(join(nested, ".gitmodules"), "utf8"), "changed");
+    assert.equal(git(spare.submodules.at(-1)!.checkout, "rev-parse", "HEAD"), spare.submodules.at(-1)!.commit);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
