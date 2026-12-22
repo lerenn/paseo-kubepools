@@ -63,6 +63,8 @@ controller:
   # For migration, follow docs/naming.md before switching the Service.
   suspended: false
   requireOwner: false
+  # Keep assigned workspaces through idle periods without changing the pool revision.
+  disableIdleEviction: false
   serviceName: ""
   deploymentName: ""
   # Local parking is opt-in. Enroll individual IDs separately at the Gateway.

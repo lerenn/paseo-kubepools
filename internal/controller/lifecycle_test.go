@@ -126,6 +126,8 @@ func TestIdleAndStopDeletionReportFailureThenRetry(t *testing.T) {
 			pod.Metadata.Name = c.workspaceName(call)
 			c.activity = map[string]activityEntry{pod.Metadata.Name: {last: time.Now().Add(-2 * time.Minute)}}
 
+			// Explicit Stop must still remove an idle workspace with retention enabled.
+			c.disableIdleEviction = cause == "deleted-by-request"
 			remove := func() error {
 				if cause == "idle-timeout" {
 					return c.sweepOwned(ctx, pod, pod.Metadata.Name, false)

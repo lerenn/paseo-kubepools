@@ -73,7 +73,7 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.WorkspacePo
 	if exists {
 		idle = pool.idle
 	}
-	if item == nil && idle > 0 && activity.active == 0 && time.Since(activity.last) >= idle {
+	if !c.disableIdleEviction && item == nil && idle > 0 && activity.active == 0 && time.Since(activity.last) >= idle {
 		err := c.client.DeleteWorkspace(ctx, pod, false)
 		if err != nil && !errors.Is(err, leadership.ErrConflict) {
 			c.transition(pod, "deletion", "failed", "idle-timeout")

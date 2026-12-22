@@ -180,6 +180,34 @@ jobs:
         with: {node-version: '22'}
       - uses: actions/setup-go@v5
         with: {go-version: '1.25', cache: false}
+      - name: Park on v0.9.34, upgrade and roll back with the same session journal
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous=544370a897c1d61c7f49fad7e9f7436806a5ce65
+          test "$(git rev-parse --verify "$previous^{commit}")" = "$previous"
+          test "$(git rev-parse --verify "$previous^{tree}")" = d9186389c40354f391011bc8eff79a6f283b361d
+          work=$(mktemp -d "$RUNNER_TEMP/parking-upgrade.XXXXXXXX")
+          build_fixture() {
+            local dir="$work/$1"
+            mkdir "$dir"
+            git archive "$2" go.mod go.sum internal | tar -x -C "$dir"
+            cp .github/e2e/parking/handoff_test.go "$dir/internal/controller/"
+            if [[ "$1" == current ]]; then
+              cp .github/e2e/parking/upgrade_test.go "$dir/internal/controller/"
+            fi
+            (cd "$dir" && go test -mod=readonly -c -o "$work/$1.test" ./internal/controller)
+          }
+          build_fixture previous "$previous"
+          build_fixture current HEAD
+          cd "$work"
+          run_phase() {
+            "./$1.test" -test.v -test.timeout=1m -test.run "^$2$" | tee "$2.log"
+            grep -Fq -- "--- PASS: $2 (" "$2.log"
+          }
+          run_phase previous TestBeforeIdleUpgrade
+          run_phase current TestIdleUpgrade
+          run_phase previous TestIdleRollback
       - run: go install sigs.k8s.io/kind@v0.31.0
       - uses: azure/setup-helm@v4
       - name: Warm claim, session persistence and replenishment on Kubernetes (Standard and Docker)

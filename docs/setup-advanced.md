@@ -743,7 +743,11 @@ If the command fails before its `storage-retired` step, nothing has changed. If 
 
 ### Lifecycle
 
-The controller names and owns workspace pods per release, principal and workspace. It deletes a pod when the workspace is archived or stopped. An idle pod is eligible for deletion after the pool's `idleMinutes` interval, measured from its last launch or command completion. Open terminals and active commands keep the pod alive. Set `idleMinutes: 0` to retain idle pods until explicitly deleted. The controller scans once a minute and restarts the idle clock on rollout. Deleting the Helm release's Service also garbage-collects its workspace pods. PersistentVolumeClaims pre-exist the chart and retain the worktrees.
+The controller scans assigned workspace pods once a minute. By default, a pod becomes eligible for deletion after 120 idle minutes. Launches, command completion and controller restarts reset the clock. Active commands and open terminals keep the pod alive.
+
+To retain assigned pods through idle periods, set `controllers.<id>.disableIdleEviction: true` in shared installation values or `controller.disableIdleEviction: true` in a direct backend release. The switch overrides that controller’s pool timers. Omit it or set it to `false` to use each pool’s `idleMinutes` again. The controller still handles explicit Stop, archive and Park, failed pods, release replacements and warm standby reconciliation. Deleting the controller Service garbage-collects its workspace pods.
+
+A pool can also set `idleMinutes: 0` at installation. Changing that field later changes the pool revision. The controller switch keeps the pool definition intact. When upgrading with parked workspaces, keep their launch inputs stable, including the relay image and workspace Pod revision. The chart normally derives both from the release. Verify Requeue compatibility before rollout.
 
 Set `controllers.<id>.clusterDisplayName` in shared values or `gateway.backends.<id>.clusterDisplayName` in per-release values to show that backend’s cluster in the Execution picker. Backends in the same cluster can share a name. The picker shows “Runs on a Kubernetes cluster” if the Gateway does not supply a name.
 

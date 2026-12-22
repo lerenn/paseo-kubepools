@@ -79,6 +79,7 @@ type Controller struct {
 	jobs                 jobClient
 	streams              workloadStreams
 	manual               bool
+	disableIdleEviction  bool
 	fresh                sync.Map
 	client               workspaceClient
 	store                *sessionstorage.Store

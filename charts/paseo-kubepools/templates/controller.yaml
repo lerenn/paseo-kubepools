@@ -114,7 +114,14 @@ spec:
     {{- fail "controller.rollingUpdate.warmCompatibility requires two distinct runtime revision hashes." }}
   {{- end }}
 {{- end }}
-{{- $config := dict "requireOwner" (default false $controller.requireOwner) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
+{{- $configFields := dict "requireOwner" (default false $controller.requireOwner) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) }}
+{{- if and (hasKey $controller "disableIdleEviction") (not (kindIs "bool" $controller.disableIdleEviction)) }}
+  {{- fail "controller.disableIdleEviction must be true or false." }}
+{{- end }}
+{{- if $controller.disableIdleEviction }}
+  {{- $_ := set $configFields "disableIdleEviction" true }}
+{{- end }}
+{{- $config := $configFields | toJson }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
