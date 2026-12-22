@@ -72,7 +72,19 @@ export const worktreeSetupEntry = z.preprocess(rejectRemoved("profiles", "pools"
   baseBranches: z.array(z.string().regex(/^(\*|[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)$/).max(200)).min(1).max(20).optional(),
 }));
 
+const warmTarget = z.strictObject({
+  mode: z.literal("files-only"),
+  projectId: z.string().min(1).max(200).regex(/^[A-Za-z0-9_-]+$/),
+  connectionId: poolId,
+  pool: poolId,
+  ref: z.string().max(250).regex(/^refs\/remotes\/origin\/[A-Za-z0-9_-][A-Za-z0-9._/-]*$/)
+    .refine(ref => ref.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")) &&
+      !ref.includes("..") && !ref.endsWith(".") && ref !== "refs/remotes/origin/HEAD"),
+});
+export type WarmTarget = z.infer<typeof warmTarget>;
+
 export const settingsSchema = z.preprocess(rejectRemoved("requireSandboxProfile", "requirePool"), z.object({
+  warmTargets: z.array(warmTarget).max(20).optional(),
   defaultExecution: executionChoice.nullable().default(null),
   requirePool: z.boolean().default(false),
   controllerHandoffDeadlineSeconds: z.number().int().min(1).max(3600).optional(),
@@ -87,8 +99,12 @@ export const settingsSchema = z.preprocess(rejectRemoved("requireSandboxProfile"
     pool: poolId.optional(),
     privileged: z.boolean().optional(),
   }))).max(500).default([]),
-}).superRefine(({ connections, workspaces, localWorkspaces }, ctx) => {
+}).superRefine(({ connections, workspaces, localWorkspaces, warmTargets = [] }, ctx) => {
   const ids = new Set(connections.map(({ id }) => id));
+  const routes = new Set(warmTargets.map(t => t.connectionId + "/" + t.pool));
+  if (routes.size !== warmTargets.length || warmTargets.some(t => !ids.has(t.connectionId))) {
+    ctx.addIssue({ code: "custom", path: ["warmTargets"], message: "Use one target per pool on a saved Gateway connection." });
+  }
   const workspaceIds = [...workspaces.map(({ id }) => id), ...localWorkspaces];
   if (ids.size !== connections.length || new Set(workspaceIds).size !== workspaceIds.length) {
     ctx.addIssue({ code: "custom", message: "Connection and workspace IDs must be unique." });

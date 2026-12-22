@@ -59,6 +59,8 @@ async function approvedDestinations(repo: string, origin: string) {
   return approved;
 }
 
+export class UnapprovedSubmoduleDestination extends Error {}
+
 function resolveDestination(url: string, origin: string, approved: ReadonlyMap<string, string>) {
   const from = endpoint(origin);
   const target = endpoint(url);
@@ -67,7 +69,7 @@ function resolveDestination(url: string, origin: string, approved: ReadonlyMap<s
   if (destination) return destination;
   // A nested project must not implicitly authorize a different project on an alternate host.
   if (from.host !== target.host || from.port !== target.port) {
-    throw new Error("Unapproved submodule destination.");
+    throw new UnapprovedSubmoduleDestination("Unapproved submodule destination.");
   }
   return url;
 }
@@ -88,7 +90,7 @@ export async function warmSubmodulePolicy(entry: WorktreeSetupEntry | undefined,
     if (gitlinkCache.size >= 256) gitlinkCache.delete(gitlinkCache.keys().next().value!);
     gitlinkCache.set(cacheKey, hasGitlinks);
   }
-  if (!hasGitlinks) return;
+  if (!hasGitlinks && !r.files) return;
   const origin = await safeOrigin(r.repo);
   if (!endpoint(origin)) throw new Error("Unsupported origin for warm submodules.");
   const destinations = await approvedDestinations(r.repo, origin);
@@ -362,8 +364,19 @@ export async function checkWarmSubmoduleOrigins(r: Reservation, modules: Prepare
   });
 }
 
+// A files-only checkout can sit through a restart without any Pod validating
+// its mount plan. Require the exact recursive gitlinks, including missing children.
+export function checkPreparedChildren(modules: PreparedSubmodule[], root: string, parent: string | undefined,
+  links: VerifyResult["gitlinks"]) {
+  const children = modules.filter(m => m.origin?.parent === parent);
+  if (children.length !== links.length || links.some(link => !children.some(m =>
+    m.checkout === join(root, link.path) && m.commit === link.commit))) {
+    throw new Error("The files-only checkout no longer matches the recorded gitlinks.");
+  }
+}
+
 export async function checkPreparedSubmodules(
-  r: Reservation, prepared: PreparedSubmodule[], checkWorktree = true, options: VerificationOptions = {},
+  r: Reservation, prepared: PreparedSubmodule[], checkWorktree = true, options: VerificationOptions & { verifyFiles?: boolean } = {},
 ) {
   options.signal?.throwIfAborted();
   const discovered = await discoverSubmodules(r.path, r.commonDir);
@@ -381,6 +394,17 @@ export async function checkPreparedSubmodules(
         await check("diff", "--cached", "--name-only", "--ignore-submodules=none") ||
         await check("status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=all")) {
       throw new Error("A prepared submodule changed.");
+    }
+    if (options.verifyFiles) {
+      options.signal?.throwIfAborted();
+      const dir = join(commonDirectory(r, module), "worktrees", admin);
+      for (const name of ["gitdir", "commondir", "HEAD"]) {
+        const file = await lstat(join(dir, name));
+        if (!file.isFile() || file.nlink !== 1) throw new Error("Unverified submodule metadata.");
+      }
+      if ((await readFile(join(dir, "HEAD"), "utf8")).trim() !== commit) throw new Error("Expected a detached submodule.");
+      const verified = await verifyCheckout({ worktree: checkout, commit, noPrograms: true });
+      checkPreparedChildren(prepared, checkout, module, verified.gitlinks);
     }
   });
 }
