@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"time"
 
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
@@ -40,9 +39,8 @@ func (c *Controller) Pods(ctx context.Context, call Request) (any, error) {
 		name := pod.Metadata.Annotations[poolAnnotation]
 		if pool, ok := c.pool(call.Principal, name); ok {
 			row := inventoryRow(&pod, name, pool.docker)
-			key, _ := workspaceid.Pair(row.WorkspaceSlot)
 			// Only the correlation key follows the Gateway's current Service.
-			if slot, ok := slots[key]; ok {
+			if slot, ok := slots[row.WorkspaceSlot]; ok {
 				row.WorkspaceSlot = slot
 			}
 			rows = append(rows, row)

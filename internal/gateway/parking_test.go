@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,6 +38,9 @@ func TestManualParkingRoute(t *testing.T) {
 		resp.Header.Set(workspaceAPIHeader, "2")
 		resp.Header.Set("Content-Type", "application/json")
 		if path == "/v1/profiles" && method == "GET" {
+			if mode == "unavailable" {
+				return nil, errors.New("unavailable")
+			}
 			resp.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"small","label":"Small","privileged":false}]}`))
 			return resp, nil
 		}
@@ -58,8 +63,8 @@ func TestManualParkingRoute(t *testing.T) {
 		switch mode {
 		case "retired":
 			result = data.Held("no_active_instance")
-		case "forged":
-			result = data.Held("not_enrolled")
+		case "not_enrolled", "no_route":
+			result = data.Held(mode)
 		case "held":
 			result = data.Held("authority_unavailable")
 		case "lost":
@@ -145,11 +150,81 @@ func TestManualParkingRoute(t *testing.T) {
 	}
 	principal, _ := g.policy.Authenticate("Bearer " + token)
 	route, _ := principal.Route("standard")
+	// A fresh installation can have a valid enrollment before the first
+	// launch. Only the exact, opted-in current observation may report it.
+	if got := call("status", paired, 200); got.HoldReason != "gateway_unavailable" {
+		t.Fatal(got)
+	}
+	optIn = true
+	if got := call("status", paired, 200); got != (parking.Request{WorkspaceID: "sample"}).Held("no_route") || calls != 1 || posts != 0 {
+		t.Fatal(got)
+	}
+	if entries, err := os.ReadDir(store.Directory); err != nil || len(entries) != 0 {
+		t.Fatal("observation changed the route store", err)
+	}
+	for _, body := range []string{query, strings.Replace(paired, "false", "true", 1), strings.Replace(paired, "standard", "other", 1)} {
+		if got := call("status", body, 200); got.HoldReason != "gateway_unavailable" {
+			t.Fatal(got)
+		}
+	}
+	historical := strings.Replace(paired, "}", `,"operationId":"first"}`, 1)
+	if got := call("status", historical, 200); got.State != "unknown" {
+		t.Fatal(got)
+	}
+	for _, action := range []string{"park", "requeue"} {
+		change := strings.Replace(historical, "}", `,"expectedRevision":"`+strings.Repeat("a", 64)+`"}`, 1)
+		if got := call(action, change, 200); got.HoldReason != "gateway_unavailable" {
+			t.Fatal(got)
+		}
+	}
+	if calls != 1 {
+		t.Fatal("unexpected backend request")
+	}
+	refuse := func() {
+		t.Helper()
+		if got := call("status", paired, 200); got.HoldReason != "gateway_unavailable" || posts != 0 {
+			t.Fatal(got)
+		}
+	}
+	mode = "unavailable"
+	refuse()
+	mode = ""
+	original := store.Directory
+	moved := filepath.Join(t.TempDir(), "saved")
+	if err := os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	refuse() // missing parent
+	if err := os.Mkdir(original, 0700); err != nil {
+		t.Fatal(err)
+	}
+	refuse() // replacement directory
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, original); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(original, key+".json")
+	if err := os.Symlink("missing", file); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
 	stale := route.Record
 	stale.Privileged = true
 	if err := store.Save(key, stale); err != nil {
 		t.Fatal(err)
 	}
+	refuse()
+	optIn = false
+	calls = 0
 	if result := call("status", query, 200); result.State != "held" || calls != 0 {
 		t.Fatal(result)
 	}
@@ -231,9 +306,11 @@ func TestManualParkingRoute(t *testing.T) {
 	if got := call("status", query, 200); forwarded || got.HoldReason != "gateway_unavailable" {
 		t.Fatal("unconditional query negotiated details")
 	}
-	mode = "forged"
-	if got := call("status", assigned(query, exact), 200); got.HoldReason != "gateway_unavailable" {
-		t.Fatal("backend claimed knowledge of Gateway enrollment")
+	for _, reason := range []string{"not_enrolled", "no_route"} {
+		mode = reason
+		if got := call("status", assigned(query, exact), 200); got.HoldReason != "gateway_unavailable" {
+			t.Fatal("backend claimed knowledge of Gateway state")
+		}
 	}
 	mode = ""
 	for action, body := range map[string]string{"park": park, "status": history, "requeue": back} {

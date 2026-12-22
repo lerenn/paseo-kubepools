@@ -104,9 +104,13 @@ func checkPodInventory(t *testing.T, prefix string) {
 	resp = httptest.NewRecorder()
 	handler.ServeHTTP(resp, req)
 	data.Pods = nil
+	var expected any
+	if prefix == "workspace-" {
+		expected = "mine"
+	}
 	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil ||
 		len(data.Pods) != 3 || data.Pods[0]["workspaceId"] != nil ||
-		data.Pods[1]["workspaceId"] != "mine" || data.Pods[1]["workspaceSlot"] != nil || data.Pods[2]["workspaceId"] != nil {
+		data.Pods[1]["workspaceId"] != expected || data.Pods[1]["workspaceSlot"] != nil || data.Pods[2]["workspaceId"] != nil {
 		t.Fatalf("unexpected workspace correlation: %d %s", resp.Code, resp.Body)
 	}
 

@@ -61,7 +61,7 @@ function run(dir: string, url: string, ca: string, socket?: string, handoff = fa
   writeFileSync(join(dir, "token"), "a".repeat(43));
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(process.execPath, [launcher, "--url", url, "--token-file", join(dir, "token"), "--ca-file", ca,
-      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket, "--connection-id", "stack", "--profile", "tools-pool", "--privileged", "true"] : []),
+      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket, "--connection-id", "stack", "--pool", "tools-pool", "--privileged", "true"] : []),
       ...(handoff ? ["--wait-for-handoff", "true"] : []),
       ...(capacity ? ["--wait-for-capacity", "true"] : []),
       ...(capacitySocket ? ["--capacity-socket", capacitySocket] : []),

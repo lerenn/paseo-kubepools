@@ -16,10 +16,9 @@ import (
 )
 
 type controllerConfig struct {
-	RequireOwner         bool            `json:"requireOwner"`
-	LegacyWorkspaceNames bool            `json:"legacyWorkspaceNames"`
-	Workloads            *workloadConfig `json:"workloadAPI"`
-	WarmCompatibility    *struct {
+	RequireOwner      bool            `json:"requireOwner"`
+	Workloads         *workloadConfig `json:"workloadAPI"`
+	WarmCompatibility *struct {
 		From string `json:"from"`
 		To   string `json:"to"`
 	} `json:"warmCompatibility"`
@@ -36,8 +35,7 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 		return err
 	}
 	var config controllerConfig
-	source, err = poolconfig.Normalize(source, false)
-	if err != nil {
+	if err := poolconfig.Validate(source, false); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(source, &config); err != nil {
@@ -120,7 +118,7 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 		deployment = service
 	}
 	c := &Controller{
-		keys: receipt.Keys, deployment: deployment, legacyWorkspaceNames: config.LegacyWorkspaceNames,
+		keys: receipt.Keys, deployment: deployment,
 		client: client, store: store, opener: opener, principals: config.Principals, pools: pools,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
@@ -136,6 +134,12 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 		current, err := store.CheckOwner(service, owner.UID, config.RequireOwner)
 		if err != nil || revision(current) != revision(receipt) {
 			return errors.New("session ownership changed before leadership")
+		}
+		if err := store.CheckInstanceKeys(); err != nil {
+			return err
+		}
+		if err := c.checkInstanceKeys(ctx); err != nil {
+			return err
 		}
 		if err := store.Initialize(); err != nil {
 			return err

@@ -46,7 +46,7 @@ export function ExecutionField() {
         id: "local", label: "Local", description: `Runs on ${workspace.host.label}`, selection: "local" as const,
       }] : []),
       ...(connectionId ? pools.map((pool) => ({
-        id: `profile:${pool.id}`,
+        id: `pool:${pool.id}`,
         label: pool.label,
         description: pool.description,
         selection: { connectionId, pool: pool.id, privileged: pool.privileged },

@@ -46,8 +46,7 @@ func run(options retirefenced.Options) error {
 			} `json:"sessionPersistence"`
 		} `json:"pools"`
 	}
-	raw, err = poolconfig.Normalize(raw, false)
-	if err != nil {
+	if err := poolconfig.Validate(raw, false); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {

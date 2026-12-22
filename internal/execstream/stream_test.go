@@ -39,7 +39,7 @@ func TestExecMatchesFrameContract(t *testing.T) {
 	var command PodCommand
 	var exit ExitClass
 	options := Options{
-		Pod: "sbx-test", Root: "/work/project",
+		Pod: "workspace-test", Root: "/work/project",
 		OnExit:          func(result ExitClass) { exit = result },
 		KeepEnvironment: []string{"GIT_CONFIG_COUNT"},
 		Open: func(_ context.Context, call PodCommand) (Socket, error) {

@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"strings"
 	"sync"
 	"time"
@@ -19,8 +18,7 @@ const (
 	assignmentLabel = "paseo.dev/assignment"
 	poolLabel       = "paseo.dev/pool"
 	managedBy       = "paseo-pool-controller"
-	legacyManager   = "paseo-sandbox-controller"
-	managedSelector = managedLabel + " in (" + managedBy + "," + legacyManager + ")"
+	managedSelector = managedLabel + "=" + managedBy
 )
 
 type instanceClient interface {
@@ -46,7 +44,6 @@ type workspaceLocks struct {
 }
 
 func (l *workspaceLocks) acquire(ctx context.Context, workspace string) (func(), error) {
-	workspace, _ = workspaceid.Pair(workspace)
 	l.mu.Lock()
 	if l.entries == nil {
 		l.entries = make(map[string]*workspaceLock)
@@ -92,7 +89,7 @@ type writerManager struct {
 
 func (m *writerManager) owns(pod *leadership.WorkspacePod, principal string) bool {
 	labels := pod.Metadata.Labels
-	if m.serviceUID == "" || (labels[managedLabel] != managedBy && labels[managedLabel] != legacyManager) || labels[instanceLabel] != m.serviceName ||
+	if m.serviceUID == "" || labels[managedLabel] != managedBy || labels[instanceLabel] != m.serviceName ||
 		labels[principalLabel] != principal {
 		return false
 	}
@@ -144,8 +141,7 @@ func stuckTerminatingSeconds(pod *leadership.WorkspacePod, now time.Time) *int {
 }
 
 func (m *writerManager) busy(workspace string) bool {
-	current, old := workspaceid.Pair(workspace)
-	return m.draining != nil && (m.draining(current) || m.draining(old))
+	return m.draining != nil && m.draining(workspace)
 }
 
 func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadership.WorkspacePod) error {

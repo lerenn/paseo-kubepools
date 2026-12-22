@@ -16,7 +16,7 @@ type parkingView struct {
 	manifest podManifest
 }
 
-// Under the workspace lock, after resolving both spellings and warm assignments,
+// Under the workspace lock, after resolving the physical Pod and warm assignment,
 // distinguish an unbound session from a missing target. A running journal entry
 // survives ordinary retirement. It is neither a live Pod nor a Park receipt.
 func (c *Controller) retiredSession(ctx context.Context, principal, pool, name string) bool {

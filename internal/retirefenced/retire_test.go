@@ -42,14 +42,14 @@ func TestRetireRequiresProofAndFreshPreconditions(t *testing.T) {
 	now := time.Now()
 	terminating := now.Add(-12 * time.Minute)
 	pod := &leadership.WorkspacePod{}
-	pod.Metadata.Name = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	pod.Metadata.Name = "workspace-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	pod.Metadata.UID = "uid"
 	pod.Metadata.ResourceVersion = "1"
 	pod.Metadata.DeletionTimestamp = &terminating
 	pod.Metadata.Labels = map[string]string{
-		"app.kubernetes.io/managed-by": "paseo-sandbox-controller",
+		"app.kubernetes.io/managed-by": "paseo-pool-controller",
 		"app.kubernetes.io/instance":   "backend",
-		"paseo.dev/assignment":         "sbx-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"paseo.dev/assignment":         "workspace-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 	}
 	pod.Metadata.Finalizers = []string{sessionstorage.Finalizer}
 	pod.Metadata.Owners = []leadership.Owner{{UID: "service-uid"}}

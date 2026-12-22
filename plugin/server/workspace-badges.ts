@@ -33,7 +33,7 @@ function observation(status: ParkingStatus): Observation {
   if (status.state === "unknown") return "transport";
   if (status.state !== "held") return status.state;
   switch (status.holdReason) {
-    case "gateway_unavailable": case "authority_unavailable": case "not_enrolled": case "no_active_instance":
+    case "gateway_unavailable": case "authority_unavailable": case "not_enrolled": case "no_route": case "no_active_instance":
       return status.holdReason;
     default: return "conflict";
   }
@@ -184,7 +184,7 @@ export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
           read = parkingRequest({ ...connection, expected, availability }, "status", { workspaceId: id }).then(status => {
             if (status.workspaceId !== id || Date.now() >= deadline) return;
             const result = observation(status);
-            if (result !== "running" && result !== "parked" && status.state === "held" && result !== "no_active_instance") {
+            if (result !== "running" && result !== "parked" && status.state === "held" && result !== "no_active_instance" && result !== "no_route") {
               attempt.retryAt = Date.now() + (result === "not_enrolled" ? 25_000 : 60_000);
               attempt.refusal = result;
             }

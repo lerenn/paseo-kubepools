@@ -519,7 +519,7 @@ function patchWarm(patch, { user = identity, denied, dryRun = true } = {}) {
 }
 const assign = (value) => ({ metadata: { labels: { "paseo.dev/assignment": value } } });
 patchWarm(assign("workspace-" + "2".repeat(32)));
-patchWarm(assign("sbx-" + "3".repeat(32)));
+patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm(assign("sbx-" + "A".repeat(32)), { denied: updateDenial });
 patchWarm(assign("workspace-" + "a".repeat(31)), { denied: updateDenial });
 patchWarm(assign("workspace-" + "2".repeat(32)), { user: "test-author", denied: updateDenial });

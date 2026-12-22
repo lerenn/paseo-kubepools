@@ -26,6 +26,8 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
     { ...assigned, id: "ordinary", name: "Ordinary", directory: "/ordinary", sandbox: "unknown",
       availability: "not_enrolled", inventoryClear: true, noVisiblePods: true },
     { ...assigned, id: "held", name: "Held", directory: "/held", sandbox: "unknown", availability: "not_enrolled" },
+    { ...assigned, id: "fresh", name: "Fresh", directory: "/fresh", sandbox: "unknown",
+      availability: "no_route", inventoryClear: true, noVisiblePods: true },
     { ...assigned, id: "retained", name: "Retained", directory: "/retained", sandbox: "absent",
       availability: "no_active_instance", inventoryClear: true, noVisiblePods: true },
     { ...assigned, id: "checkout", name: "Checkout workspace", directory: "/checkout", sandbox: "running", checkout: "moving" },
@@ -98,8 +100,9 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
   assert.doesNotMatch(display(), /github\.com\/lerenn\/pa/);
   assert.match(display(), /Stopped workspace.*No running workspace.*Change pool for Stopped workspace/);
   assert.match(display(), /Ordinary.*No visible Pods.*Parking is not enabled.*Change pool for Ordinary.*Use local execution for Ordinary/);
+  assert.match(display(), /Fresh.*No active route.*Parking is unavailable until you launch/);
   assert.match(display(), /Retained.*No active Pod.*retained session/);
-  assert.doesNotMatch(display(), /(?:Change pool|Use local execution|Forward ports|Stop workspace) for (?:Held|Retained)/);
+  assert.doesNotMatch(display(), /(?:Change pool|Use local execution|Forward ports|Stop workspace) for (?:Held|Retained|Fresh)/);
   assert.match(display(), /Stop workspace for Pending workspace/);
   assert.match(display(), /Stuck stopping, ask an administrator/);
   assert.doesNotMatch(display(), /PPM daemon|Enable workspace|Stop workspace for Stuck workspace/);

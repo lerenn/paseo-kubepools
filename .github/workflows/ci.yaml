@@ -212,18 +212,25 @@ jobs:
           done
           grep -q '^standard: workspace handoffs stayed serialized through old UID retirement and queued launches retried\.$' "$RUNNER_TEMP/e2e.log"
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
-      - name: Rolling handoff and maintenance rollback to v0.8.19
+      - name: Canonical rolling handoff, parked workspace and rollback to v0.9.33
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/bridge" 9af48584be7ae6daabf5468a87bcc2fa71ff8504
+          docker build -t paseo-controller:bridge "$RUNNER_TEMP/bridge"
+          kind load docker-image paseo-controller:bridge --name e2e
+          E2E_NAMESPACE=rolling-canonical E2E_ROLLBACK_CHART="$RUNNER_TEMP/bridge/charts/paseo-kubepools" E2E_ROLLBACK_IMAGE=paseo-controller:bridge \
+            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
+      # Keep the original route-copy and rollback tests on the last release
+      # able to open v0.8.19 stores. Never feed those stores to a fresh controller.
+      - name: Historical v0.8.19 migration and maintenance rollback with v0.9.33
         run: |
           git worktree add --detach "$RUNNER_TEMP/rollback-v0819" refs/tags/v0.8.19
           docker build -f "$RUNNER_TEMP/rollback-v0819/controller/Dockerfile" -t paseo-controller:rollback-v0819 "$RUNNER_TEMP/rollback-v0819"
           kind load docker-image paseo-controller:rollback-v0819 --name e2e
-          E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819 \
-            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
-      - name: Forward migration from v0.8.19 with route claim copy and rollback
-        run: |
+          cd "$RUNNER_TEMP/bridge"
+          export E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819
+          node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:bridge
           E2E_FORWARD_FROM_LEGACY=1 E2E_NAMESPACE=rolling-forward \
-            E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819 \
-            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
+            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:bridge
   version:
     runs-on: ubuntu-latest
     steps:

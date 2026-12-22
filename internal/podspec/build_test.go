@@ -30,7 +30,7 @@ const fixturePool = `{
 }`
 
 const fixtureOwnerUID = "service-uid"
-const fixturePodName = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const fixturePodName = "workspace-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 var fixtureOwner = Object{"apiVersion": "v1", "kind": "Service", "name": "controller", "uid": fixtureOwnerUID}
 
@@ -43,7 +43,7 @@ func parseRequest(t *testing.T, data string) map[string]json.RawMessage {
 	return request
 }
 
-func TestGoPodMatchesLegacyBuilder(t *testing.T) {
+func TestWorkspacePodMatchesFixture(t *testing.T) {
 	docker := strings.TrimSpace(fixturePool)
 	docker = strings.TrimSuffix(docker, "}") + `,
 	"docker":{"enabled":true,"image":"docker:dind","socketGroup":1000,"storageDriver":"overlay2","sizeLimit":"20Gi","resources":{"requests":{"cpu":"100m"}}}}`
@@ -77,12 +77,6 @@ func TestGoPodMatchesLegacyBuilder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Compare with the preserved historical builder output, including its
-			// original managed-by label. Only this label changes for the same key.
-			if got.Metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-pool-controller" {
-				t.Fatal("wrong workspace manager")
-			}
-			got.Metadata.Labels["app.kubernetes.io/managed-by"] = "paseo-sandbox-controller"
 			goJSON, err := json.Marshal(got)
 			if err != nil {
 				t.Fatal(err)
@@ -219,26 +213,22 @@ func TestFirecrackerDevicesStayInSidecar(t *testing.T) {
 	}
 }
 
-func TestPoolChangeAliasesPreserveRevisions(t *testing.T) {
+func TestPoolChangePreservesRevisionContract(t *testing.T) {
 	decode := func(fields string) (Pool, error) {
 		return DecodePool("standard", json.RawMessage(strings.Replace(fixturePool, "{", "{"+fields+",", 1)))
 	}
-	old, err := decode(`"profileChange":"graceful"`)
-	if err != nil {
+	got, err := decode(`"poolChange":"graceful"`)
+	if err != nil || got.PoolChange != "graceful" {
 		t.Fatal(err)
 	}
-	for _, fields := range []string{`"poolChange":"graceful"`, `"profileChange":"graceful","poolChange":"graceful"`} {
-		got, err := decode(fields)
-		if err != nil || got.PoolChange != old.PoolChange || got.executionRevision != old.executionRevision || got.settingsRevision != old.settingsRevision {
-			t.Fatal("matching aliases changed a pool revision", err)
-		}
+	historical := strings.Replace(fixturePool, "{", `{"profileChange":"graceful",`, 1)
+	exec, settings, err := executionRevisions([]byte(historical))
+	if err != nil || got.executionRevision != exec || got.settingsRevision != settings {
+		t.Fatal("pool revision changed", err)
 	}
-	if _, err := decode(`"profileChange":"graceful","idleMinutes":5,"poolChange":"graceful"`); err == nil || !strings.Contains(err.Error(), "field order") {
-		t.Fatal("accepted a shifted change policy that would change the execution revision", err)
-	}
-	for _, fields := range []string{`"poolChange":"immediate","profileChange":"graceful"`, `"poolChange":"immediate","profileChange":null`} {
+	for _, fields := range []string{`"profileChange":"graceful"`, `"poolChange":"graceful","profileChange":"graceful"`, `"poolChange":null`, `"poolChange":"invalid"`} {
 		if _, err := decode(fields); err == nil {
-			t.Fatal("accepted conflicting pool changes")
+			t.Fatal("invalid field accepted", fields)
 		}
 	}
 }

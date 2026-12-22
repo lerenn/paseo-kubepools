@@ -174,7 +174,7 @@ spec:
     - name: workspace
       expression: >-
         request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $controller | toJson }} &&
-        object.metadata.name.matches('^(workspace|sbx)-[0-9a-f]{32}$') &&
+        object.metadata.name.matches('^workspace-[0-9a-f]{32}$') &&
         (!has(object.metadata.labels) || !('paseo.dev/assignment' in object.metadata.labels)) &&
         has(object.metadata.finalizers) && 'paseo.dev/session-writer' in object.metadata.finalizers &&
         variables.onlySessionVolume && variables.noInitMounts &&

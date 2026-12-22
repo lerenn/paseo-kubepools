@@ -8,7 +8,7 @@ namespace:
   labels: {}
 
 gateway:
-  # Pin the current Service name before switching charts on an existing Gateway.
+  # Defaults to <release>-kubepools-gateway. Review existing routes before changing it.
   serviceName: ""
   internalTLS:
     # Bootstrap the dedicated ClusterIssuer from the Gateway release.
@@ -65,8 +65,6 @@ controller:
   requireOwner: false
   serviceName: ""
   deploymentName: ""
-  # Only for a planned rollback to a version that cannot read workspace- names.
-  legacyWorkspaceNames: false
   # Local parking is opt-in. Enroll individual IDs separately at the Gateway.
   manualParking:
     enabled: false
