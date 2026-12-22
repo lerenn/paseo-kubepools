@@ -54,7 +54,7 @@ func (s *Store) Owner() (Owner, error) {
 	}
 	seen := map[string]bool{}
 	for k, v := range o.Keys {
-		if !workspaceid.Valid(k) || !workspaceid.Valid(v) || !strings.HasPrefix(k, workspaceid.Prefix) || !strings.HasPrefix(v, workspaceid.Prefix) || seen[v] {
+		if !workspaceid.Valid(k) || !workspaceid.Valid(v) || seen[v] {
 			return Owner{}, errors.New("invalid workspace key mapping")
 		}
 		seen[v] = true
@@ -76,8 +76,40 @@ func (s *Store) CheckOwner(name, uid string, required bool) (Owner, error) {
 	return o, nil
 }
 
-// DrainedKeys requires positive, complete inventory. Never infer retirement
-// from a missing Pod or repair a dangling slot, binding or handoff here.
+// CheckInstanceKeys runs before admitting a writer. Never ignore an older
+// directory and create a second session for the same logical workspace.
+func (s *Store) CheckInstanceKeys() error {
+	for _, dir := range []string{s.root, s.workspaces, s.slots, s.bindings} {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) && dir != s.root {
+			continue
+		} // Fresh volume.
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if dir == s.root {
+				var journal bool
+				name, journal = strings.CutPrefix(name, "parking-")
+				if !journal {
+					continue
+				}
+			}
+			if !workspaceid.Valid(name) {
+				return errors.New("incompatible session key: keep this volume stopped and use the matching controller version")
+			}
+			if dir == s.bindings {
+				if _, err := s.BoundPod(name); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// DrainedKeys requires positive, complete inventory including a missing handoff.
 func (s *Store) DrainedKeys() (map[string]bool, error) {
 	for _, dir := range []string{s.slots, s.bindings} {
 		entries, err := os.ReadDir(dir)
@@ -105,11 +137,7 @@ func (s *Store) DrainedKeys() (map[string]bool, error) {
 			if !workspaceid.Valid(name) || !entry.IsDir() {
 				return nil, errors.New("invalid session entry")
 			}
-			current, old := workspaceid.Pair(name)
 			keys[name] = true
-			if keys[current] && keys[old] {
-				return nil, ErrBound
-			}
 		}
 	}
 	return keys, nil

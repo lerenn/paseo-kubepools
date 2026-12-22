@@ -122,7 +122,7 @@ spec:
         has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
         !('paseo.dev/assignment' in oldObject.metadata.labels) &&
         has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
-        object.metadata.labels['paseo.dev/assignment'].matches('^(workspace|sbx)-[0-9a-f]{32}$')
+        object.metadata.labels['paseo.dev/assignment'].matches('^workspace-[0-9a-f]{32}$')
   validations:
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
@@ -198,7 +198,7 @@ spec:
         ) ||
         (
           request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-pool-controller' &&
-          object.metadata.name.matches('^(workspace|sbx)-[0-9a-f]{32}$') &&
+          object.metadata.name.matches('^workspace-[0-9a-f]{32}$') &&
           'app.kubernetes.io/managed-by' in object.metadata.labels &&
           object.metadata.labels['app.kubernetes.io/managed-by'] == 'paseo-pool-controller' &&
           !('paseo.dev/assignment' in object.metadata.labels) &&

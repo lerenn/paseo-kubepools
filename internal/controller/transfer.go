@@ -12,9 +12,7 @@ import (
 
 	"github.com/lerenn/paseo-kubepools/internal/gateway"
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
-	"github.com/lerenn/paseo-kubepools/internal/podspec"
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
-	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 )
 
 // TransferPlan is an operator-reviewed, offline inventory. No cluster credentials
@@ -34,7 +32,6 @@ type TransferPlan struct {
 
 type TransferEndpoint struct {
 	Name, UID, Origin string
-	LegacyLabels      bool
 	Pools             map[string]json.RawMessage
 }
 
@@ -53,14 +50,9 @@ func (p TransferPlan) check() error {
 		return errors.New("incomplete or conflicting controller identity")
 	}
 	for _, e := range []TransferEndpoint{p.From, p.To} {
-		if !dnsLabel.MatchString(e.Name) || e.UID == "" || e.origin() != "https://"+e.dns(p.Namespace) {
+		if strings.HasSuffix(e.Name, "-sandbox-controller") || !dnsLabel.MatchString(e.Name) || e.UID == "" || e.origin() != "https://"+e.dns(p.Namespace) {
 			return errors.New("expected exact Service UID and HTTPS service.namespace.svc origin")
 		}
-	}
-	// Only this dual-prefix reader can enforce a destination receipt. Its
-	// managed-by label is independent of the name prefix and Service name.
-	if p.To.LegacyLabels {
-		return errors.New("destination requires the current managed-by label")
 	}
 	// Compare ordered pool definitions before accepting either pair of revisions.
 	// Only an exact HTTPS authority and the generated SSH ConfigMap may change.
@@ -73,11 +65,7 @@ func (p TransferPlan) check() error {
 		}
 		expected := host.ReplaceAllString(a.String(), `"https://`+newDNS+`$1`)
 		gitName := func(e TransferEndpoint) string {
-			suffix := "-workspace-git"
-			if e.LegacyLabels {
-				suffix = "-sandbox-git"
-			}
-			return strings.TrimSuffix(e.Name[:min(49, len(e.Name))], "-") + suffix
+			return strings.TrimSuffix(e.Name[:min(49, len(e.Name))], "-") + "-workspace-git"
 		}
 		expected = strings.ReplaceAll(expected, `"gitConfigMap":"`+gitName(p.From)+`"`, `"gitConfigMap":"`+gitName(p.To)+`"`)
 		if expected != b.String() {
@@ -112,7 +100,7 @@ func (e TransferEndpoint) load(p TransferPlan) (*Controller, error) {
 	return c, nil
 }
 
-func (e TransferEndpoint) shape(c *Controller, r coldLaunch) (string, error) {
+func transferShape(c *Controller, r coldLaunch) (string, error) {
 	pool, ok := c.pools[r.Pool]
 	if !ok {
 		return "", errParkingUnavailable
@@ -125,11 +113,7 @@ func (e TransferEndpoint) shape(c *Controller, r coldLaunch) (string, error) {
 	if err := r.verifyStorage(m); err != nil {
 		return "", err
 	}
-	pod := m.object.(podspec.Pod)
-	if e.LegacyLabels {
-		pod.Metadata.Labels[managedLabel] = legacyManager
-	}
-	return revision(pod), nil
+	return revision(m.object), nil
 }
 
 // Rebuild the complete claim set independently from each rendered Pod. A
@@ -309,8 +293,7 @@ func (p TransferPlan) inspect(store *sessionstorage.Store, readRoutes func() (Ro
 	report.journals = map[string]journalChange{}
 	evidence := map[string]string{}
 	for name := range keys {
-		key, _ := workspaceid.Pair(name)
-		b, ok := known[key]
+		b, ok := known[name]
 		if !ok {
 			return report, errors.New("retained session has no unique route or direct ID")
 		}
@@ -340,11 +323,11 @@ func (p TransferPlan) inspect(store *sessionstorage.Store, readRoutes func() (Ro
 				return report, errParkingUnavailable
 			}
 		}
-		before, e := p.From.shape(from, r.Launch)
+		before, e := transferShape(from, r.Launch)
 		if e != nil {
 			return report, e
 		}
-		after, e := p.To.shape(to, r.Launch)
+		after, e := transferShape(to, r.Launch)
 		if e != nil {
 			return report, e
 		}

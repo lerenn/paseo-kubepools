@@ -45,8 +45,9 @@ while (args.length) {
   else if (flag === "--token-file") options.tokenFile = value;
   else if (flag === "--ca-file") options.caFile = value;
   else if (flag === "--workspace") options.workspace = value;
-  else if (flag === "--pool" || flag === "--profile") {
-    if (options.pool !== undefined && options.pool !== value) fail("--pool and --profile must agree.");
+  else if (flag === "--profile") fail("--profile was removed. Use --pool.");
+  else if (flag === "--pool") {
+    if (options.pool !== undefined && options.pool !== value) fail("Conflicting --pool values.");
     options.pool = value;
   }
   else if (flag === "--privileged") options.privileged = value;

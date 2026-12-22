@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local renders only. Keep the release, namespace, claim and policy names
-# independent of the chart path. Exercise both settings formats and conflicts.
+# independent of the chart path. Refuse obsolete settings even when a new key is present.
 set -euo pipefail
 chart=charts/paseo-kubepools
 helper=scripts/helm-installation
@@ -12,7 +12,7 @@ reject() {
     echo "Expected a naming conflict" >&2
     exit 1
   fi
-  grep -Ei 'must agree' "$work/unexpected"
+  grep -Ei 'removed|must agree' "$work/unexpected"
 }
 test ! -d charts/paseo-sandboxes
 if git ls-files | grep -Ei 'sandbox|sbx-|profile'; then exit 1; fi
@@ -21,45 +21,33 @@ version=$(yq '.version' "$chart/Chart.yaml")
 pkg="$work/paseo-kubepools-$version.tgz"
 test "$(helm show chart "$pkg" | yq .name)" = paseo-kubepools
 test "$(helm show chart "$pkg" | yq .appVersion)" = "$version"
-yq '(.poolDefaults | key) = "sandbox" | (.controllers[].pool | key) = "profile" |
-    (.principals[].pools | key) = "profiles" | (.controllers[].principals[].pools | key) = "profiles"' "$shared" > "$work/legacy"
 for component in standard docker gateway; do
-  for source in "$shared" "$work/legacy"; do
-    "$helper" "$source" "$component" template "$component" "$pkg" > "$work/$component-${source##*/}"
-  done
-  diff -u "$work/$component-${shared##*/}" "$work/$component-legacy"
+  "$helper" "$shared" "$component" template "$component" "$pkg" > "$work/$component-current"
 done
-test "$(yq 'select(.kind == "Deployment") | .spec.template.spec.securityContext.runAsUser' "$work/gateway-legacy")" = 1000
-yq '.sandbox = (.poolDefaults | sort_keys(.)) |
-  .controllers[] |= (.profile = (.pool | sort_keys(.))) |
-  .principals[] |= (.profiles = .pools) | .controllers[].principals[] |= (.profiles = .pools)' "$shared" > "$work/matching"
-for component in standard docker gateway; do
-  "$helper" "$work/matching" "$component" template "$component" "$pkg" > "$work/mixed"
-  diff -u "$work/$component-legacy" "$work/mixed"
+test "$(yq 'select(.kind == "Deployment") | .spec.template.spec.securityContext.runAsUser' "$work/gateway-current")" = 1000
+for field in '.sandbox = .poolDefaults' '.controllers.standard.profile = .controllers.standard.pool' \
+    '.principals."paseo-daemon".profiles = []' '.controllers.docker.legacyWorkspaceNames = false' \
+    '.controllers.standard.principals."paseo-daemon".profiles = ["standard"]' \
+    '.poolDefaults.profileChange = "immediate"' '.controllers.standard.pool.profileChange = "graceful"'; do
+  yq "$field" "$shared" > "$work/removed"
+  reject "$helper" "$work/removed" gateway
+  reject "$helper" "$work/removed" standard
 done
-yq '.sandbox.profileChange = "graceful" | .poolDefaults.poolChange = "graceful"' "$work/matching" > "$work/changes"
-yq '.sandbox.profileChange = "graceful"' "$work/legacy" > "$work/old-order"
-yq '.poolDefaults.poolChange = "graceful"' "$shared" > "$work/new-order"
-for component in standard docker; do
-  for source in old-order changes new-order; do
-    "$helper" "$work/$source" "$component" template "$component" "$pkg" > "$work/$source-render"
-  done
-  diff -u "$work/old-order-render" "$work/changes-render"
-  diff -u "$work/old-order-render" "$work/new-order-render"
-done
-yq '.poolDefaults.profileChange = "immediate"' "$work/changes" > "$work/bad"
-reject "$helper" "$work/bad" standard
-yq '.controllers.standard.profile.id = "other"' "$work/matching" > "$work/conflict"
-reject "$helper" "$work/conflict" gateway
-yq '.principals."paseo-daemon".profiles = []' "$work/matching" > "$work/disagree"
-reject "$helper" "$work/disagree" gateway template gateway "$pkg"
-yq '.sandbox = {}' "$shared" > "$work/conflict"
-reject "$helper" "$work/conflict" standard
 "$helper" "$shared" standard > "$work/backend"
-yq '.controller |= (.profile = .pool | .sandbox = .poolDefaults)' "$work/backend" > "$work/direct"
-helm template standard "$pkg" -n standard -f "$work/direct" > "$work/equal"
-diff -u "$work/standard-legacy" "$work/equal"
-reject helm template standard "$chart" -n standard -f "$work/backend" --set controller.profile.id=other
+for option in controller.profile.id=standard controller.sandbox.idleMinutes=10 \
+    controller.legacyWorkspaceNames=true controller.legacyWorkspaceNames=false \
+    controller.retainLegacyServingTLS=true controller.pool.profileChange=immediate \
+    controller.serviceName=standard-sandbox-controller controller.deploymentName=standard-sandbox-controller; do
+  reject helm template standard "$pkg" -n standard -f "$work/backend" --set "$option"
+done
+"$helper" "$shared" gateway > "$work/edge"
+for option in gateway.backends.standard.profile=standard gateway.serviceName=edge-sandbox-gateway; do
+  reject helm template gateway "$pkg" -n paseo-kubepools -f "$work/edge" --set "$option"
+done
+helm template standard "$pkg" -n standard -f "$work/backend" --set controller.pool.poolChange=immediate |
+  yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' |
+  jq -e '(.pools.standard.poolChange == "immediate") and
+    ([.. | objects | keys[] | select(. == "legacyWorkspaceNames" or . == "profileChange" or . == "profiles")] | length == 0)' >/dev/null
 
 render() {
   local release=$1
@@ -90,10 +78,10 @@ render standard
 references standard-pool-controller standard-pool-controller
 # The normal rollout keeps both Services and allows only one surge Pod.
 for release in standard gateway; do
-  yq -o=json 'select(.kind == "Deployment")' "$work/$release-legacy" |
+  yq -o=json 'select(.kind == "Deployment")' "$work/$release-current" |
     jq -e '.spec.strategy == {"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}' >/dev/null
 done
-test "$(yq 'select(.kind == "Deployment") | .metadata.name' "$work/gateway-legacy")" = gateway-kubepools-gateway
+test "$(yq 'select(.kind == "Deployment") | .metadata.name' "$work/gateway-current")" = gateway-kubepools-gateway
 # Exercise the exact opt-in from the guide and the disabled default.
 ! grep -q MANUAL_PARKING "$work/render"
 jq -e '[.Role.rules[].resources[]] | index("persistentvolumeclaims") == null' "$work/tree" >/dev/null
@@ -146,11 +134,11 @@ for setting in allowDirectMigration=true manualParking.enabled=local manualParki
   grep -Ei 'Gateway-only|manualParking.enabled' "$work/unexpected"
 done
 policy=$(jq -r '.ValidatingAdmissionPolicy.metadata.name' "$work/tree")
-render standard --set controller.serviceName=standard-sandbox-controller
-references standard-sandbox-controller standard-sandbox-controller
+render standard --set controller.serviceName=custom-pool-controller
+references custom-pool-controller custom-pool-controller
 test "$policy" = "$(jq -r '.ValidatingAdmissionPolicy.metadata.name' "$work/tree")"
-render standard --set controller.serviceName=standard-sandbox-controller,controller.deploymentName=standard-pool-controller,controller.suspended=true
-references standard-sandbox-controller standard-pool-controller
+render standard --set controller.serviceName=custom-pool-controller,controller.deploymentName=standard-pool-controller,controller.suspended=true
+references custom-pool-controller standard-pool-controller
 jq -e '.Deployment.spec.replicas==0 and (.Deployment.spec.template.spec.containers[0].env | any(.name=="CONTROLLER_DEPLOYMENT" and .value=="standard-pool-controller"))' "$work/tree" >/dev/null
 long=$(printf 'a%.0s' {1..53})
 render "$long"

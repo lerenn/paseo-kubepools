@@ -86,13 +86,13 @@ test("manual parking sends one validated request after the final local check", a
   const assigned = { ...c, expected: { pool: "tools", privileged: false } };
   const opted = { ...assigned, availability: true };
   const current = { workspaceId: query.workspaceId };
-  for (const holdReason of ["not_enrolled", "no_active_instance", "gateway_unavailable", "authority_unavailable"]) {
+  for (const holdReason of ["not_enrolled", "no_route", "no_active_instance", "gateway_unavailable", "authority_unavailable"]) {
     body = JSON.stringify({ ...held, operationId: undefined, holdReason });
     assert.equal((await parkingRequest(opted, "status", current)).holdReason, holdReason);
     assert.equal(availability, "1");
     assert.deepEqual(wire, { ...current, expectedProfile: "tools", expectedPrivileged: false });
   }
-  for (const holdReason of ["not_enrolled", "no_active_instance"]) {
+  for (const holdReason of ["not_enrolled", "no_route", "no_active_instance"]) {
     body = JSON.stringify({ ...held, operationId: undefined, holdReason });
     await assert.rejects(parkingRequest(assigned, "status", current));
     assert.equal(availability, undefined);

@@ -39,7 +39,7 @@ func TestWriterRetirementRequiresFreshStoppedPod(t *testing.T) {
 	err := json.Unmarshal([]byte(`{
 		"metadata":{
 			"name":"sandbox", "uid":"uid-1", "deletionTimestamp":"2026-12-01T12:00:00Z",
-			"labels":{"app.kubernetes.io/managed-by":"paseo-sandbox-controller","app.kubernetes.io/instance":"service","paseo.dev/principal":"user"},
+			"labels":{"app.kubernetes.io/managed-by":"paseo-pool-controller","app.kubernetes.io/instance":"service","paseo.dev/principal":"user"},
 			"ownerReferences":[{"kind":"Service","name":"service","uid":"service-uid"}],
 			"finalizers":["paseo.dev/session-writer"]
 		},
@@ -88,7 +88,7 @@ func TestWriterRetirementWithHostProof(t *testing.T) {
 		"metadata":{
 			"name":"sandbox", "namespace":"sandbox-ns", "uid":"uid-1", "resourceVersion":"42",
 			"deletionTimestamp":"2026-12-01T12:00:00Z",
-			"labels":{"app.kubernetes.io/managed-by":"paseo-sandbox-controller","app.kubernetes.io/instance":"service","paseo.dev/principal":"user"},
+			"labels":{"app.kubernetes.io/managed-by":"paseo-pool-controller","app.kubernetes.io/instance":"service","paseo.dev/principal":"user"},
 			"ownerReferences":[{"kind":"Service","name":"service","uid":"service-uid"}],
 			"finalizers":["paseo.dev/session-writer"]
 		},

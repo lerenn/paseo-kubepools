@@ -3,8 +3,8 @@
 {{- $deployment := include "kubepools.deploymentName" . }}
 {{- if .Release.IsUpgrade }}
   {{- $oldName := printf "%s-sandbox-controller" .Release.Name | trunc 63 | trimSuffix "-" }}
-  {{- if and (ne $oldName $name) (lookup "v1" "Service" .Release.Namespace $oldName) (not .Values.controller.suspended) (not .Values.controller.requireOwner) }}
-    {{- fail (printf "Stop the controller and migrate %s before starting its successor. See docs/naming.md." $oldName) }}
+  {{- if and (ne $oldName $name) (lookup "v1" "Service" .Release.Namespace $oldName) (not .Values.controller.suspended) }}
+    {{- fail (printf "Previous Service %s still exists. Keep the controller stopped. See docs/naming.md." $oldName) }}
   {{- end }}
   {{- if and (ne $deployment $name) (lookup "apps/v1" "Deployment" .Release.Namespace $name) }}
     {{- fail "Stop and remove the previous Deployment before changing controller.deploymentName. Keep the Service and Lease." }}
@@ -13,7 +13,6 @@
 {{- $tls := include "kubepools.backendTLSNames" . | fromJson }}
 {{- $managedTLS := $tls.managed }}
 {{- $controller := default dict .Values.controller }}
-{{- $servingSecret := coalesce $controller.tlsSecretName .Values.tlsSecretName }}
 {{- $tlsName := $tls.serving }}
 {{- $principals := .Values.principals }}
 {{- if kindIs "map" $controller.principals }}
@@ -24,24 +23,6 @@
 {{- $resources = $controller.resources }}
 {{- else if kindIs "map" .Values.resources }}
 {{- $resources = .Values.resources }}
-{{- end }}
-{{- if and $servingSecret $controller.retainLegacyServingTLS }}
-{{- fail "Use either controller.tlsSecretName or controller.retainLegacyServingTLS." }}
-{{- end }}
-{{- if $controller.retainLegacyServingTLS }}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace $tlsName }}
-{{- if not $existing }}
-{{- fail "Legacy serving TLS requires a live Helm lookup of the existing Secret. For Argo use an existing externally managed TLS Secret." }}
-{{- end }}
-apiVersion: v1
-kind: Secret
-type: kubernetes.io/tls
-metadata:
-  name: {{ $tlsName }}
-  annotations:
-    helm.sh/resource-policy: keep
-data: {{ $existing.data | toJson }}
----
 {{- end }}
 {{- if or (eq $tlsName $managedTLS) (not $controller.gatewayClientCASecretName) }}
 apiVersion: cert-manager.io/v1
@@ -85,11 +66,6 @@ spec:
 {{- $mountSelections = true }}
 {{- end }}
 {{- $_ := unset $pool "admission" }}
-{{- /* Keep the same sorted key ordering in the pod revision input. */}}
-{{- if hasKey $pool "poolChange" }}
-  {{- $_ := set $pool "profileChange" $pool.poolChange }}
-  {{- $_ := unset $pool "poolChange" }}
-{{- end }}
 {{- end }}
 {{- range $name, $principal := $principals }}
 {{- if not (and (kindIs "slice" $principal.pools) $principal.pools) }}
@@ -138,7 +114,7 @@ spec:
     {{- fail "controller.rollingUpdate.warmCompatibility requires two distinct runtime revision hashes." }}
   {{- end }}
 {{- end }}
-{{- $config := dict "requireOwner" (default false $controller.requireOwner) "legacyWorkspaceNames" (default false $controller.legacyWorkspaceNames) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
+{{- $config := dict "requireOwner" (default false $controller.requireOwner) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:

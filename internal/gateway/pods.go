@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"net/http"
 	"regexp"
 	"slices"
@@ -84,8 +83,7 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 		if result.instance != "" {
 			for _, workspace := range workspaces[result.backend] {
 				slot := podspec.WorkspaceName(workspace.route.Principal, workspace.backendWorkspace, result.instance)
-				_, legacy := workspaceid.Pair(slot)
-				slots[slot], slots[legacy] = workspace, workspace
+				slots[slot] = workspace
 			}
 		}
 		for _, pod := range result.pods {

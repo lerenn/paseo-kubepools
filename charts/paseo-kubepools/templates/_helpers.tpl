@@ -446,9 +446,6 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 {{- $managed := printf "%s-mtls" ($name | trunc 57 | trimSuffix "-") -}}
 {{- $serving := coalesce $controller.tlsSecretName .Values.tlsSecretName -}}
 {{- $tls := default $managed $serving -}}
-{{- if $controller.retainLegacyServingTLS -}}
-{{- $tls = printf "%s-tls" $name -}}
-{{- end -}}
 {{- dict "managed" $managed "serving" $tls "ca" (default $managed $controller.gatewayClientCASecretName) | toJson -}}
 {{- end -}}
 
@@ -532,7 +529,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 {{- end -}}
 
 {{- define "kubepools.installationRole" -}}
-{{- include "kubepools.normalize" . -}}
+{{- include "kubepools.checkNames" . -}}
 {{- default "gateway" (default dict .Values.installation).role -}}
 {{- end -}}
 

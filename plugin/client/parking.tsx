@@ -20,7 +20,10 @@ export type ParkingRow = {
 // An explicit lookup can enable a change only while its independently
 // observed runtime agrees. A receipt is never such an observation.
 export function agrees(progress: WorkspaceProgress, current: ParkingStatus) {
-  if (current.state === "held") return current.holdReason !== "no_active_instance" || progress.availability === "no_active_instance";
+  if (current.state === "held") {
+    return current.holdReason !== "no_active_instance" && current.holdReason !== "no_route" ||
+      progress.availability === current.holdReason;
+  }
   if (progress.checkout || progress.setup && progress.setup.state !== "done" || progress.instanceLookupError) return false;
   if (current.state === "running") return progress.sandbox === "running" && !progress.parked &&
     !progress.noVisiblePods && !progress.availability;

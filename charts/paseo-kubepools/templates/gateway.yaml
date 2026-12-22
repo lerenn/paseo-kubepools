@@ -7,7 +7,7 @@
 {{- if .Release.IsUpgrade }}
   {{- $previous := printf "%s-sandbox-gateway" (.Release.Name | trunc 47 | trimSuffix "-") }}
   {{- if and (ne $previous $name) (lookup "v1" "Service" .Release.Namespace $previous) }}
-    {{- fail (printf "Keep the existing Gateway, Lease and state claim with gateway.serviceName=%s." $previous) }}
+    {{- fail (printf "Previous Gateway %s still exists. Stop the upgrade and follow docs/naming.md." $previous) }}
   {{- end }}
 {{- end }}
 {{- if empty $gateway.backends }}

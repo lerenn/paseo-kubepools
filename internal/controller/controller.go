@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 	"maps"
 	"net/http"
 	"slices"
@@ -76,7 +75,6 @@ type workspaceClient interface {
 
 type Controller struct {
 	deployment           string
-	legacyWorkspaceNames bool
 	keys                 map[string]string
 	jobs                 jobClient
 	streams              workloadStreams
@@ -107,20 +105,10 @@ func (c *Controller) pool(principal, name string) (controllerPool, bool) {
 	return pool, exists && slices.Contains(c.principals[principal].Pools, name)
 }
 
-func (c *Controller) prefix() string {
-	if c.legacyWorkspaceNames {
-		return workspaceid.LegacyPrefix
-	}
-	return workspaceid.Prefix
-}
-
 func (c *Controller) workspaceName(call Request) string {
 	name := instanceName(c.writers.serviceName, call.Principal, call.Workspace)
 	if prior, ok := c.keys[name]; ok {
 		name = prior
-	}
-	if c.legacyWorkspaceNames {
-		_, name = workspaceid.Pair(name)
 	}
 	return name
 }

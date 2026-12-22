@@ -42,6 +42,7 @@ test("one restored assignment and four historical assignments use independent, c
       assert.equal(route.availability, true);
       assert.equal(action, "status");
       assert.deepEqual(query, { workspaceId });
+      if (mode === "no_route") return { workspaceId, state: "held", holdReason: mode };
       if (mode === "offline") throw new Error("offline");
       if (mode !== "held") return { workspaceId, state: mode };
       const current = retained;
@@ -124,7 +125,13 @@ test("one restored assignment and four historical assignments use independent, c
   assert.equal(ordinary.noVisiblePods, undefined);
   assert.equal(ordinary.availability, "not_enrolled");
   pods = [];
-  for (const transition of ["parking", "queued", "restoring", "parked", "running", "offline"]) {
+  mode = "no_route";
+  const freshInstall = await one();
+  assert.equal(freshInstall.availability, "no_route");
+  assert.equal(freshInstall.sandbox, "unknown");
+  assert.ok(!freshInstall.parked);
+  // A launch must be visible on the next poll without a refusal cooldown.
+  for (const transition of ["running", "parking", "queued", "restoring", "parked", "running", "offline"]) {
     mode = transition;
     const observed = await one();
     assert.equal(!!observed.parked, mode === "parked");

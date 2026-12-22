@@ -12,6 +12,7 @@ import (
 
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 )
 
 type Kubernetes interface {
@@ -106,7 +107,7 @@ func check(pod *leadership.WorkspacePod, options Options, owner string) (string,
 		return "", 0, fmt.Errorf("Pod identity changed; check the current name and UID")
 	}
 	owned := owner != "" && slices.ContainsFunc(metadata.Owners, func(ref leadership.Owner) bool { return ref.UID == owner })
-	if !owned || (metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-pool-controller" && metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-sandbox-controller") ||
+	if !owned || !workspaceid.Valid(metadata.Name) || metadata.Labels["app.kubernetes.io/managed-by"] != "paseo-pool-controller" ||
 		metadata.Labels["app.kubernetes.io/instance"] != options.Service {
 		return "", 0, fmt.Errorf("Pod %s is not a workspace of this controller", options.Pod)
 	}
@@ -117,7 +118,7 @@ func check(pod *leadership.WorkspacePod, options Options, owner string) (string,
 	if !claimed && metadata.Labels["paseo.dev/pool"] == "" {
 		workspace = metadata.Name
 	}
-	if workspace == "" || metadata.DeletionTimestamp == nil || pod.SessionWriterStopped() ||
+	if !workspaceid.Valid(workspace) || metadata.DeletionTimestamp == nil || pod.SessionWriterStopped() ||
 		options.Now.Sub(*metadata.DeletionTimestamp) < 10*time.Minute {
 		return "", 0, fmt.Errorf("Pod %s is not a stuck workspace writer that has been terminating for at least 10 minutes", options.Pod)
 	}

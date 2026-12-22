@@ -14,7 +14,7 @@ export type ParkingQuery = z.infer<typeof parkingQuery>;
 export type ParkingChange = z.infer<typeof parkingChange>;
 
 const refusal = z.enum(["gateway_unavailable", "authority_unavailable", "operation_conflict", "revision_changed", "not_eligible"]);
-const availabilityReason = z.enum(["not_enrolled", "no_active_instance"]);
+const availabilityReason = z.enum(["not_enrolled", "no_route", "no_active_instance"]);
 export const parkingStatus = z.strictObject({
   workspaceId: parkingId,
   revision: z.union([revision, z.literal("unavailable")]),

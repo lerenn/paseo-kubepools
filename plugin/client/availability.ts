@@ -4,6 +4,7 @@ import { launchLabel } from "./worktree-setup.js";
 export function parkingExplanation(reason?: string) {
   switch (reason) {
     case "not_enrolled": return "Parking is not enabled for this workspace.";
+    case "no_route": return "Parking is unavailable until you launch this workspace.";
     case "no_active_instance": return "Parking requires a running workspace. Its retained session stays on this pool.";
     case "authority_unavailable": return "The controller could not verify parking status.";
     case "gateway_unavailable": return "The Gateway could not verify parking availability.";
@@ -33,6 +34,7 @@ export function workspaceDisplay(row?: WorkspaceProgress, reconnecting = false) 
     const transition = { parking: "Parking", queued: "Queued", restoring: "Restoring" }[reason];
     return { phase: transition, badge: transition };
   }
+  if (reason === "no_route") return { phase: "No active route", badge: "No active route", explanation };
   if (reason === "no_active_instance") return { phase: "No active Pod", badge: "No active Pod", explanation };
   if (reason === "not_enrolled") return { phase: row.noVisiblePods ? "No visible Pods" : phase, badge: "Parking off", explanation };
   if (row.noVisiblePods) return { phase: "No visible Pods", badge: "No visible Pods",

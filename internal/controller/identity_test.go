@@ -17,31 +17,30 @@ import (
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
 	"github.com/lerenn/paseo-kubepools/internal/poolconfig"
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
-	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 )
 
 func TestDrainedWorkspaceKeepsItsKey(t *testing.T) {
 	f := newManual(t, parkingPool)
-	current, old := workspaceid.Pair(f.name)
-	if !strings.HasPrefix(f.name, "workspace-") || current == old {
-		t.Fatal(f.name)
+	current := f.name
+	if !strings.HasPrefix(current, "workspace-") {
+		t.Fatal(current)
 	}
 	s := f.c.store
-	if err := s.PrepareSlot(old); err != nil {
+	if err := s.PrepareSlot(current); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Activate(old, old, f.c.pools["tools"].mappings); err != nil {
+	if err := s.Activate(current, current, f.c.pools["tools"].mappings); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Retire(old, old); err != nil {
+	if err := s.Retire(current, current); err != nil {
 		t.Fatal(err)
 	}
-	s.Created(old)
+	s.Created(current)
 	f.c.deployment = "renamed-pool-controller"
-	if got, pod, err := f.c.find(t.Context(), "worker", f.c.workspaceName(f.call)); err != nil || got != old || pod != nil {
+	if got, pod, err := f.c.find(t.Context(), "worker", f.c.workspaceName(f.call)); err != nil || got != current || pod != nil {
 		t.Fatal(got, err)
 	}
-	release, err := f.c.locks.acquire(t.Context(), old)
+	release, err := f.c.locks.acquire(t.Context(), current)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,11 +50,8 @@ func TestDrainedWorkspaceKeepsItsKey(t *testing.T) {
 		t.Fatal("independent writer lock")
 	}
 	release()
-	if err = os.Mkdir(filepath.Join(f.root, "workspaces", current), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = f.c.Launch(t.Context(), f.call); err == nil || f.api.creates != 0 {
-		t.Fatal("duplicate ownership permitted")
+	if _, err = f.c.Launch(t.Context(), f.call); err != nil || f.api.creates != 1 {
+		t.Fatal("cannot reuse canonical session", err)
 	}
 }
 
@@ -71,65 +67,86 @@ func (a assignedInventory) ListWorkspacePods(_ context.Context, selector string)
 	return []leadership.WorkspacePod{*a.pod}, nil
 }
 
-func TestMixedWarmSlotAndWriterSweep(t *testing.T) {
-	for _, physicalPrefix := range []string{"sbx-", "workspace-"} {
-		for _, assignmentPrefix := range []string{"sbx-", "workspace-"} {
-			t.Run(physicalPrefix+assignmentPrefix, func(t *testing.T) {
-				f := newManual(t, parkingPool)
-				s := f.c.store
-				physical := physicalPrefix + strings.Repeat("a", 32)
-				assignment := assignmentPrefix + strings.TrimPrefix(f.name, "workspace-")
-				m, err := f.c.pools["tools"].build(physical, "worker", f.call.Body, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				pod, err := f.api.CreateWorkspace(t.Context(), m.object)
-				if err != nil {
-					t.Fatal(err)
-				}
-				pod.Metadata.Labels[poolLabel] = "tools"
-				pod.Metadata.Labels[assignmentLabel] = assignment
-				if physicalPrefix == "sbx-" {
-					pod.Metadata.Labels[managedLabel] = legacyManager
-				}
-				inventory := assignedInventory{f.api}
-				f.c.warm.client = inventory
-				f.c.writers.client = inventory
-				if err = s.PrepareSlot(physical); err != nil {
-					t.Fatal(err)
-				}
-				if err = s.Activate(physical, assignment, f.c.pools["tools"].mappings); err != nil {
-					t.Fatal(err)
-				}
-				s.Created(physical)
-				inode, err := s.SessionInode(assignment, physical)
-				if err != nil {
-					t.Fatal(err)
-				}
-				name, p, err := f.c.find(t.Context(), "worker", f.name)
-				if err != nil || name != assignment || p == nil || p.Metadata.Name != physical {
-					t.Fatal("wrong workspace", name, err)
-				}
-				if path, err := sessionstorage.SlotSubPath(physical); err != nil || path != "data/slots/"+physical {
-					t.Fatal(path, err)
-				}
-				pod.Metadata.Owners[0].UID = "different"
-				if _, _, err = f.c.find(t.Context(), "worker", f.name); err == nil {
-					t.Fatal("foreign owner accepted")
-				}
-				pod.Metadata.Owners[0].UID = "service"
-				if err = f.api.DeleteWorkspace(t.Context(), pod, true); err != nil {
-					t.Fatal(err)
-				}
-				stoppedContainers(t, pod)
-				if err = f.c.writers.retireWriters(t.Context(), func() error { return nil }); err != nil {
-					t.Fatal(err)
-				}
-				if got, err := s.SessionInode(assignment, ""); err != nil || got != inode || f.api.pod != nil {
-					t.Fatalf("writer sweep lost session %d %v", got, err)
-				}
-			})
-		}
+func TestRejectOldPodKeysBeforeLeadership(t *testing.T) {
+	f := newManual(t, parkingPool)
+	f.c.client = assignedInventory{f.api}
+	if err := f.c.checkInstanceKeys(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.Launch(t.Context(), f.call); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.checkInstanceKeys(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p := &f.api.pod.Metadata
+	old := "sbx-" + strings.Repeat("a", 32)
+	p.Name = old
+	if f.c.checkInstanceKeys(t.Context()) == nil {
+		t.Fatal("old physical name accepted")
+	}
+	p.Name = f.name
+	p.Labels[assignmentLabel] = old
+	if f.c.checkInstanceKeys(t.Context()) == nil {
+		t.Fatal("old assignment accepted")
+	}
+	delete(p.Labels, assignmentLabel)
+	p.Labels[managedLabel] = "paseo-sandbox-controller"
+	if f.c.checkInstanceKeys(t.Context()) == nil || f.c.writers.owns(f.api.pod, "worker") {
+		t.Fatal("old owner accepted")
+	}
+}
+
+func TestDistinctWarmSlotAndWriterSweep(t *testing.T) {
+	f := newManual(t, parkingPool)
+	s := f.c.store
+	physical := "workspace-" + strings.Repeat("a", 32)
+	assignment := f.name
+	m, err := f.c.pools["tools"].build(physical, "worker", f.call.Body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, err := f.api.CreateWorkspace(t.Context(), m.object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Metadata.Labels[poolLabel] = "tools"
+	pod.Metadata.Labels[assignmentLabel] = assignment
+	inventory := assignedInventory{f.api}
+	f.c.warm.client = inventory
+	f.c.writers.client = inventory
+	if err = s.PrepareSlot(physical); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Activate(physical, assignment, f.c.pools["tools"].mappings); err != nil {
+		t.Fatal(err)
+	}
+	s.Created(physical)
+	inode, err := s.SessionInode(assignment, physical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, p, err := f.c.find(t.Context(), "worker", f.name)
+	if err != nil || name != assignment || p == nil || p.Metadata.Name != physical {
+		t.Fatal("wrong workspace", name, err)
+	}
+	if path, err := sessionstorage.SlotSubPath(physical); err != nil || path != "data/slots/"+physical {
+		t.Fatal(path, err)
+	}
+	pod.Metadata.Owners[0].UID = "different"
+	if _, _, err = f.c.find(t.Context(), "worker", f.name); err == nil {
+		t.Fatal("foreign owner accepted")
+	}
+	pod.Metadata.Owners[0].UID = "service"
+	if err = f.api.DeleteWorkspace(t.Context(), pod, true); err != nil {
+		t.Fatal(err)
+	}
+	stoppedContainers(t, pod)
+	if err = f.c.writers.retireWriters(t.Context(), func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SessionInode(assignment, ""); err != nil || got != inode || f.api.pod != nil {
+		t.Fatalf("writer sweep lost session %d %v", got, err)
 	}
 }
 
@@ -149,7 +166,7 @@ func transferAndResume(t *testing.T, rounds int) {
 		}
 		return TransferEndpoint{Name: name, UID: uid, Origin: "https://" + host + ":443", Pools: map[string]json.RawMessage{"tools": json.RawMessage(pool)}}
 	}
-	plan := TransferPlan{Namespace: "team", Backend: "tools", SessionClaim: "sessions", PodRevision: strings.Repeat("c", 64), From: endpoint("tools-sandbox-controller", "one"), To: endpoint("tools-pool-controller", "two"), Claims: map[string]claimPin{}, Selections: map[string]map[string]string{}, ActiveWriters: []string{}, ActiveLeases: []string{}, Pods: []string{}, Jobs: []string{}}
+	plan := TransferPlan{Namespace: "team", Backend: "tools", SessionClaim: "sessions", PodRevision: strings.Repeat("c", 64), From: endpoint("primary-pool-controller", "one"), To: endpoint("tools-pool-controller", "two"), Claims: map[string]claimPin{}, Selections: map[string]map[string]string{}, ActiveWriters: []string{}, ActiveLeases: []string{}, Pods: []string{}, Jobs: []string{}}
 	routes := gateway.RouteStore{Directory: t.TempDir()}
 	route := gateway.Record{Backend: "tools", Alias: "tools", Pool: "tools", Principal: "worker", Origin: plan.From.origin()}
 	key := gateway.WorkspaceKey("client", "sbx-unrelated")
@@ -174,29 +191,18 @@ func transferAndResume(t *testing.T, rounds int) {
 		f.c.releaseRevision = plan.PodRevision
 	}
 	use(plan.From)
-	f.c.legacyWorkspaceNames = true
 	f.name = f.c.workspaceName(f.call)
 	if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 		t.Fatal(err)
 	}
 	original := f.api.pod
 	f.park(t)
-	f.c.legacyWorkspaceNames = false
 	inode, err := s.SessionInode(f.name, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Model a historical receipt issued before the managed-by label changed.
 	r, seq, err := f.c.parkingRecord(f.name)
 	if err != nil {
-		t.Fatal(err)
-	}
-	plan.From.LegacyLabels = true
-	r.Launch.Shape, err = plan.From.shape(f.c, r.Launch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.AppendParking(f.name, seq, wireJSON(r)); err != nil {
 		t.Fatal(err)
 	}
 	readRoutes := func() (RouteExport, error) {
@@ -220,7 +226,7 @@ func transferAndResume(t *testing.T, rounds int) {
 	badRecord := r
 	badRecord.Launch.Claims = maps.Clone(r.Launch.Claims)
 	delete(badRecord.Launch.Claims, "data")
-	last := filepath.Join(f.root, "parking-"+f.name, strconv.Itoa(seq+1))
+	last := filepath.Join(f.root, "parking-"+f.name, strconv.Itoa(seq))
 	if err = os.WriteFile(last, wireJSON(badRecord), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +240,7 @@ func transferAndResume(t *testing.T, rounds int) {
 	}
 	unchanged()
 	for _, change := range []func(*TransferPlan){
-		func(p *TransferPlan) { p.To.LegacyLabels = true },
+		func(p *TransferPlan) { p.To = endpoint("previous-sandbox-controller", "two") },
 		func(p *TransferPlan) { p.Inventory[0].Metadata.UID = p.Inventory[1].Metadata.UID },
 		func(p *TransferPlan) { p.Inventory[0].Spec.VolumeName = p.Inventory[1].Spec.VolumeName },
 		func(p *TransferPlan) { p.ActiveWriters = []string{"previous"} },
@@ -327,17 +333,10 @@ func transferAndResume(t *testing.T, rounds int) {
 		}
 		use(plan.To)
 		f.c.keys = owner.Keys
-		f.c.legacyWorkspaceNames = i == 1
 		if !f.status(t, "").CanRequeue {
 			t.Fatal("destination cannot resume")
 		}
 		plan.From, plan.To = plan.To, plan.From
-		if i == 0 {
-			if _, err := plan.Transfer(s, readRoutes, ""); err == nil {
-				t.Fatal("legacy-label destination accepted")
-			}
-			plan.To.LegacyLabels = false
-		}
 	}
 	if _, err = f.c.Launch(t.Context(), f.call); err == nil || f.api.creates != 1 {
 		t.Fatal("automatic replacement")
@@ -501,13 +500,13 @@ func testCommitRecovery(t *testing.T, f *manualFixture, p TransferPlan, routes g
 	}
 }
 
-func TestPoolKeyCutoverKeepsBothRevisions(t *testing.T) {
+func TestPoolRevisionsPreserveFieldOrder(t *testing.T) {
 	// Use a complete controller fixture so the assertion also exercises the
 	// same validation, revision stamps and replacement decision as startup.
 	load := func(config string) controllerPool {
 		t.Helper()
-		source, err := poolconfig.Normalize([]byte(config), false)
-		if err != nil {
+		source := []byte(config)
+		if err := poolconfig.Validate(source, false); err != nil {
 			t.Fatal(err)
 		}
 		var cfg controllerConfig
@@ -520,36 +519,15 @@ func TestPoolKeyCutoverKeepsBothRevisions(t *testing.T) {
 		}
 		return pools["tools"]
 	}
-	old := func(def string) string { return `"profiles":{"tools":` + def + `}` }
-	current := func(def string) string { return `"pools":{"tools":` + def + `}` }
-	legacy := load("{" + old(parkingPool) + "}")
-	f := newManual(t, parkingPool)
-	for _, config := range []string{"{" + old(parkingPool) + "," + current(parkingPool) + "}", "{" + current(parkingPool) + "}"} {
-		got := load(config)
-		if got.executionRevision != legacy.executionRevision || got.settingsRevision != legacy.settingsRevision {
-			t.Fatal("an alias changed the execution or settings revision")
-		}
-		f.c.pools["tools"] = got
-		for annotation, stamp := range map[string]string{executionRevisionAnnotation: legacy.executionRevision, settingsAnnotation: legacy.settingsRevision} {
-			pod := &leadership.WorkspacePod{}
-			pod.Metadata.Annotations = map[string]string{poolAnnotation: "tools", annotation: stamp}
-			if item := f.c.stale(pod, "worker", f.name); item != nil {
-				t.Fatal("alias triggered replacement", item)
-			}
-		}
-	}
+	current := func(def string) string { return "\"pools\":{\"tools\":" + def + "}" }
+	original := load("{" + current(parkingPool) + "}")
 	image := `"image":"sandbox:test"`
 	worktree := `"worktree":{"claimName":"trees","basePath":"/workspace","subPath":"projects","pathDepth":1}`
 	swapped := strings.NewReplacer(image, worktree, worktree, image).Replace(parkingPool)
 	for _, reordered := range []string{swapped, strings.Replace(parkingPool, `"claimName":"trees","basePath":"/workspace"`, `"basePath":"/workspace","claimName":"trees"`, 1)} {
 		got := load("{" + current(reordered) + "}")
-		if got.executionRevision == legacy.executionRevision || got.settingsRevision == legacy.settingsRevision {
+		if got.executionRevision == original.executionRevision || got.settingsRevision == original.settingsRevision {
 			t.Fatal("lost the historical ordered hash contract")
-		}
-		for _, mixed := range []string{old(parkingPool) + "," + current(reordered), current(parkingPool) + "," + old(reordered)} {
-			if _, err := poolconfig.Normalize([]byte("{"+mixed+"}"), false); err == nil || !strings.Contains(err.Error(), "original field order") {
-				t.Fatal("missing field order guidance", err)
-			}
 		}
 	}
 }

@@ -34,8 +34,7 @@ func run(signals context.Context) error {
 		return err
 	}
 	var config gateway.Config
-	raw, err = poolconfig.Normalize(raw, true)
-	if err != nil {
+	if err := poolconfig.Validate(raw, true); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {

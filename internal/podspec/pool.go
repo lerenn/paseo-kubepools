@@ -106,7 +106,7 @@ type Pool struct {
 	IdleMinutes            *int             `json:"idleMinutes"`
 	WarmPoolCount          int              `json:"warmPoolCount"`
 	WarmPoolSizing         *WarmPoolSizing  `json:"warmPoolSizing"`
-	PoolChange             string           `json:"profileChange"`
+	PoolChange             string           `json:"poolChange"`
 	Worktree               Volume           `json:"worktree"`
 	Repository             *Volume          `json:"repository"`
 	Container              Object           `json:"container"`
@@ -289,17 +289,10 @@ func DecodePool(id string, input json.RawMessage) (Pool, error) {
 	if err := json.Unmarshal(input, &fields); err != nil {
 		return p, err
 	}
-	if change, ok := fields["poolChange"]; ok {
-		legacy := p.PoolChange
-		if err := json.Unmarshal(change, &p.PoolChange); err != nil {
-			return p, err
-		}
-		if old, ok := fields["profileChange"]; ok && (legacy != p.PoolChange || bytes.Equal(old, []byte("null"))) {
-			return p, errors.New("poolChange and profileChange must agree")
-		}
-		fields["profileChange"] = change
+	if _, ok := fields["profileChange"]; ok {
+		return p, errors.New("profileChange was removed, use poolChange")
 	}
-	for _, key := range []string{"label", "description", "idleMinutes", "appendPrivilegedSuffix", "profileChange",
+	for _, key := range []string{"label", "description", "idleMinutes", "appendPrivilegedSuffix", "poolChange",
 		"warmPoolCount", "warmPoolSizing", "sharedHome", "ssh", "optionalMounts", "sessionPersistence", "mcpRelay"} {
 		if bytes.Equal(fields[key], []byte("null")) {
 			return p, fmt.Errorf("pool %s cannot be null", key)
@@ -317,7 +310,7 @@ func DecodePool(id string, input json.RawMessage) (Pool, error) {
 	if _, exists := fields["description"]; exists && (strings.TrimSpace(p.Description) == "" || len(utf16.Encode([]rune(p.Description))) > 200 || controlChar.MatchString(p.Description)) {
 		return p, errors.New("pool description must be one line of 1 to 200 characters")
 	}
-	if _, exists := fields["profileChange"]; exists && !slices.Contains([]string{"graceful", "immediate"}, p.PoolChange) {
+	if _, exists := fields["poolChange"]; exists && !slices.Contains([]string{"graceful", "immediate"}, p.PoolChange) {
 		return p, errors.New("poolChange must be graceful or immediate")
 	}
 	if (p.IdleMinutes != nil && *p.IdleMinutes < 0) || p.WarmPoolCount < 0 || p.WarmPoolCount > 64 {

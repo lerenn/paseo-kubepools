@@ -39,23 +39,18 @@ export const namedConnectionSchema = connectionSchema.safeExtend({
 export const poolRequiredMessage =
   "Select an authorized pool in New workspace → Execution when creating a workspace in a pool.";
 
-// Translate only the documented keys, before Zod can strip unknown input.
-// These settings are scalars or ordered lists of strings. Keep false and [] explicit.
-function alias(key: string, legacy: string) {
+// Fail before Zod strips a removed key. Dropping a pool restriction can
+// change the execution target or broaden worktree setup permissions.
+function rejectRemoved(old: string, key: string) {
   return (input: unknown, ctx: z.RefinementCtx) => {
-    if (!input || typeof input !== "object" || Array.isArray(input) || !Object.hasOwn(input, legacy)) return input;
-    const { [legacy]: value, ...rest } = input as Record<string, unknown>;
-    if (Object.hasOwn(rest, key)) {
-      const current = rest[key];
-      if (current === value || (Array.isArray(current) && Array.isArray(value) &&
-          current.length === value.length && current.every((item, index) => item === value[index]))) return rest;
-      ctx.addIssue({ code: "custom", path: [key], message: key + " and " + legacy + " must agree." });
+    if (input && typeof input === "object" && Object.hasOwn(input, old)) {
+      ctx.addIssue({ code: "custom", path: [old], message: "Replace " + old + " with " + key + " before upgrading." });
       return z.NEVER;
     }
-    return { ...rest, [key]: value };
+    return input;
   };
 }
-const routePool = alias("pool", "profile");
+const routePool = rejectRemoved("profile", "pool");
 
 export const executionChoice = z.union([
   z.literal("local"),
@@ -63,7 +58,7 @@ export const executionChoice = z.union([
 ]);
 
 // Daemon-side worktree setup for a repository (server/worktree-setup.ts).
-export const worktreeSetupEntry = z.preprocess(alias("pools", "profiles"), z.object({
+export const worktreeSetupEntry = z.preprocess(rejectRemoved("profiles", "pools"), z.object({
   // "host/owner/repo" matched on the source checkout's origin, or the source checkout's absolute path.
   repository: z.string().trim().min(3).max(300),
   // "<connection>/<pool>" pairs; all pools when omitted.
@@ -77,7 +72,7 @@ export const worktreeSetupEntry = z.preprocess(alias("pools", "profiles"), z.obj
   baseBranches: z.array(z.string().regex(/^(\*|[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)$/).max(200)).min(1).max(20).optional(),
 }));
 
-export const settingsSchema = z.preprocess(alias("requirePool", "requireSandboxProfile"), z.object({
+export const settingsSchema = z.preprocess(rejectRemoved("requireSandboxProfile", "requirePool"), z.object({
   defaultExecution: executionChoice.nullable().default(null),
   requirePool: z.boolean().default(false),
   controllerHandoffDeadlineSeconds: z.number().int().min(1).max(3600).optional(),

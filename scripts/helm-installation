@@ -17,32 +17,22 @@ esac
 
 export PASEO_HELM_COMPONENT="$component" PASEO_HELM_ROLE="$role"
 
-# Resolve shared-input aliases before selecting one release. The chart handles
-# direct and releases.* values. Restrict key changes to these exact scopes.
-normalized=$(mktemp)
+# Reject obsolete keys before pick() can silently discard a grant, pool or
+# controller option. Release-specific values are checked again by the chart.
 filtered=$(mktemp)
-trap 'rm -f -- "$normalized" "$filtered"' EXIT
+trap 'rm -f -- "$filtered"' EXIT
 yq -e '
-  select([.poolDefaults, .sandbox, .controllers[]?.pool, .controllers[]?.profile] |
-    all_c(((has("poolChange") and has("profileChange")) | not) or (.poolChange == .profileChange))) |
-  ((select(has("sandbox")) | .sandbox, select(has("poolDefaults")) | .poolDefaults,
-    select(has("controllers")) | .controllers[] | select(has("profile")) | .profile, select(has("controllers")) | .controllers[] | select(has("pool")) | .pool) |
-    select(has("profileChange"))) |= (.poolChange = .profileChange | del(.profileChange)) |
-  select(((has("sandbox") and has("poolDefaults")) | not) or
-    ((.sandbox | sort_keys(..) | to_json(0)) == (.poolDefaults | sort_keys(..) | to_json(0)))) |
-  select((.controllers // {}) | to_entries | map(.value) | all_c(
-    ((has("profiles") or has("sandbox")) | not) and
-    (((has("profile") and has("pool")) | not) or
-     ((.profile | sort_keys(..) | to_json(0)) == (.pool | sort_keys(..) | to_json(0)))))) |
-  del(select(has("poolDefaults")) | .sandbox) |
-  del(.controllers[]? | select(has("pool")) | .profile) |
-  (select(has("sandbox")) | .sandbox | key) = "poolDefaults" |
-  (select(has("controllers")) | .controllers[] | select(has("profile")) | .profile | key) = "pool"
-' -- "$values" > "$normalized" || {
-  echo "poolDefaults and sandbox must agree, as must controllers.<id>.pool and profile, and poolChange and profileChange. Shared defaults belong at the root." >&2
+  [., .controllers[]?] | all_c(
+    ((has("sandbox") or has("profile") or has("profiles") or
+     has("legacyWorkspaceNames") or has("retainLegacyServingTLS")) | not) and
+    ([.poolDefaults, .pool] | all_c(has("profileChange") | not)) and
+    ([.principals[]?] | all_c(has("profiles") | not)) and
+    ((.serviceName // "") | test("-sandbox-(controller|gateway)$") | not) and
+    ((.deploymentName // "") | test("-sandbox-controller$") | not)
+  )' -- "$values" >/dev/null || {
+  echo "Removed naming option. Use poolDefaults, pool, pools and poolChange. See docs/naming.md before upgrading." >&2
   exit 1
 }
-values=$normalized
 
 select_values() {
   yq eval -e '
@@ -86,8 +76,8 @@ select_values() {
         (pick(["imageRepository", "imagePullSecrets", "internalTLS"]) | del(.internalTLS.bootstrap, .internalTLS.clusterResourceNamespace)) *
         ($backend | pick(["imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"])) +
         ($backend | pick(["deploymentImage"]) | with_entries(.key = "image")) +
-        {"controller": ($backend | pick(["image", "serviceName", "deploymentName", "suspended", "requireOwner", "legacyWorkspaceNames", "manualParking", "pool", "principals", "resources", "tlsSecretName",
-          "gatewayClientCASecretName", "allowDirectMigration", "retainLegacyServingTLS", "sessionStorage", "rollingUpdate", "drainGraceMs"]))}
+        {"controller": ($backend | pick(["image", "serviceName", "deploymentName", "suspended", "requireOwner", "manualParking", "pool", "principals", "resources", "tlsSecretName",
+          "gatewayClientCASecretName", "allowDirectMigration", "sessionStorage", "rollingUpdate", "drainGraceMs"]))}
       )
     ) | .installation.role = strenv(PASEO_HELM_ROLE)
   ' -- "$values" || {

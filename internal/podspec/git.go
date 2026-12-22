@@ -255,6 +255,5 @@ func hashString(value string) string {
 
 // EnrollmentKey belongs to the immutable v1 external parking protocol.
 func EnrollmentKey(principal, workspace, service string) string {
-	_, key := workspaceid.Pair(WorkspaceName(principal, workspace, service))
-	return key
+	return "sbx-" + strings.TrimPrefix(WorkspaceName(principal, workspace, service), workspaceid.Prefix)
 }

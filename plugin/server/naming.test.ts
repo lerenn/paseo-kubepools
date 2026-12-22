@@ -5,33 +5,34 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
 import { settingsSchema } from "../shared/settings.js";
-import { instanceLabel } from "../shared/instance.js";
 
-test("old settings and saved choices retain the exact logical workspace ID", () => {
-  const id = "sbx-" + "7".repeat(32);
+test("removed settings cannot silently change routing or broaden setup", () => {
+  const id = "wks_example";
   const old = { connectionId: "standard", profile: "tools", privileged: false };
   const current = { connectionId: "standard", pool: "tools", privileged: false };
   const setup = { repository: "/tree", command: ["setup"] };
   const connections = [{ id: "standard", name: "Standard", gateway: true }];
-  const previous = settingsSchema.parse({ connections, requireSandboxProfile: true, defaultExecution: old,
-    workspaces: [{ id, ...old }], worktreeSetup: [{ ...setup, profiles: ["standard/tools"] }] });
-  const expected = settingsSchema.parse({ connections, requirePool: true, defaultExecution: current,
-    workspaces: [{ id, ...current }], worktreeSetup: [{ ...setup, pools: ["standard/tools"] }] });
-  assert.deepEqual(previous, expected);
-  assert.deepEqual(withWorkspaceExecution(settingsSchema.parse({}), [{ id, metadata: { [executionKey]: old } }]).workspaces,
-    [{ id, ...current }]);
-  assert.deepEqual(settingsSchema.parse({ connections, requirePool: true, requireSandboxProfile: true,
-    defaultExecution: { ...old, ...current }, workspaces: [{ id, ...old, ...current }],
-    worktreeSetup: [{ ...setup, profiles: ["standard/tools"], pools: ["standard/tools"] }] }), expected);
-  assert.equal(settingsSchema.parse({ requirePool: false, requireSandboxProfile: false }).requirePool, false);
-  assert.deepEqual(settingsSchema.parse({ worktreeSetup: [{ ...setup, pools: [], profiles: [] }] }).worktreeSetup[0]?.pools, []);
-  for (const conflict of [{ requirePool: false, requireSandboxProfile: true },
-    { defaultExecution: { ...old, pool: "other" } }, { workspaces: [{ id, ...old, pool: "other" }] },
-    { worktreeSetup: [{ ...setup, pools: ["standard/tools"], profiles: [] }] }]) {
-    assert.equal(settingsSchema.safeParse({ connections, ...conflict }).success, false);
-  }
-  assert.equal(instanceLabel(id), "workspace-" + "7".repeat(32));
-  for (const literal of ["sbx-custom", id + "7", id.toUpperCase(), "ws-12"]) assert.equal(instanceLabel(literal), literal);
+  for (const input of [
+    { requireSandboxProfile: true }, { requirePool: false, requireSandboxProfile: false },
+    { defaultExecution: old }, { defaultExecution: { ...old, ...current } },
+    { workspaces: [{ id, ...old }] }, { workspaces: [{ id, ...old, ...current }] },
+    { worktreeSetup: [{ ...setup, profiles: ["standard/tools"] }] },
+    { worktreeSetup: [{ ...setup, pools: [], profiles: [] }] },
+  ]) assert.equal(settingsSchema.safeParse({ connections, ...input }).success, false);
+  assert.throws(() => withWorkspaceExecution(settingsSchema.parse({}), [{ id, metadata: { [executionKey]: old } }]));
+});
+
+test("canonical choices preserve opaque IDs, privileges and host overrides", () => {
+  const connections = [{ id: "standard", name: "Standard", gateway: true }];
+  const assignments = Array.from({ length: 8 }, (_, index) => ({
+    id: "wks_example_" + index,
+    connectionId: "standard", pool: "tools", privileged: index === 1,
+  }));
+  const entries = assignments.map(({ id, ...choice }) => ({ id, metadata: { [executionKey]: choice } }));
+  assert.deepEqual(withWorkspaceExecution(settingsSchema.parse({ connections }), entries).workspaces, assignments);
+  const override = { ...assignments[0]!, pool: "other", privileged: true };
+  const config = settingsSchema.parse({ connections, localWorkspaces: [assignments[1]!.id], workspaces: [override] });
+  assert.deepEqual(withWorkspaceExecution(config, entries).workspaces, [override, ...assignments.slice(2)]);
 });
 
 test("KubePools registration keeps the installed plugin and screen IDs", async (t) => {
@@ -56,10 +57,11 @@ test("KubePools registration keeps the installed plugin and screen IDs", async (
     } } as unknown as Parameters<typeof contribute>[0])();
 });
 
-test("the launcher accepts matching pool flags and rejects conflicting values", () => {
+test("the launcher requires canonical pool flags", () => {
   const cli = fileURLToPath(new URL("../launcher/workspace-exec.mjs", import.meta.url));
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" }).stderr;
-  for (const flag of ["--profile", "--pool"]) assert.match(run(flag, "tools"), /--url.*required/);
-  assert.match(run("--profile", "tools", "--pool", "tools"), /--url.*required/);
-  assert.match(run("--pool", "tools", "--profile", "other"), /must agree/);
+  assert.match(run("--pool", "tools"), /--url.*required/);
+  assert.match(run("--profile", "tools"), /removed.*--pool/);
+  assert.match(run("--pool", "tools", "--profile", "tools"), /removed.*--pool/);
+  assert.match(run("--pool", "tools", "--pool", "other"), /Conflicting --pool/);
 });

@@ -2,7 +2,6 @@ import { Text, View } from "react-native";
 import { useQuery } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { instanceLabel } from "../shared/instance.js";
 import { podsList } from "../shared/contracts.js";
 import { Badge, Button, Card, type Theme } from "./components.js";
 
@@ -110,7 +109,7 @@ export function PodsPage({ hostId, theme, revision, configured }: {
                 <View key={JSON.stringify([pod.connectionId, pod.controller, pod.namespace, pod.name])} role="row"
                   style={{ flexDirection: "row", borderTopWidth: 1, borderColor }}>
                   <View role="rowheader" style={{ width: columns[0][1], flexGrow: 1, padding: 10 }}>
-                    <Text style={[text, { color: theme.colors.foreground, fontWeight: "600" }]} selectable>{instanceLabel(pod.name)}</Text>
+                    <Text style={[text, { color: theme.colors.foreground, fontWeight: "600" }]} selectable>{pod.name}</Text>
                     <Text style={text}>{`${pod.pool} · ${pod.connectionName} · ${pod.controller}`}</Text>
                   </View>
                   <Text role="cell" style={[text, { width: columns[1][1], flexGrow: 1, padding: 10 }]} selectable>{pod.namespace}</Text>

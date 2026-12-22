@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	firstPod  = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	secondPod = "sbx-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	workspace = "sbx-cccccccccccccccccccccccccccccccc"
+	firstPod  = "workspace-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	secondPod = "workspace-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	workspace = "workspace-cccccccccccccccccccccccccccccccc"
 )
 
 func testStore(t *testing.T) (*Store, string) {
@@ -183,6 +183,35 @@ func TestRecoverTranscriptAcrossInterruptedMoves(t *testing.T) {
 				if _, err := os.Lstat(absent); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("retirement should remove %s, got %v", absent, err)
 				}
+			}
+		})
+	}
+}
+
+func TestRejectIncompatibleStorageBeforeLeadership(t *testing.T) {
+	const old = "sbx-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := SlotSubPath(old); err == nil {
+		t.Fatal("old physical slot accepted")
+	}
+	for _, path := range []string{"workspaces/" + old, "parking-" + old, "slots/" + old, "bindings/" + old, "bindings/" + workspace} {
+		t.Run(path, func(t *testing.T) {
+			s, root := testStore(t)
+			if err := s.CheckInstanceKeys(); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(root, path)
+			if filepath.Dir(target) == s.bindings {
+				if err := os.Symlink(old, target); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Mkdir(target, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CheckInstanceKeys(); err == nil {
+				t.Fatal("incompatible store accepted")
+			}
+			if _, err := os.Lstat(target); err != nil {
+				t.Fatal("modified old key", err)
 			}
 		})
 	}

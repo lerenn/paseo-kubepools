@@ -41,6 +41,7 @@ type BackendTransport interface {
 type Gateway struct {
 	policy   *Policy
 	store    RouteStore
+	storeDir os.FileInfo
 	upstream BackendTransport
 	leader   MutationLeader
 	draining atomic.Bool
@@ -55,7 +56,9 @@ type workspaceLock struct {
 }
 
 func NewGateway(policy *Policy, store RouteStore, upstream BackendTransport, leader MutationLeader) *Gateway {
-	return &Gateway{policy: policy, store: store, upstream: upstream, leader: leader, locks: make(map[string]*workspaceLock)}
+	// An unavailable or replaced directory cannot prove the absence of a route.
+	dir, _ := os.Lstat(store.Directory)
+	return &Gateway{policy: policy, store: store, storeDir: dir, upstream: upstream, leader: leader, locks: make(map[string]*workspaceLock)}
 }
 
 func (g *Gateway) BeginDrain() {

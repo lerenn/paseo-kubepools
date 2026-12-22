@@ -1,5 +1,5 @@
 // Run against a disposable kind cluster with the controller and workspace images loaded.
-// E2E_FORWARD_FROM_LEGACY=1 uses the rollback chart/image as the migration source.
+// Use a rollback chart that supports canonical workspace keys and Lease leadership.
 // E2E_CANDIDATE_CHART and E2E_CANDIDATE_VERSION select and verify an unpublished chart.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -19,19 +19,15 @@ assert.ok(kubeconfig && node && image, "Expected the kind kubeconfig, node conta
 const namespace = process.env.E2E_NAMESPACE ?? "rolling-handoff";
 const fixtureImage = process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim";
 assert.match(namespace, /^[a-z0-9-]+$/);
-const backend = "standard-sandbox-controller";
-const gateway = "edge-sandbox-gateway";
+const backend = "standard-pool-controller";
+const gateway = "edge-kubepools-gateway";
 const chart = process.env.E2E_CANDIDATE_CHART ?? "charts/paseo-kubepools";
 const candidateVersion = process.env.E2E_CANDIDATE_VERSION;
-const nodeGatewayChart = process.env.E2E_NODE_GATEWAY_CHART;
-const nodeGatewayImage = process.env.E2E_NODE_GATEWAY_IMAGE;
-assert.equal(Boolean(nodeGatewayChart), Boolean(nodeGatewayImage), "Set both the v0.8.20 Node Gateway chart and image, or neither.");
 const rollbackChart = process.env.E2E_ROLLBACK_CHART;
 const rollbackImage = process.env.E2E_ROLLBACK_IMAGE;
-const forwardFromLegacy = process.env.E2E_FORWARD_FROM_LEGACY === "1";
 assert.equal(Boolean(rollbackChart), Boolean(rollbackImage), "Set both the rollback chart and image, or neither.");
-assert.ok(!forwardFromLegacy || rollbackChart, "The forward migration needs the legacy chart and image.");
-assert.ok(!forwardFromLegacy || !nodeGatewayChart, "Run the legacy migration and mixed runtime as separate fixtures.");
+assert.ok(!process.env.E2E_FORWARD_FROM_LEGACY && !process.env.E2E_NODE_GATEWAY_CHART && !process.env.E2E_NODE_GATEWAY_IMAGE,
+  "Historical fixtures must run from the matching release checkout.");
 const containerRuntime = process.env.E2E_CONTAINER_RUNTIME ?? "docker";
 const root = "/home/paseo/worktrees/checkout";
 const identity = "gateway.rolling-handoff.test";
@@ -80,13 +76,12 @@ function provision() {
   k("create", "namespace", namespace);
   certificates();
   onNode("sh", "-ec", `
-    mkdir -p /e2e/${namespace}/sessions/data /e2e/${namespace}/routes /e2e/${namespace}/legacy-routes /e2e/${namespace}/worktrees/checkout
+    mkdir -p /e2e/${namespace}/sessions/data /e2e/${namespace}/routes /e2e/${namespace}/worktrees/checkout
     chown 10001:1000 /e2e/${namespace}/sessions/data
     chmod 2700 /e2e/${namespace}/sessions/data
-    chown -R 1000:1000 /e2e/${namespace}/routes /e2e/${namespace}/legacy-routes /e2e/${namespace}/worktrees
+    chown -R 1000:1000 /e2e/${namespace}/routes /e2e/${namespace}/worktrees
   `);
-  const claims = [["sessions", "ReadWriteMany"], ["routes", forwardFromLegacy ? "ReadWriteMany" : "ReadWriteOnce"], ["worktrees", "ReadWriteMany"]];
-  if (forwardFromLegacy) claims.push(["legacy-routes", "ReadWriteOncePod"]);
+  const claims = [["sessions", "ReadWriteMany"], ["routes", "ReadWriteOnce"], ["worktrees", "ReadWriteMany"]];
   for (const [claim, accessMode] of claims) {
     const name = `${namespace}-${claim}`;
     kubectlApply({
@@ -112,34 +107,30 @@ const helm = (verb, name, values, selectedChart = chart) => run("helm", ["--kube
   verb, name, selectedChart, "-n", namespace, ...(verb === "upgrade" ? ["--reset-values"] : []), "-f", "-"], JSON.stringify(values));
 const initial = {
   installation: { role: "backend" }, image, namespace: { create: false }, controller: {
-    serviceName: backend, legacyWorkspaceNames: Boolean(rollbackChart && !forwardFromLegacy),
     image: process.env.E2E_WORKSPACE_IMAGE ?? "paseo-e2e-workspace:1",
     tlsSecretName: "backend-serving", gatewayClientCASecretName: "ca", rollingUpdate: { enabled: true, bootstrap: true },
     drainGraceMs: 60_000,
     sessionStorage: { claimName: "sessions", claudeConfigDir: "/home/paseo/.claude", codexConfigDir: "/home/paseo/.codex" },
-    principals: { operator: { gatewayIdentity: identity, profiles: ["standard"] } },
-    sandbox: {
+    principals: { operator: { gatewayIdentity: identity, pools: ["standard"] } },
+    poolDefaults: {
       mcpRelay: { upstreamURL: `https://relay.${namespace}.svc:8443/mcp/agents`, caSecretName: "ca" },
       worktree: { claimName: "worktrees", basePath: "/home/paseo/worktrees", pathDepth: 1 },
       idleMinutes: 0, container: { securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 } },
     },
-    profile: { id: "standard", container: { resources: { limits: { memory: "256Mi" } } } },
+    pool: { id: "standard", container: { resources: { limits: { memory: "256Mi" } } } },
   },
 };
 const edge = {
-  installation: { role: "gateway" }, image: nodeGatewayImage ?? image, namespace: { create: false }, gateway: {
-    serviceName: gateway, tlsSecretName: "gateway-serving", credentialsSecretName: "gateway-client", clientIdentity: identity, stateClaimName: "routes",
+  installation: { role: "gateway" }, image, namespace: { create: false }, gateway: {
+    tlsSecretName: "gateway-serving", credentialsSecretName: "gateway-client", clientIdentity: identity, stateClaimName: "routes",
     rollingUpdate: { enabled: true, bootstrap: true }, drainGraceMs: 60_000,
     backends: { standard: { url: `https://${backend}.${namespace}.svc` } },
-    principals: { operator: { tokenSha256: digest(token), profiles: ["standard"], backendPrincipals: { standard: "operator" } } },
+    principals: { operator: { tokenSha256: digest(token), pools: ["standard"], backendPrincipals: { standard: "operator" } } },
   },
 };
 
-const testParking = !forwardFromLegacy && !nodeGatewayChart;
-if (testParking) {
-  initial.controller.manualParking = { enabled: true };
-  edge.gateway.principals.operator.manualParking = { new: "standard" };
-}
+initial.controller.manualParking = { enabled: true };
+edge.gateway.principals.operator.manualParking = { new: "standard" };
 
 function rejectUpgrade(name, values, failure) {
   const result = spawnSync("helm", ["--kubeconfig", kubeconfig, "upgrade", name, chart, "-n", namespace,
@@ -261,28 +252,9 @@ function exec(server, workspace, script, onOutput = () => {}) {
   return result;
 }
 const workspacePod = (workspace) => {
-  const name = workspaceName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
-  return rollbackChart && (!forwardFromLegacy || workspace === "long") ? name.replace(/^workspace-/, "sbx-") : name;
+  return workspaceName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
 };
 const tls = () => ({ ca: readFileSync(file("ca.crt")), servername: "localhost" });
-
-function legacyValues() {
-  const backendValues = structuredClone(initial);
-  backendValues.image = rollbackImage;
-  delete backendValues.controller.serviceName;
-  delete backendValues.controller.legacyWorkspaceNames;
-  delete backendValues.controller.manualParking;
-  delete backendValues.controller.rollingUpdate;
-  delete backendValues.controller.drainGraceMs;
-  const gatewayValues = structuredClone(edge);
-  gatewayValues.image = rollbackImage;
-  delete gatewayValues.gateway.serviceName;
-  delete gatewayValues.gateway.principals.operator.manualParking;
-  delete gatewayValues.gateway.rollingUpdate;
-  delete gatewayValues.gateway.drainGraceMs;
-  if (forwardFromLegacy) gatewayValues.gateway.stateClaimName = "legacy-routes";
-  return { backendValues, gatewayValues };
-}
 
 function claimIdentity(name) {
   const claim = get("pvc", name);
@@ -369,146 +341,11 @@ async function parkAcrossRoll(server) {
   };
 }
 
-function routeChecksums(claim) {
-  return onNode("sh", "-ec", `cd /e2e/${namespace}/${claim} && sha256sum -- *.json`).trim().split("\n").sort();
-}
-
-function copyRouteState(from, to, { copyBack = false } = {}) {
-  assert.ok(podsFor(gateway).length === 0 && podsFor(backend).length === 0, "All storage writers must be stopped before copying state.");
-  const files = (claim) => onNode("ls", `/e2e/${namespace}/${claim}`).trim().split("\n").filter(Boolean);
-  const destination = files(to);
-  if (copyBack) {
-    const source = new Set(files(from));
-    assert.ok(destination.every((name) => source.has(name)), "The reverse-copy fixture must have no stale route files.");
-  } else {
-    assert.deepEqual(destination, [], "The migration destination must be empty.");
-  }
-  onNode("cp", "-a", `/e2e/${namespace}/${from}/.`, `/e2e/${namespace}/${to}/`);
-  assert.deepEqual(routeChecksums(to), routeChecksums(from));
-}
-
-async function fenceDeployments() {
-  k("scale", `deployment/${gateway}`, `deployment/${backend}`, "--replicas=0");
-  try {
-    await until("the controller and Gateway processes to finish", () =>
-      podsFor(backend).length === 0 && podsFor(gateway).length === 0);
-  } catch (error) {
-    const remaining = [...podsFor(backend), ...podsFor(gateway)].map(({ metadata, status }) => ({
-      name: metadata.name, uid: metadata.uid, deletionTimestamp: metadata.deletionTimestamp,
-      phase: status?.phase, containers: status?.containerStatuses?.map(({ name, state }) => ({ name, state })),
-    }));
-    console.error("Pods still present at the maintenance fence:", JSON.stringify(remaining));
-    throw error;
-  }
-  k("delete", `deployment/${gateway}`, `deployment/${backend}`, "--cascade=foreground");
-}
-
-async function stageSessionGuard(values, selectedChart) {
-  const render = (template) => run("helm", ["--kubeconfig", kubeconfig, "template", "standard",
-    selectedChart, "-n", namespace, "-f", "-", "--show-only", template], JSON.stringify(values));
-  const guard = render("templates/session-admission.yaml");
-  const deployed = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "apply", "-f", "-", "-o", "name"], guard);
-  const policy = deployed.split("\n").find((name) => name.startsWith("validatingadmissionpolicy."));
-  assert.ok(policy);
-  await until("the target session guard has no CEL warnings", () => {
-    const current = get(policy);
-    return current.status?.observedGeneration === current.metadata.generation &&
-      current.status?.typeChecking && (current.status.typeChecking.expressionWarnings ?? []).length === 0;
-  });
-  const rawJob = render("templates/session-bootstrap.yaml");
-  const job = JSON.parse(run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "create", "-f", "-",
-    "--dry-run=client", "-o", "json"], rawJob));
-  const probe = {
-    apiVersion: "v1", kind: "Pod", metadata: {
-      name: "paseo-bootstrap-policy-proof", namespace,
-      ownerReferences: [{apiVersion:"batch/v1", kind:"Job", name:job.metadata.name,
-        uid:"3bb88083-a82b-4adc-8f02-d2063b0a735f", controller:true}],
-    }, spec: job.spec.template.spec,
-  };
-  const submit = (pod) => spawnSync("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace,
-    "create", "--dry-run=server", "--as", "system:serviceaccount:kube-system:job-controller",
-    "-f", "-", "-o", "name"], {input: JSON.stringify(pod), encoding: "utf8", timeout: 10_000});
-  const wrongCommand = structuredClone(probe);
-  wrongCommand.spec.containers[0].command = ["/wrong-bootstrap-command"];
-  await until("the exact bootstrap shape is admitted while a different command is denied", () => {
-    const positive = submit(probe);
-    const negative = submit(wrongCommand);
-    if (positive.error || negative.error) throw positive.error ?? negative.error;
-    if (positive.status !== 0) throw new Error(positive.stderr);
-    return negative.status !== 0 && negative.stderr.includes("ValidatingAdmissionPolicy");
-  });
-}
-
 async function stopWorkspace(server, workspace) {
   const stopped = await call(server, "DELETE", path(workspace));
   assert.equal(stopped.status, 202, JSON.stringify(stopped.body));
   await until(`graceful retirement of ${workspace}`, () =>
     k("get", "pod", workspacePod(workspace), "--ignore-not-found", "-o", "name").trim() === "");
-}
-
-async function startLegacyForwardFixture() {
-  const { backendValues, gatewayValues } = legacyValues();
-  helm("install", "standard", backendValues, rollbackChart);
-  await until("the legacy controller", () => podsFor(backend).find(ready));
-  helm("install", "edge", gatewayValues, rollbackChart);
-  const legacyGateway = await until("the legacy Gateway", () => podsFor(gateway).find(ready));
-  const legacyEndpoint = await forward(legacyGateway, tls());
-  await until("a legacy workspace with a stored route", async () =>
-    (await call(legacyEndpoint, "PUT", path("long"), settings)).body.sandbox?.ready);
-  const recorded = await exec(legacyEndpoint, "long", `printf 'legacy transcript\\n' > "$HOME/.claude/projects/pre-migration.jsonl"`);
-  assert.deepEqual(recorded, { code: 0, stdout: "" });
-  await stopWorkspace(legacyEndpoint, "long");
-  const identities = ["sessions", "legacy-routes", "routes"].map(claimIdentity);
-  await fenceDeployments();
-  copyRouteState("legacy-routes", "routes");
-  return identities;
-}
-
-async function verifyForwardMigration(currentGateway, identities) {
-  const currentEdge = await forward(currentGateway, tls());
-  assert.deepEqual(["sessions", "legacy-routes", "routes"].map(claimIdentity), identities);
-  assert.deepEqual(routeChecksums("routes"), routeChecksums("legacy-routes"));
-  // The migrated-route proof depends on backend pool discovery. Confirm
-  // routing from this Gateway before probing the route, without creating it.
-  await until("the Gateway to discover the standard pool from its backend", async () => {
-    const response = await call(currentEdge, "GET", "/v1/gateway/profiles");
-    assert.equal(response.status, 200, JSON.stringify(response.body));
-    return response.body.profiles?.some(({ id, controller }) => id === settings.profile && controller === "standard");
-  });
-  // Every attempt is read-only and the route must still produce an exact
-  // pool-mismatch refusal. A rollout retry means the probe has not run yet.
-  await until("the copied route to reject an incompatible pool", async () => {
-    const { port, ...credentials } = currentEdge;
-    const session = connect(`https://127.0.0.1:${port}`, credentials);
-    try {
-      const stream = session.request({ ":method": "POST", ":path": path("long") + "/exec", ...auth,
-        "x-paseo-sandbox-api": "2", "x-paseo-sandbox-profile": "different-profile" });
-      stream.setTimeout(45_000, () => stream.destroy(new Error("Migrated route probe timed out after Gateway pool discovery succeeded.")));
-      stream.end();
-      const [headers] = await once(stream, "response");
-      const chunks = [];
-      for await (const chunk of stream) chunks.push(chunk);
-      const body = JSON.parse(Buffer.concat(chunks).toString());
-      const status = headers[":status"];
-      const retry = headers[retryHeader];
-      const details = JSON.stringify({ gateway: currentGateway.metadata.name, status, retry, body });
-      if (status === 503 && retry === "1") {
-        console.log("Migrated route probe received a rollout retry:", details);
-        throw new Error(details);
-      }
-      return { status, body, details };
-    } finally { session.destroy(); }
-  }).then(({ status, body, details }) => {
-    assert.equal(status, 409, details);
-    assert.match(body.error, /(?:profile|pool) changed/i, details);
-  });
-  await until("the migrated workspace to resume", async () => {
-    const response = await call(currentEdge, "PUT", path("long"), settings);
-    return response.body.sandbox?.ready && !response.body.sandbox.deleting;
-  });
-  assert.deepEqual(await exec(currentEdge, "long", 'cat "$HOME/.claude/projects/pre-migration.jsonl"'),
-    { code: 0, stdout: "legacy transcript\n" });
-  console.log(`Kind forward migration from v0.8.19 to ${candidateVersion ?? "the candidate"} preserved the stored route, both route claims and the workspace transcript.`);
 }
 
 async function verifyManagedGatewayState() {
@@ -580,39 +417,33 @@ async function verifyManagedGatewayState() {
   console.log("Kind staged a retained chart-managed RWX claim at zero replicas, then started and rolled its Gateway without replacing the claim.");
 }
 
-async function verifyMaintenanceRollback(routeFiles, currentEdge) {
-  const claims = () => (forwardFromLegacy ? ["sessions", "legacy-routes", "routes"] : ["sessions", "routes"]).map(claimIdentity);
-  const existingClaims = claims();
+async function verifyCanonicalRollback(routeFiles, currentEdge) {
+  const identities = () => ({
+    claims: ["sessions", "worktrees", "routes"].map(claimIdentity),
+    services: [backend, gateway].map((name) => get("service", name).metadata.uid),
+  });
+  const retained = identities();
   for (const workspace of ["long", "new", "contended"]) await stopWorkspace(currentEdge, workspace);
-  // Stop accepting launches, then wait for all current and draining Pods before starting any
-  // Lease-unaware binaries on the same claims. This is native kind, with no translated vCluster Pods.
-  await fenceDeployments();
-  if (forwardFromLegacy) copyRouteState("routes", "legacy-routes", { copyBack: true });
-  const { backendValues, gatewayValues } = legacyValues();
-
-  // The target bootstrap is a pre-upgrade hook, so Helm has not updated the guard yet.
-  await stageSessionGuard(backendValues, rollbackChart);
-  helm("upgrade", "standard", backendValues, rollbackChart);
-  await until("the v0.8.19 controller", () => podsFor(backend).find(ready));
-  helm("upgrade", "edge", gatewayValues, rollbackChart);
-  const oldVersion = await until("the v0.8.19 Gateway", () => podsFor(gateway).find(ready));
-  assert.equal(oldVersion.spec.serviceAccountName, "default");
-  const rolledBack = await forward(oldVersion, tls());
-  await until("the workspace to resume after maintenance rollback", async () => {
+  const roll = async (release, name, values) => {
+    const before = active(name).metadata.uid;
+    helm("upgrade", release, { ...values, image: rollbackImage }, rollbackChart);
+    return until("the previous version serving " + name, () => {
+      const pod = active(name);
+      return pod && pod.metadata.uid !== before && pod.spec.containers[0].image === rollbackImage &&
+        endpoint(name, pod.metadata.uid) && podsFor(name).every(({ metadata }) => metadata.uid !== before) && pod;
+    });
+  };
+  await roll("standard", backend, initial);
+  const rolledBack = await forward(await roll("edge", gateway, edge), tls());
+  await until("the canonical workspace to resume after rollback", async () => {
     const response = await call(rolledBack, "PUT", path("long"), settings);
     return response.body.sandbox?.ready && !response.body.sandbox.deleting;
   });
+  assert.equal(get("pod", workspacePod("long")).metadata.labels["app.kubernetes.io/managed-by"], "paseo-pool-controller");
   assert.deepEqual(await exec(rolledBack, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
-  if (forwardFromLegacy) {
-    assert.deepEqual(await exec(rolledBack, "long", 'cat "$HOME/.claude/projects/pre-migration.jsonl"'),
-      { code: 0, stdout: "legacy transcript\n" });
-    assert.deepEqual(routeChecksums("legacy-routes"), routeChecksums("routes"));
-  }
-  assert.deepEqual(claims(), existingClaims);
+  assert.deepEqual(identities(), retained);
   assert.deepEqual(onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n"), routeFiles);
-  rejectUpgrade("standard", initial, /configured without Lease leadership/);
-  rejectUpgrade("edge", edge, /configured without Lease leadership/);
-  console.log("Kind maintenance rollback to v0.8.19 preserved both claims, routes and the workspace transcript.");
+  console.log("Canonical rollback preserved Service UIDs, claims, routes and the workspace transcript.");
 }
 
 try {
@@ -623,11 +454,8 @@ try {
   assert.equal(run("kubectl", ["--kubeconfig", kubeconfig, "config", "current-context"]).trim(),
     `kind-${node.replace(/-control-plane(?:\d+)?$/, "")}`, "The fixture requires its matching disposable kind context.");
   provision();
-  const legacyIdentities = forwardFromLegacy ? await startLegacyForwardFixture() : null;
-  const bootstrap = forwardFromLegacy ? "upgrade" : "install";
-  if (forwardFromLegacy) await stageSessionGuard(initial, chart);
-  helm(bootstrap, "standard", initial);
-  helm(bootstrap, "edge", edge, nodeGatewayChart ?? chart);
+  helm("install", "standard", initial);
+  helm("install", "edge", edge);
   const previousBackend = await until("the bootstrap backend leader", () => active(backend));
   const previousGateway = await until("the bootstrap Gateway leader", () => active(gateway));
   initial.controller.rollingUpdate.bootstrap = false;
@@ -635,17 +463,15 @@ try {
   helm("upgrade", "standard", initial);
   // RWO placement becomes part of the Gateway Pod template. RWX does not
   // change its Pod template when switching the Deployment strategy.
-  helm("upgrade", "edge", edge, nodeGatewayChart ?? chart);
+  helm("upgrade", "edge", edge);
   const oldBackend = await until("the stamped rolling backend leader's Ready Service endpoint", () => {
     const pod = active(backend);
-    const previousRetired = !forwardFromLegacy || podsFor(backend).every(({ metadata }) => metadata.uid !== previousBackend.metadata.uid);
-    return pod && pod.metadata.uid !== previousBackend.metadata.uid && previousRetired && endpoint(backend, pod.metadata.uid) && pod;
+    return pod && pod.metadata.uid !== previousBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
   });
   const oldGateway = await until("the Gateway leader's Ready Service endpoint", () => {
     const pod = active(gateway);
-    return pod && (forwardFromLegacy || pod.metadata.uid !== previousGateway.metadata.uid) && endpoint(gateway, pod.metadata.uid) && pod;
+    return pod && pod.metadata.uid !== previousGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
   });
-  if (legacyIdentities) await verifyForwardMigration(oldGateway, legacyIdentities);
   const oldEdge = await forward(oldGateway, tls());
   await until("the initial workspace", async () => (await call(oldEdge, "PUT", path("long"), settings)).body.sandbox?.ready);
   const oldWorkspace = get("pod", workspacePod("long"));
@@ -654,7 +480,7 @@ try {
     (output) => { if (output.includes("started")) started = true; });
   await until("an active exec on the old Gateway and backend", () => started);
 
-  initial.controller.profile.container.resources.limits.memory = "320Mi";
+  initial.controller.pool.container.resources.limits.memory = "320Mi";
   helm("upgrade", "standard", initial);
   const newBackend = await until("the successor backend endpoint", () => {
     const pod = active(backend);
@@ -672,16 +498,11 @@ try {
   assert.equal(get("pod", workspacePod("new")).spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
   assert.equal(holder(backend), newBackend.metadata.uid);
 
-  const checkParked = testParking && await parkAcrossRoll(oldEdge);
+  const checkParked = await parkAcrossRoll(oldEdge);
   const pending = jsonRequest(oldEdge, "PUT", path("contended"), settings, true);
   pending.result.catch(() => {});
   await delay(1_000);
-  if (nodeGatewayChart) {
-    edge.image = image;
-    helm("upgrade", "edge", edge);
-  } else {
-    k("rollout", "restart", `deployment/${gateway}`);
-  }
+  k("rollout", "restart", `deployment/${gateway}`);
   await until("the old Gateway refusing new work", async () => {
     const response = await call(oldEdge, "GET", "/v1/gateway/profiles");
     return response.status === 503 && response.headers[retryHeader] === "1";
@@ -694,7 +515,7 @@ try {
     const pod = active(gateway);
     return pod && pod.metadata.uid !== oldGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
   });
-  if (!forwardFromLegacy) assert.equal(newGateway.spec.nodeName, oldGateway.spec.nodeName, "RWO Pods share the claim on the same node");
+  assert.equal(newGateway.spec.nodeName, oldGateway.spec.nodeName, "RWO Pods share the claim on the same node");
   assert.equal(newGateway.spec.containers[0].image, image);
   assert.deepEqual(newGateway.spec.containers[0].command, ["/paseo-gateway"]);
   const newEdge = await forward(newGateway, tls());
@@ -712,9 +533,8 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
-  // Run the deadline fixture on the Helm-managed policy. The legacy migration stages its policy independently.
-  if (checkParked) await checkParked(newEdge, newBackend, newGateway);
-  if (!forwardFromLegacy) {
+  await checkParked(newEdge, newBackend, newGateway);
+  {
     // Enable the deadline, then restart without changing the workspace pod revision.
     initial.controller.drainDeadlineMs = 12_000;
     helm("upgrade", "standard", initial);
@@ -728,7 +548,7 @@ try {
       const probe = await exec(newEdge, "long", "echo deadline-ready");
       return probe.code === 0 && probe.stdout === "deadline-ready\n";
     });
-    if (checkParked) await checkParked(newEdge, deadlineBackend, newGateway, true);
+    await checkParked(newEdge, deadlineBackend, newGateway, true);
     const retainedPod = get("pod", workspacePod("long"));
     const interrupted = (await until("an attached exec on the deadline-enabled controller", async () => {
       let attached;
@@ -764,34 +584,12 @@ try {
     assert.deepEqual(afterDeadline, { code: 0, stdout: "transcript\n" });
     console.log("The controller drain deadline cut off the held exec and preserved its workspace pod.");
   }
-  let rollbackEdge = newEdge;
-  if (nodeGatewayChart) {
-    let goStreamStarted = false;
-    const goStream = exec(newEdge, "long",
-      "printf 'go-started\\n'; while [ ! -e /tmp/go-rollout-release ]; do sleep 0.1; done; printf 'go-finished\\n'",
-      (output) => { if (output.includes("go-started")) goStreamStarted = true; });
-    await until("an attached stream on the Go Gateway", () => goStreamStarted);
-    edge.image = nodeGatewayImage;
-    helm("upgrade", "edge", edge, nodeGatewayChart);
-    const nodeGateway = await until("the Node Gateway after rolling back from Go", () => {
-      const pod = active(gateway);
-      return pod && pod.metadata.uid !== newGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
-    });
-    assert.equal(nodeGateway.spec.containers[0].image, nodeGatewayImage);
-    assert.deepEqual(nodeGateway.spec.containers[0].command, ["node"]);
-    rollbackEdge = await forward(nodeGateway, tls());
-    k("exec", workspacePod("long"), "-c", "main", "--", "touch", "/tmp/go-rollout-release");
-    assert.deepEqual(await goStream, { code: 0, stdout: "go-started\ngo-finished\n" });
-    assert.equal((await call(rollbackEdge, "GET", path("contended"))).body.sandbox?.ready, true);
-    assert.deepEqual(await exec(rollbackEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
-    console.log("Kind rolled Node Gateway to Go and back without losing routes or session state.");
-  }
   await verifyManagedGatewayState();
   const swappedBackend = structuredClone(initial);
   swappedBackend.controller.sessionStorage.claimName = "another-session-claim";
   swappedBackend.controller.sessionStorage.accessMode = "ReadWriteMany";
   rejectUpgrade("standard", swappedBackend, /Retire the existing state writers before switching/);
-  if (rollbackChart) await verifyMaintenanceRollback(routeFiles, rollbackEdge);
+  if (rollbackChart) await verifyCanonicalRollback(routeFiles, newEdge);
 } finally {
   for (const session of sessions) session.destroy();
   for (const child of children) child.kill();

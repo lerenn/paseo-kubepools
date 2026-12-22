@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -77,11 +79,18 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 	}
 	defer unlock()
 	record, err := g.store.Load(key)
-	if err != nil || record != route.Record {
+	missing := details && errors.Is(err, os.ErrNotExist)
+	if !missing && (err != nil || record != route.Record) {
 		return unavailable
 	}
 	pools, err := g.authorizedPools(ctx, route)
 	if err != nil || listed(pools, route) == nil || !g.ready() || ctx.Err() != nil {
+		return unavailable
+	}
+	if missing {
+		if g.store.confirmedAbsent(key, g.storeDir) && g.ready() && ctx.Err() == nil {
+			return q.Held("no_route")
+		}
 		return unavailable
 	}
 	mapped := q.Request

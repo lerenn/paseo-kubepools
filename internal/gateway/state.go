@@ -131,6 +131,19 @@ func (s RouteStore) Load(key string) (Record, error) {
 	return record, nil
 }
 
+// confirmedAbsent runs under the workspace lock. ReadFile also returns
+// ENOENT for a missing store or a dangling symlink at the exact filename.
+func (s RouteStore) confirmedAbsent(key string, expected os.FileInfo) bool {
+	if expected == nil || !expected.IsDir() || !tokenHash.MatchString(key) {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(s.Directory, key+".json")); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	dir, err := os.Lstat(s.Directory)
+	return err == nil && os.SameFile(dir, expected)
+}
+
 // Save persists the record before the Gateway dispatches a workspace creation.
 // The deployment must serialize callers across both workspaces and Lease holders.
 func (s RouteStore) Save(key string, record Record) (retErr error) {

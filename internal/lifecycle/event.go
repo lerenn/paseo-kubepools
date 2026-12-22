@@ -26,7 +26,7 @@ var (
 	digest       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	reservation  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	uuid         = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	instanceName = regexp.MustCompile(`^(sbx|workspace)-[0-9a-f]{32}$`)
+	instanceName = regexp.MustCompile(`^workspace-[0-9a-f]{32}$`)
 )
 
 type Identity struct {

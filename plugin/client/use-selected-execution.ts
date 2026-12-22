@@ -31,5 +31,5 @@ export function useSelectedExecution(hostId: string, selected: Selection | undef
     ? data.pools.find(({ id }) => id === selected.pool)
     : undefined;
   const label = pool?.label ?? (selected.pool === "docker" ? "Pod (+ Docker)" : selected.pool === "standard" ? "Pod" : selected.pool);
-  return { value: { id: `profile:${selected.pool}`, label }, discover, data };
+  return { value: { id: `pool:${selected.pool}`, label }, discover, data };
 }

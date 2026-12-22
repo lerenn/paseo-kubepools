@@ -100,7 +100,7 @@ export type InstanceState = z.infer<typeof instanceState>;
 export const checkoutState = z.enum(["moving", "failed"]);
 // Observations carry neither operation IDs nor permission to act. Empty
 // inventory describes visibility, not assignment, retirement or enrollment.
-export const parkingObservation = z.enum(["not_enrolled", "no_active_instance", "authority_unavailable",
+export const parkingObservation = z.enum(["not_enrolled", "no_route", "no_active_instance", "authority_unavailable",
   "gateway_unavailable", "conflict", "transport", "parking", "queued", "restoring"]);
 export type ParkingObservation = z.infer<typeof parkingObservation>;
 export const workspaceProgress = z.object({

@@ -449,7 +449,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		if _, err := rand.Read(random); err != nil {
 			return nil, err
 		}
-		manifest, err := current.pool.build(w.controller.prefix()+hex.EncodeToString(random), current.principal, entry.request, selected)
+		manifest, err := current.pool.build(workspaceid.Prefix+hex.EncodeToString(random), current.principal, entry.request, selected)
 		if err != nil {
 			return nil, err
 		}
