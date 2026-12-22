@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
 import { settingsSchema } from "../shared/settings.js";
@@ -15,6 +16,37 @@ const pools = async () => [
   { id: "standard", label: "Renamed standard", privileged: false },
   { id: "alternate", label: "Alternate", privileged: false },
 ];
+
+test("the documented workspace metadata examples select the exact authorized pools", async () => {
+  const guide = readFileSync(new URL("../../docs/workspace-metadata.md", import.meta.url), "utf8");
+  const examples = [...guide.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)];
+  assert.equal(executionKey, "kubernetes-sandbox.execution");
+  const host = settingsSchema.parse({ connections: [{ ...gateway, id: "standard" }], requirePool: true });
+  const discover = async () => [...await pools(), { id: "docker", label: "Pod + Docker", privileged: true }];
+  const choices = await Promise.all(examples.map(([, json]) => workspaceCreationExecution(host, JSON.parse(json!), discover)));
+  assert.deepEqual(choices, [
+    { connectionId: "standard", pool: "standard", privileged: false },
+    { connectionId: "standard", pool: "docker", privileged: true },
+  ]);
+});
+
+test("removed profile choices explain how to select a pool before discovery or fallback", async () => {
+  let lookups = 0;
+  const discover = async () => { lookups++; return pools(); };
+  const old = { connectionId: "gateway", profile: "standard", privileged: false };
+  for (const value of [old, { ...old, pool: "standard" }, { ...old, pool: "alternate" }]) {
+    await assert.rejects(workspaceCreationExecution(config, { [executionKey]: value }, discover),
+      /Invalid metadata "kubernetes-sandbox\.execution".*workspace.*"profile".*"pool"/);
+  }
+  await assert.rejects(workspaceCreationExecution(config, {
+    [executionKey]: { ...preferred, extra: "unrelated-value" },
+  }, discover), (error: Error) => {
+    assert.match(error.message, /"connectionId".*"pool".*"privileged"/);
+    assert.doesNotMatch(error.message, /unrelated-value/);
+    return true;
+  });
+  assert.equal(lookups, 0);
+});
 
 test("a host's saved default fills an empty request and explicit choices take precedence", async () => {
   const reloaded = settingsSchema.parse(JSON.parse(JSON.stringify(config)));

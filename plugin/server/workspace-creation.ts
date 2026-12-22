@@ -19,11 +19,11 @@ export async function workspaceCreationExecution(
 
   const choice = executionChoice.safeParse(raw);
   if (!choice.success) {
-    throw new Error(
-      explicit === undefined
-        ? "Select a valid Execution option for this host."
-        : `Invalid metadata "${executionKey}": expected "local" or {"connectionId": string, "pool": string, "privileged": boolean} with no other key, got ${JSON.stringify(explicit)}. See docs/workspace-metadata.md.`,
-    );
+    if (explicit === undefined) throw new Error("Select a valid Execution option for this host.");
+    const hint = explicit && typeof explicit === "object" && Object.hasOwn(explicit, "profile")
+      ? 'Remove "profile" and use only "pool" for the pool ID, even when both values match.'
+      : 'Use "local" or supply exactly "connectionId" and "pool" as strings and "privileged" as a boolean.';
+    throw new Error(`Invalid metadata "${executionKey}" for this workspace. ${hint} See docs/workspace-metadata.md.`);
   }
   const label = explicit === undefined ? "Default Execution" : "Selected Execution";
   if (choice.data === "local") {
