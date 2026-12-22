@@ -24,6 +24,15 @@ reject() {
 for id in gateway standard docker; do
   "$helper" "$values" "$id" template "$id" "$chart" > "$dir/$id.yaml"
 done
+# The controller switch must leave workspace and Gateway settings unchanged.
+yq '.controllers.standard.disableIdleEviction = true' "$values" > "$dir/retain.yaml"
+"$helper" "$dir/retain.yaml" standard template standard "$chart" > "$dir/retained.yaml"
+config "$dir/standard.yaml" | jq -e 'has("disableIdleEviction") | not' > /dev/null
+diff -u <(config "$dir/standard.yaml" | jq -cS '.disableIdleEviction = true') <(config "$dir/retained.yaml")
+"$helper" "$dir/retain.yaml" gateway template gateway "$chart" > "$dir/retain-gateway.yaml"
+diff -u <(config "$dir/gateway.yaml") <(config "$dir/retain-gateway.yaml")
+reject 'controller.disableIdleEviction must be true or false' "$helper" "$values" standard template standard "$chart" \
+  --set-string controller.disableIdleEviction=false
 # Default installs use a single Lease-backed Deployment that rolls without an enable switch.
 for id in gateway standard docker; do
   yq -o=json 'select(.kind == "Deployment")' "$dir/$id.yaml" | jq -e '

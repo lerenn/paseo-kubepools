@@ -16,6 +16,8 @@ import (
 )
 
 type controllerConfig struct {
+	DisableIdleEviction bool `json:"disableIdleEviction"`
+
 	RequireOwner      bool            `json:"requireOwner"`
 	Workloads         *workloadConfig `json:"workloadAPI"`
 	WarmCompatibility *struct {
@@ -118,7 +120,7 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 		deployment = service
 	}
 	c := &Controller{
-		keys: receipt.Keys, deployment: deployment,
+		keys: receipt.Keys, deployment: deployment, disableIdleEviction: config.DisableIdleEviction,
 		client: client, store: store, opener: opener, principals: config.Principals, pools: pools,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),

@@ -76,7 +76,7 @@ select_values() {
         (pick(["imageRepository", "imagePullSecrets", "internalTLS"]) | del(.internalTLS.bootstrap, .internalTLS.clusterResourceNamespace)) *
         ($backend | pick(["imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"])) +
         ($backend | pick(["deploymentImage"]) | with_entries(.key = "image")) +
-        {"controller": ($backend | pick(["image", "serviceName", "deploymentName", "suspended", "requireOwner", "manualParking", "pool", "principals", "resources", "tlsSecretName",
+        {"controller": ($backend | pick(["image", "serviceName", "deploymentName", "suspended", "requireOwner", "disableIdleEviction", "manualParking", "pool", "principals", "resources", "tlsSecretName",
           "gatewayClientCASecretName", "allowDirectMigration", "sessionStorage", "rollingUpdate", "drainGraceMs"]))}
       )
     ) | .installation.role = strenv(PASEO_HELM_ROLE)
