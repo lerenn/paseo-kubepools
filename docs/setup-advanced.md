@@ -557,7 +557,7 @@ poolDefaults:
 
 With direct Helm values, set the same block under `controller.poolDefaults.mcpRelay`. A pool can't set or disable it. The chart can't derive the upstream itself, because the daemon's private route isn't part of the Gateway values.
 
-The relay uses the controller image and listens at `127.0.0.1:6767` inside each workspace and warm pod. It accepts only `/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests and uses the caller ID supplied by its existing provider configuration, so the relay needs no new token or provider configuration. A pod becomes Ready when a probe through the relay reaches the verified upstream and gets Paseo's expected HTTP 401 for an unauthenticated request.
+The relay uses the controller image and listens at `127.0.0.1:6767` inside each workspace and warm pod. It streams MCP requests and responses only at `/mcp/agents`. Paseo still authenticates requests and uses the caller ID supplied by its existing provider configuration, so the relay needs no new token or provider configuration. Readiness checks the local relay at GET /readyz after validating the CA and configuration. Monitor upstream connectivity separately.
 
 **Upgrade.** v0.8.7 and earlier allowed a backend without a relay and a per-pool opt-out:
 

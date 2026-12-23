@@ -107,8 +107,8 @@ func TestRelayForwardsScopedSSEAndProbeOverVerifiedTLS(t *testing.T) {
 	if err := Probe(context.Background(), strings.TrimPrefix(local.URL, "http://")); err != nil {
 		t.Fatalf("readiness probe failed: %v", err)
 	}
-	if probe := <-received; probe.path != Route || probe.body != "{}" || probe.header.Get("Authorization") != "" {
-		t.Fatalf("probe forwarded unexpected request: %+v", probe)
+	if len(received) != 0 {
+		t.Fatal("local readiness contacted the upstream")
 	}
 	path := Route + "?callerAgentId=fixture%2Bagent"
 	response := call(path, "POST", "", true)

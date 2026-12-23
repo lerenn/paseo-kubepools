@@ -73,6 +73,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, incoming *http.Request) {
 		return
 	}
 	target := incoming.RequestURI
+	if target == "/readyz" && incoming.Method == http.MethodGet {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if target != Route && !strings.HasPrefix(target, Route+"?") {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -191,11 +195,10 @@ func (w streamWriter) Write(data []byte) (int, error) {
 func Probe(parent context.Context, address string) error {
 	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+Route, strings.NewReader("{}"))
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/readyz", nil)
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Content-Type", "application/json")
 	transport := &http.Transport{DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	response, err := transport.RoundTrip(request)
@@ -204,8 +207,8 @@ func Probe(parent context.Context, address string) error {
 	}
 	defer response.Body.Close()
 	_, copyErr := io.Copy(io.Discard, response.Body)
-	if response.StatusCode != http.StatusUnauthorized {
-		return errors.Join(fmt.Errorf("MCP relay probe expected HTTP 401, got %d", response.StatusCode), copyErr)
+	if response.StatusCode != http.StatusNoContent {
+		return errors.Join(fmt.Errorf("MCP relay probe expected HTTP 204, got %d", response.StatusCode), copyErr)
 	}
 	return copyErr
 }
