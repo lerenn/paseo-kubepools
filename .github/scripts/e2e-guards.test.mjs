@@ -3,14 +3,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { connect, createSecureServer } from "node:http2";
 import { createServer } from "node:https";
 import { createServer as tcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { acknowledgedWriter, assertOwner, bounded, checkPut, commandOptions, verifiedWrite,
-  api2, checkParking, jsonCall, listen, parseReply, parkHistory, parkSettled, stopOnce } from "./e2e-guards.mjs";
+import { acknowledgedWriter, assertOwner, bounded, checkPut, commandOptions, drainListener, verifiedWrite,
+  api2, checkParking, jsonCall, listen, parseReply, parkHistory, parkSettled, profileConnection, profileFrames, stopOnce } from "./e2e-guards.mjs";
 
 const unknown = {
   workspaceId: "new", operationId: "original", revision: "unavailable", state: "unknown",
@@ -130,6 +131,91 @@ test("only a live child and its own announced loopback port qualify", async () =
   await assert.rejects(missing, /No listener/);
 });
 
+function kubectlChild() {
+  return Object.assign(new EventEmitter(), { stdout: new PassThrough(), exitCode: null, signalCode: null });
+}
+
+test("the drain forward waits for this proxy's complete bind acknowledgment", async () => {
+  const proxy = kubectlChild();
+  const forward = kubectlChild();
+  let started = 0;
+  const ready = drainListener(proxy, 18643).then(drain => {
+    started++;
+    return listen(forward, "pod/fixture", drain);
+  });
+  proxy.stdout.write("Listening on 127.0.0.1:18643");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(started, 0);
+  proxy.stdout.write("\n");
+  forward.stdout.write("Forwarding from 127.0.0.1:32100 -> 18643\n");
+  const listener = await ready;
+  assert.equal(started, 1);
+  const owners = new Map([[18643, listener]]);
+  assertOwner(owners, 18643, listener);
+  proxy.emit("exit", 1);
+  assert.throws(() => assertOwner(owners, 18643, listener), /Lost drain proxy/);
+});
+
+test("no forward after a failed, partial, missing or mismatched bind", async () => {
+  for (const fail of [
+    proxy => proxy.emit("exit", 1),
+    proxy => proxy.emit("error", new Error("exec failed")),
+    proxy => proxy.stdout.destroy(),
+    proxy => proxy.stdout.end("Listening on 127.0.0.1:18643"),
+    proxy => proxy.stdout.write("Listening on 127.0.0.1:18644\n"),
+    proxy => proxy.stdout.write("Listening on 0.0.0.0:18643\n"),
+    proxy => proxy.stdout.write("Listening on 127.0.0.1:18643\nextra"),
+    () => {},
+  ]) {
+    const proxy = kubectlChild();
+    let started = 0;
+    const ready = drainListener(proxy, 18643, 100).then(() => started++);
+    fail(proxy);
+    await assert.rejects(ready, /drain proxy|Drain proxy/);
+    assert.equal(started, 0);
+  }
+});
+
+test("forward read errors reject setup before or during a port announcement", async () => {
+  for (const prefix of ["", "Forwarding from 127.0.0.1:32100 -> 1864"]) {
+    const proxy = kubectlChild();
+    const forward = kubectlChild();
+    const ready = drainListener(proxy, 18643);
+    proxy.stdout.write("Listening on 127.0.0.1:18643\n");
+    const drain = await ready;
+    const pending = listen(forward, "pod/fixture", drain);
+    if (prefix) forward.stdout.write(prefix);
+    const fault = new Error("forward read failed");
+    setImmediate(() => forward.stdout.destroy(fault));
+    await assert.rejects(pending, fault);
+    assert.ok(drain.signal.aborted);
+    assert.equal(forward.stdout.listenerCount("data"), 0);
+  }
+});
+
+test("a stale forward, wrong destination or lost child cannot authorize a drain write", async () => {
+  for (const fault of ["proxy", "forward", "port", "stale", "healthy"]) {
+    const proxy = kubectlChild();
+    const forward = kubectlChild();
+    const ready = drainListener(proxy, 18643);
+    proxy.stdout.write("Listening on 127.0.0.1:18643\n");
+    const drain = await ready;
+    const bound = listen(forward, "pod/fixture", drain);
+    if (fault === "proxy") proxy.emit("exit", 1);
+    else forward.stdout.write(`Forwarding from 127.0.0.1:32100 -> ${fault === "port" ? 18644 : 18643}\n`);
+    let writes = 0;
+    const send = bound.then(listener => {
+      const owners = new Map([[18643, fault === "stale" ? {} : listener]]);
+      if (fault === "forward") forward.emit("exit", 1);
+      assertOwner(owners, 18643, listener);
+      writes++;
+    });
+    if (fault === "healthy") await send;
+    else await assert.rejects(send, /Lost|Unexpected/);
+    assert.equal(writes, Number(fault === "healthy"));
+  }
+});
+
 const writer = {
   metadata: { name: "warm", uid: "first", labels: { "paseo.dev/assignment": "ws" },
     annotations: { "paseo.dev/sandbox-pod-revision": "a".repeat(64), "paseo.dev/parking-launch": "b".repeat(64) } },
@@ -189,7 +275,7 @@ test("pre-TLS loss cannot reach dispatch", async t => {
   assert.equal(dispatched, false);
 });
 
-async function controller(t, handler, onConnection = () => {}) {
+async function controller(t, handler, onConnection = () => {}, serve = createServer) {
   const dir = mkdtempSync(join(tmpdir(), "forward-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const key = join(dir, "key"), cert = join(dir, "cert");
@@ -197,10 +283,68 @@ async function controller(t, handler, onConnection = () => {}) {
     "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
     "-keyout", key, "-out", cert], { stdio: "ignore" });
   const tls = { key: readFileSync(key), cert: readFileSync(cert), ca: readFileSync(cert) };
-  const server = createServer({ ...tls, requestCert: true, rejectUnauthorized: true }, handler);
+  const server = serve({ ...tls, requestCert: true, rejectUnauthorized: true }, handler);
   server.on("secureConnection", onConnection);
   return { ...await local(t, server), ...tls };
 }
+
+test("only a complete END_STREAM on the profile stream counts across fragmented reads", () => {
+  const frame = (type, flags, stream, payload = Buffer.alloc(0)) => {
+    const header = Buffer.alloc(9);
+    header.writeUIntBE(payload.length, 0, 3);
+    header[3] = type;
+    header[4] = flags;
+    header.writeUInt32BE(stream, 5);
+    return Buffer.concat([header, payload]);
+  };
+  const end = frame(0, 1, 1);
+  // SETTINGS ACK, a different stream and payload bytes must never count.
+  const prefix = Buffer.concat([frame(4, 1, 0), frame(0, 1, 3), frame(0, 0, 1, end)]);
+  for (const last of [end, frame(0, 1, 1, Buffer.from("}")), frame(1, 5, 1)]) {
+    const bytes = Buffer.concat([prefix, last]);
+    for (let split = 0; split < bytes.length; split++) {
+      const probe = profileFrames();
+      probe.observe(bytes.subarray(0, split));
+      assert.equal(probe.complete(1), false);
+      probe.observe(bytes.subarray(split));
+      assert.equal(probe.complete(1), true);
+      assert.equal(probe.complete(3), false);
+    }
+  }
+  for (const code of [0, 8]) {
+    const probe = profileFrames();
+    const reset = frame(3, 0, 1, Buffer.from([0, 0, 0, code]));
+    for (const b of Buffer.concat([prefix, reset, end])) probe.observe(Buffer.from([b]));
+    assert.equal(probe.complete(1), false);
+  }
+});
+
+test("valid profile JSON and matching length cannot replace normal HTTP/2 completion", async t => {
+  const body = JSON.stringify({ profiles: [{ id: "standard", privileged: false }] });
+  let reset;
+  const { port, ca, key, cert, servername } = await controller(t, (req, res) => {
+    assert.ok(req.socket.authorized);
+    assert.equal(req.url, "/v1/profiles");
+    res.setHeader("content-length", Buffer.byteLength(body));
+    if (reset) res.write(body, () => res.stream.close(0));
+    else res.end(body);
+  }, undefined, createSecureServer);
+  for (reset of [true, false]) {
+    const profile = profileConnection(port, { ca, key, cert, servername });
+    const session = connect("https://127.0.0.1:" + port, { servername, createConnection: profile.createConnection });
+    try {
+      const probe = session.request({ ":method": "GET", ":path": "/v1/profiles" });
+      const chunks = [];
+      for await (const chunk of probe) chunks.push(chunk);
+      assert.equal(Buffer.concat(chunks).toString(), body);
+      if (reset) assert.throws(() => profile.verify(probe.id), /completion/);
+      else profile.verify(probe.id);
+    } finally {
+      session.destroy();
+      profile.close();
+    }
+  }
+});
 
 test("JSON members are unique after decoding, even inside arrays", () => {
   const parse = text => parseReply(Buffer.from(text));

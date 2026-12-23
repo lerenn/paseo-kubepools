@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { Agent, request } from "node:https";
 import { createInterface } from "node:readline";
+import { Duplex } from "node:stream";
+import { connect as tlsConnect } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 
 // Bind each synchronous guard to its caller's remaining budget. The helpers
@@ -90,17 +92,27 @@ export async function parkHistory(parkId, guard, read) {
 
 // Only trust the listener announced by this kubectl process. In particular,
 // a successful request to a previous generation's port is not a startup signal.
-export async function listen(child, target) {
-  const forward = { child, target, closed: false };
-  const lines = createInterface({ input: child.stdout });
+export async function listen(child, target, drain) {
+  const forward = { child, target, closed: false, drain };
+  const lines = createInterface({ input: child.stdout, signal: drain?.signal });
   child.once("close", () => { forward.closed = true; lines.close(); });
   child.once("error", () => { forward.closed = true; lines.close(); });
   const timer = setTimeout(() => lines.close(), 30_000);
   try {
+    // Let readline receive a pipe error before the drain watcher closes it.
+    // Otherwise abort can remove the iterator's error handler mid-emission.
+    drain?.watch(child, "forward");
+    drain?.signal.throwIfAborted();
     for await (const line of lines) {
-      const match = /^Forwarding from 127\.0\.0\.1:(\d+) -> \d+$/.exec(line);
+      const match = /^Forwarding from 127\.0\.0\.1:(\d+) -> (\d+)$/.exec(line);
+      if (drain) {
+        drain.signal.throwIfAborted();
+        assert.ok(match && Number(match[1]) > 0 && Number(match[1]) <= 65535 &&
+          Number(match[2]) === drain.port, "Unexpected drain port-forward");
+      }
       if (match) return Object.assign(forward, { port: Number(match[1]) });
     }
+    drain?.signal.throwIfAborted();
     throw new Error(`No listener from kubectl for ${target}`);
   } finally {
     clearTimeout(timer);
@@ -110,9 +122,106 @@ export async function listen(child, target) {
 }
 
 export function assertOwner(forwards, port, forward) {
-  const { child, target } = forward;
+  const { child, target, drain } = forward;
+  if (drain) {
+    drain.signal.throwIfAborted();
+    assert.ok(!drain.proxy.killed && drain.proxy.exitCode === null && drain.proxy.signalCode === null,
+      "Lost drain proxy");
+  }
   assert.ok(forwards.get(port) === forward && !forward.closed && !child.killed &&
     child.exitCode === null && child.signalCode === null, `Lost forward for ${target} (pid ${child.pid})`);
+}
+
+// The pod can be Ready before the separate exec process has bound its socket.
+// Only its own stdout can acknowledge that bind. Keep watching both children
+// through the held exec, including while a profile request is outstanding.
+export async function drainListener(proxy, port, timeout = 15_000) {
+  const loss = new AbortController();
+  const { signal } = loss;
+  const watch = (child, role) => {
+    const lost = () => loss.abort(new Error(`Lost drain ${role} on port ${port} (pid ${child.pid})`));
+    for (const event of ["error", "exit", "close"]) child.once(event, lost);
+    for (const event of ["error", "end", "close"]) child.stdout.once(event, lost);
+    child.stdin?.once("error", lost);
+    if (child.killed || child.exitCode !== null || child.signalCode !== null) lost();
+  };
+  watch(proxy, "proxy");
+  const expected = Buffer.from(`Listening on 127.0.0.1:${port}\n`);
+  const timer = setTimeout(() => loss.abort(new Error(`Drain proxy bind timed out on port ${port}`)), timeout);
+  try {
+    await new Promise((resolve, reject) => {
+      signal.throwIfAborted();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      let offset = 0;
+      proxy.stdout.on("data", chunk => {
+        if (!expected.subarray(offset, offset + chunk.length).equals(chunk)) {
+          loss.abort(new Error(`Unexpected drain proxy acknowledgment on port ${port}`));
+          return;
+        }
+        offset += chunk.length;
+        if (offset === expected.length) resolve();
+      });
+    });
+    signal.throwIfAborted();
+    return { port, proxy, signal, watch };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Node 22 can report both end and rstCode 0 after RST_STREAM(NO_ERROR).
+// Observe only the nine-byte HTTP/2 frame headers on the fixture connection.
+// Skip payloads, and require a complete DATA or HEADERS frame with END_STREAM
+// on the first request (the profile GET). Node still handles the protocol.
+export function profileFrames() {
+  const header = Buffer.alloc(9);
+  let used = 0, remaining = 0, ended = false, reset = false;
+  function observe(chunk) {
+    for (let offset = 0; offset < chunk.length;) {
+      if (used < header.length) {
+        const n = chunk.copy(header, used, offset, offset + header.length - used);
+        used += n;
+        offset += n;
+        if (used < header.length) return;
+        remaining = header.readUIntBE(0, 3);
+      }
+      const skip = Math.min(remaining, chunk.length - offset);
+      remaining -= skip;
+      offset += skip;
+      if (remaining) return;
+      used = 0;
+      if ((header.readUInt32BE(5) & 0x7fffffff) !== 1) continue;
+      const type = header[3];
+      if (type === 3) reset = true;
+      if ((type === 0 || type === 1) && (header[4] & 1)) ended = true;
+    }
+  }
+  return { observe, complete: id => id === 1 && ended && !reset };
+}
+
+export function profileConnection(port, tls) {
+  const frames = profileFrames();
+  let socket;
+  return {
+    createConnection() {
+      socket = tlsConnect({ ...tls, host: "127.0.0.1", port, ALPNProtocols: ["h2"], rejectUnauthorized: true });
+      socket.setNoDelay(true);
+      socket.disableRenegotiation();
+      socket.once("secureConnect", () => {
+        if (socket.alpnProtocol !== "h2") socket.destroy(new Error("Expected HTTP/2"));
+      });
+      // Keep the TLS stream observable while http2 consumes the same bytes.
+      const transport = Duplex.from({ readable: socket, writable: socket });
+      socket.on("data", frames.observe);
+      return transport;
+    },
+    verify(id) {
+      socket.off("data", frames.observe);
+      assert.ok(socket.authorized && !socket.destroyed && socket.alpnProtocol === "h2" &&
+        frames.complete(id), "Missing normal HTTP/2 profile completion");
+    },
+    close() { socket?.destroy(); },
+  };
 }
 
 function fields(body, allowed) {

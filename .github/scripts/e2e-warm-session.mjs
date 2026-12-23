@@ -22,7 +22,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { once } from "node:events";
 import { connect } from "node:http2";
 import { acknowledgedWriter, api2, assertOwner, bounded, checkParking, checkProfile, closeChildren,
-  commandOptions, jsonCall, listen, parseReply, stopOnce, verifiedWrite } from "./e2e-guards.mjs";
+  commandOptions, drainListener, jsonCall, listen, parseReply, profileConnection, stopOnce, verifiedWrite } from "./e2e-guards.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -219,7 +219,7 @@ async function install(id, port) {
 
 // A port-forward follows one controller pod; start a new one after a controller restart.
 const forwards = new Map();
-async function forward(namespace, port, podName, remotePort = podName ? 8443 : 443, backend = namespace) {
+async function forward(namespace, port, podName, remotePort = podName ? 8443 : 443, backend = namespace, drain) {
   assert.ok(backends.has(backend));
   const previous = forwards.get(port);
   if (previous && !previous.closed) {
@@ -227,14 +227,20 @@ async function forward(namespace, port, podName, remotePort = podName ? 8443 : 4
     previous.child.kill();
     await closed;
   }
+  drain?.signal.throwIfAborted();
   const target = podName ? `pod/${podName}` : `service/${backendService(namespace)}`;
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward",
     "--address", "127.0.0.1", target, `:${remotePort}`], { stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
-  const listener = await listen(child, target);
+  if (drain) drain.forward = child;
+  const listener = await listen(child, target, drain);
   forwards.set(port, listener);
   peers.set(port, backends.get(backend));
-  await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
+  if (drain) {
+    checkProfile(peers.get(port).id, await call(port, "GET", "/v1/profiles"));
+  } else {
+    await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
+  }
   assertOwner(forwards, port, listener);
 }
 
@@ -252,15 +258,26 @@ async function forwardDrainingController(pod, port) {
     });
     process.stdin.resume();
     process.stdin.on("end", () => process.exit(0));
-    server.listen(${port}, "127.0.0.1");`;
+    server.listen(${port}, "127.0.0.1", () => {
+      const { address, port } = server.address();
+      console.log("Listening on " + address + ":" + port);
+    });`;
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", mcp.namespace, "exec", "-i", fixture.metadata.name,
-    "--", "node", "-e", proxy], { stdio: ["pipe", "ignore", "inherit"] });
+    "--", "node", "-e", proxy], { stdio: ["pipe", "pipe", "inherit"] });
   children.push(child);
-  await forward(mcp.namespace, port, fixture.metadata.name, port, pod.metadata.namespace);
-  return () => {
-    forwards.get(port)?.child.kill();
+  let drain;
+  const stop = () => {
+    drain?.forward?.kill();
     child.stdin.end();
   };
+  try {
+    drain = await drainListener(child, port);
+    await forward(mcp.namespace, port, fixture.metadata.name, port, pod.metadata.namespace, drain);
+    return stop;
+  } catch (error) {
+    stop();
+    throw error;
+  }
 }
 
 function controllerRequest(id, method, path, body) {
@@ -299,6 +316,7 @@ async function call(port, method, route, input, beforeWrite) {
   };
   if (method === "GET") {
     assertOwner(forwards, port, listener);
+    if (listener.drain) options.signal = AbortSignal.any([listener.drain.signal, AbortSignal.timeout(20_000)]);
     return jsonCall(options, body);
   }
   if (route === "/v1/parking/status") {
@@ -376,15 +394,21 @@ async function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
   const { id, tls } = peers.get(port);
   const listener = forwards.get(port);
   assertOwner(forwards, port, listener);
-  const session = connect(`https://127.0.0.1:${listener.port}`, tls);
+  const profile = id === "docker" || listener.drain ? profileConnection(listener.port, tls) : undefined;
+  const session = connect(`https://127.0.0.1:${listener.port}`,
+    profile ? { ...tls, createConnection: profile.createConnection } : tls);
   const failed = new Promise((_, reject) => {
     session.on("error", reject);
     session.once("close", () => reject(new Error("exec connection closed")));
   });
   let phase = "profiles";
   const deadline = setTimeout(() => session.destroy(new Error("exec timed out")), 120_000);
+  const signal = listener.drain?.signal;
+  const abort = () => session.destroy(signal.reason);
+  signal?.addEventListener("abort", abort, { once: true });
   try {
-    if (id === "docker") {
+    // Both backends must verify the held exec on its actual HTTP/2 session.
+    if (profile) {
       const probe = session.request({ ":method": "GET", ":path": "/v1/profiles",
         ...controllerRequest(id, "GET", "/v1/profiles").headers });
       const [response] = await Promise.race([
@@ -396,8 +420,11 @@ async function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
       api2(response);
       const chunks = [];
       for await (const chunk of probe) chunks.push(chunk);
+      assert.ok(!probe.aborted && !probe.rstCode, "exec probe interrupted");
+      profile.verify(probe.id);
       checkProfile(id, parseReply(Buffer.concat(chunks)));
       assertOwner(forwards, port, listener);
+      assert.ok(!session.closed && !session.destroyed, "exec probe connection closed");
     }
     phase = "dispatch";
     return await Promise.race([runExec(session, id, workspace, cwd, script, env, onStdout), failed]);
@@ -406,8 +433,10 @@ async function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
     error.message = `${id} exec ${workspace} (${phase}, ${listener.target}, pid ${listener.child.pid}): ${error.message}`;
     throw error;
   } finally {
+    signal?.removeEventListener("abort", abort);
     clearTimeout(deadline);
     session.destroy();
+    profile?.close();
   }
 }
 
@@ -431,9 +460,13 @@ function runExec(session, id, workspace, cwd, script, env, onStdout) {
     let buffer = Buffer.alloc(0);
     let status = 0;
     const output = { stdout: "", stderr: "" };
+    // A buffered connection can deliver headers and exit bytes together.
+    // Decode only after the response status and API version are verified.
+    stream.pause();
     stream.on("response", (headers) => {
       try { api2(headers); } catch (error) { reject(error); return; }
       status = headers[":status"];
+      stream.resume();
     });
     stream.on("data", (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
