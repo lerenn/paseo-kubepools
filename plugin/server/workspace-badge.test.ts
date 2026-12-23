@@ -16,7 +16,7 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
     connections: [{ id: "demo", name: "Demo", gateway: true, controllerUrl: "https://gateway", tokenFile: "/token" }],
     workspaces: [{ id: "test", connectionId: "demo", pool: "standard", privileged: false }],
   });
-  let progress: WorkspaceProgress = { sandbox: "running" };
+  let progress: WorkspaceProgress & { reconnecting?: boolean } = { sandbox: "running" };
   const assignment = { workspaceId: "test", pool: "standard", label: "Pod", privileged: false };
   const getProgress = async () => [{ ...assignment, ...progress }];
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
@@ -45,13 +45,17 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
     assert.equal(badge().accessibilityLabel, "Pool: Pod");
   };
   assertPoolOnly();
-  const refetch = async (next: WorkspaceProgress) => {
+  const refetch = async (next: typeof progress) => {
     progress = next;
     await act(async () => {
       await client.refetchQueries({ queryKey: key, exact: true });
       await new Promise((resolve) => setTimeout(resolve, 5));
     });
   };
+  await refetch({ sandbox: "running", reconnecting: true });
+  assert.equal(label(), "Pod · Workspace reconnecting…");
+  await refetch({ sandbox: "running" });
+  assertPoolOnly();
   const transient = { sandbox: "unknown", instanceLookupError: "transient" } as const;
 
   await refetch(transient);

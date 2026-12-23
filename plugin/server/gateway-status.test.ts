@@ -13,7 +13,7 @@ test("Gateway status distinguishes temporary transport failures from auth, versi
       });
     },
   } });
-  const { call, badgeInventory, ControllerError, GatewayUnavailable, getInstanceProgress } = await import("./controller.js");
+  const { ensureInstance, InstanceWriterBlocked, call, badgeInventory, ControllerError, GatewayUnavailable, getInstanceProgress } = await import("./controller.js");
   const connection = {
     controllerUrl: "https://gateway",
     tokenFile: new URL("./gateway-status.test.ts", import.meta.url).pathname,
@@ -67,6 +67,15 @@ test("Gateway status distinguishes temporary transport failures from auth, versi
     respond = (request) => request.emit("error", Object.assign(new Error(code), { code }));
     await assert.rejects(read(), (error) => error instanceof ControllerError && (error instanceof GatewayUnavailable) === temporary);
   }
+
+  respond = (_request, onResponse) => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { "x-paseo-sandbox-api": "2" } });
+    onResponse(response);
+    response.emit("data", Buffer.from(JSON.stringify({ sandbox: { deleting: true, stuckTerminatingSeconds: 700 } })));
+    response.emit("end");
+  };
+  await assert.rejects(ensureInstance({ ...connection, pool: "test" }, "workspace",
+    { root: "/work", gitDir: null, git: { layout: "none" } }, { timeoutMs: 500 }), InstanceWriterBlocked);
 
   respond = (request) => request.emit("timeout");
   await assert.rejects(read(), GatewayUnavailable);
