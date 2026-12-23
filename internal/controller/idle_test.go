@@ -58,7 +58,10 @@ func TestControllerIdleEviction(t *testing.T) {
 		pod.Metadata.Name = c.workspaceName(Request{Principal: "worker", Workspace: "ws"})
 		pod.Metadata.UID = "pod"
 		pod.Metadata.Labels = map[string]string{managedLabel: managedBy, instanceLabel: owner.Name, principalLabel: "worker"}
-		pod.Metadata.Annotations = map[string]string{poolAnnotation: "standard"}
+		pod.Metadata.Annotations = map[string]string{
+			poolAnnotation: "standard", executionRevisionAnnotation: c.pools["standard"].executionRevision,
+			settingsAnnotation: c.pools["standard"].settingsRevision,
+		}
 		pod.Metadata.Owners = []leadership.Owner{{UID: owner.UID}}
 		pod.Status.Phase = phase
 		attempt := errors.New("delete attempted")

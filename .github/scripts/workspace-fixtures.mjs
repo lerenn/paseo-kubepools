@@ -31,3 +31,10 @@ export function workspaceName(principal, workspace, instance) {
   const digest = createHash("sha256").update(JSON.stringify([instance, principal, workspace])).digest("hex");
   return "workspace-" + digest.slice(0, 32);
 }
+
+// Mirror Gateway WorkspaceKey and WorkspacePath. A pool alias is part of the
+// controller key, while lifecycle events retain the original workspace digest.
+export function mappedWorkspace(principal, workspace, alias) {
+  const pair = (a, b) => createHash("sha256").update(JSON.stringify([a, b])).digest("hex");
+  return `gw-${pair(pair(principal, workspace), alias)}`;
+}

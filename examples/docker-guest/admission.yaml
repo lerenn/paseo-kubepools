@@ -124,6 +124,14 @@ spec:
         has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
         object.metadata.labels['paseo.dev/assignment'].matches('^workspace-[0-9a-f]{32}$')
   validations:
+    # The update rule below already freezes both presence and value, including at warm assignment.
+    - expression: >-
+        request.operation != 'CREATE' || !has(object.metadata.annotations) ||
+        !('paseo.dev/parking-launch' in object.metadata.annotations) ||
+        (request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-pool-controller' &&
+          object.metadata.name.matches('^workspace-[0-9a-f]{32}$') &&
+          object.metadata.annotations['paseo.dev/parking-launch'].matches('^[a-f0-9]{64}$'))
+      message: "Only a controller-created workspace can carry a valid parking launch digest."
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&

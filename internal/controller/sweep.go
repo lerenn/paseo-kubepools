@@ -10,71 +10,42 @@ import (
 )
 
 func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.WorkspacePod, workspace string, stranded bool) error {
-	if c.parked(workspace) {
-		return nil
-	}
 	principal := pod.Metadata.Labels[principalLabel]
-	if !c.writers.owns(pod, principal) || pod.Metadata.DeletionTimestamp != nil {
+	if stranded || pod.Metadata.DeletionTimestamp != nil || c.writers.busy(workspace) ||
+		!c.compatibleRunning(principal, workspace, pod) {
 		return nil
 	}
-	if c.writers.busy(workspace) {
-		if !stranded && c.releaseRevision != "" {
-			if item := c.stale(pod, principal, workspace); item != nil {
-				c.replacements.enqueue(*item)
-			}
-		}
-		return nil
-	}
-	if stranded {
-		err := c.client.DeleteWorkspace(ctx, pod, false)
-		if errors.Is(err, leadership.ErrConflict) {
-			return nil
-		}
-		if err == nil {
-			c.reportPod(pod, "stranded-claim", "deleted")
-		} else {
-			c.transition(pod, "deletion", "failed", "stranded-claim")
-		}
-		return err
-	}
-	if failure := podFailure(pod); failure != nil {
-		current, err := c.client.GetWorkspace(ctx, pod.Metadata.Name)
-		if err != nil {
-			return err
-		}
-		if current == nil || current.Metadata.UID != pod.Metadata.UID || current.Metadata.DeletionTimestamp != nil {
-			return nil
-		}
-		pod = current
-	}
-	failure, replaced, err := c.retireDead(ctx, pod, workspace)
-	if err != nil {
-		return err
-	}
-	if replaced {
-		c.replacements.remove(workspace)
-		return nil
-	}
-	var item *replacementItem
-	if c.releaseRevision != "" && failure == nil {
-		item = c.stale(pod, principal, workspace)
-	}
-	if item != nil {
-		c.replacements.enqueue(*item)
-	} else {
-		c.replacements.remove(workspace)
-	}
+	c.observeReadiness(pod)
+	pool, _ := c.pool(principal, pod.Metadata.Annotations[poolAnnotation])
 	activity := c.activityFor(workspace)
 	if activity.last.IsZero() {
 		activity = c.touch(workspace, 0)
 	}
-	pool, exists := c.pool(principal, pod.Metadata.Annotations[poolAnnotation])
-	idle := 120 * time.Minute
-	if exists {
-		idle = pool.idle
+	idle := !c.disableIdleEviction && pool.idle > 0 && activity.active == 0 && time.Since(activity.last) >= pool.idle
+	if !idle && podFailure(pod) == nil {
+		return nil
 	}
-	if !c.disableIdleEviction && item == nil && idle > 0 && activity.active == 0 && time.Since(activity.last) >= idle {
-		err := c.client.DeleteWorkspace(ctx, pod, false)
+
+	// The list predates the lock. Resolve both names again before a
+	// retirement and use the exact verified object for the delete.
+	_, current, err := c.resolveInstance(ctx, principal, workspace)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.Metadata.UID != pod.Metadata.UID || current.Metadata.DeletionTimestamp != nil ||
+		!c.compatibleRunning(principal, workspace, current) {
+		return nil
+	}
+	pod = current
+	failure, replaced, err := c.retireDead(ctx, pod, workspace)
+	if err != nil || replaced {
+		return err
+	}
+	if idle {
+		if err := c.recordReady(ctx, workspace, pod); err != nil {
+			return err
+		}
+		err = c.client.DeleteWorkspace(ctx, pod, true)
 		if err != nil && !errors.Is(err, leadership.ErrConflict) {
 			c.transition(pod, "deletion", "failed", "idle-timeout")
 			return err
@@ -98,13 +69,15 @@ func (c *Controller) sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	names := make(map[string]bool, len(pods))
+	assignments := make(map[string]int, len(pods))
 	for _, pod := range pods {
-		names[pod.Metadata.Name] = true
+		assignments[slotWorkspace(&pod)]++
 		if !c.writers.owns(&pod, pod.Metadata.Labels[principalLabel]) {
 			continue
 		}
-		c.observeReadiness(&pod)
+		if slotWorkspace(&pod) == "" {
+			c.observeReadiness(&pod)
+		}
 		c.reportStuck(&pod)
 		if pod.Metadata.DeletionTimestamp != nil {
 			c.transition(&pod, "termination", "started", "")
@@ -116,10 +89,8 @@ func (c *Controller) sweep(ctx context.Context) error {
 		if workspace == "" {
 			continue
 		}
-		stranded := pod.Metadata.Labels[poolLabel] != "" && pod.Metadata.Name != workspace && names[workspace]
-		if !stranded {
-			workspaces[workspace] = true
-		}
+		workspaces[workspace] = true
+		stranded := assignments[workspace] != 1
 		release, err := c.locks.acquire(ctx, workspace)
 		if err != nil {
 			return err

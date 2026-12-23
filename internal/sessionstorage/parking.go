@@ -139,25 +139,124 @@ func (s *Store) SessionInode(name, pod string) (uint64, error) {
 // RestoreSlot rebinds an existing session without initializing any missing
 // directory. A failed move keeps the binding, blocking other writers.
 func (s *Store) RestoreSlot(name string, inode uint64) error {
+	return s.bindRetained(name, name, inode)
+}
+
+// ActivateRetained never initializes storage. Only a verified successor may
+// bind a vacant slot. Exec and PUT retries can use a completed move, never
+// a binding left by interrupted retirement.
+func (s *Store) ActivateRetained(name, pod string, inode uint64, successor bool) error {
+	bound, err := s.BoundPod(name)
+	if err != nil {
+		return err
+	}
+	if bound == "" && successor {
+		return s.bindRetained(name, pod, inode)
+	}
+	if bound == "" || bound != pod || s.CheckRetirement(name, pod, inode) != nil {
+		return ErrBound
+	}
+	if got, err := s.SessionInode(name, pod); err != nil || got != inode {
+		return ErrBound
+	}
+	if err := s.syncDirectory(filepath.Join(s.slots, pod)); err != nil {
+		return err
+	}
+	return s.syncDirectory(s.workspaces)
+}
+
+func (s *Store) bindRetained(name, pod string, inode uint64) error {
+	slot, err := child(s.slots, pod)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(slot)
+	if err != nil || !ownedDirectory(info, s.uid, s.gid) {
+		return ErrBound
+	}
+	entries, err := os.ReadDir(slot)
+	if err != nil || len(entries) != 0 {
+		return ErrBound
+	}
 	if current, err := s.SessionInode(name, ""); err != nil || current != inode || inode == 0 {
 		return ErrBound
 	}
-	slot := filepath.Join(s.slots, name)
-	target := filepath.Join(slot, name)
-	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-		return ErrBound
-	}
-	if err := os.Symlink(name, filepath.Join(s.bindings, name)); err != nil {
+	if err := os.Symlink(pod, filepath.Join(s.bindings, name)); err != nil {
 		return err
 	}
 	if err := s.syncDirectory(s.bindings); err != nil {
 		return err
 	}
-	if err := s.move(filepath.Join(s.workspaces, name), target); err != nil {
+	if err := s.move(filepath.Join(s.workspaces, name), filepath.Join(slot, name)); err != nil {
 		return err
 	}
-	if current, err := s.SessionInode(name, name); err != nil || current != inode {
+	if got, err := s.SessionInode(name, pod); err != nil || got != inode {
 		return ErrBound
+	}
+	return nil
+}
+
+// CheckRetirement recognizes both sides of Retire's rename under the
+// controller's assignment lock. The old binding can outlive the move. Never
+// accept that state for activation, restore, or a different physical writer.
+func (s *Store) CheckRetirement(name, pod string, inode uint64) error {
+	if inode == 0 || !workspaceid.Valid(name) || !workspaceid.Valid(pod) {
+		return ErrBound
+	}
+	bound, err := s.BoundPod(name)
+	if err != nil || bound != "" && bound != pod {
+		return ErrBound
+	}
+	slot := filepath.Join(s.slots, pod)
+	info, err := os.Lstat(slot)
+	hasSlot := err == nil
+	if hasSlot {
+		if !ownedDirectory(info, s.uid, s.gid) {
+			return ErrBound
+		}
+	} else if !errors.Is(err, os.ErrNotExist) || bound != "" {
+		return ErrBound
+	}
+
+	// Do not release a slot containing anything besides this session.
+	atSource := false
+	if hasSlot {
+		entries, err := os.ReadDir(slot)
+		if err != nil || len(entries) > 1 || len(entries) == 1 && entries[0].Name() != name {
+			return ErrBound
+		}
+		atSource = len(entries) == 1
+	}
+	dest := filepath.Join(s.workspaces, name)
+	if atSource {
+		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) || bound != pod {
+			return ErrBound
+		}
+		current, err := s.SessionInode(name, pod)
+		if err != nil || current != inode {
+			return ErrBound
+		}
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(slot, name)); !errors.Is(err, os.ErrNotExist) {
+		return ErrBound
+	}
+	info, err = os.Lstat(dest)
+	if err != nil || !ownedDirectory(info, s.uid, s.gid) || info.Sys().(*syscall.Stat_t).Ino != inode {
+		return ErrBound
+	}
+	// A prior sync could have failed after the rename or binding removal.
+	// Finish those durability barriers before Retire retries its cleanup.
+	if err := s.syncDirectory(s.workspaces); err != nil {
+		return err
+	}
+	if hasSlot {
+		if err := s.syncDirectory(slot); err != nil {
+			return err
+		}
+	}
+	if bound == "" {
+		return s.syncDirectory(s.bindings)
 	}
 	return nil
 }

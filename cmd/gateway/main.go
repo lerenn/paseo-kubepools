@@ -25,6 +25,9 @@ func main() {
 }
 
 func run(signals context.Context) error {
+	if os.Getenv("GATEWAY_LEADERSHIP_ENABLED") != "true" {
+		return fmt.Errorf("Gateway requires Lease leadership for routing and parking")
+	}
 	grace, err := drainGrace(os.Getenv("GATEWAY_DRAIN_GRACE_MS"))
 	if err != nil {
 		return err
@@ -56,44 +59,32 @@ func run(signals context.Context) error {
 	logError := func(err error) { log.Printf("Gateway: %v", err) }
 	process, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var runtime *leadership.Runtime
-	var leader gateway.MutationLeader
-	if os.Getenv("GATEWAY_LEADERSHIP_ENABLED") == "true" {
-		client, err := leadership.InCluster(os.Getenv("POD_NAMESPACE"))
-		if err != nil {
-			return err
-		}
-		runtime, err = leadership.New(leadership.Config{Client: client,
-			LeaseName: os.Getenv("GATEWAY_LEASE_NAME"), PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
-			PrepareToLead: state.Check, LogError: logError})
-		if err != nil {
-			return err
-		}
-		leader = runtime
+	client, err := leadership.InCluster(os.Getenv("POD_NAMESPACE"))
+	if err != nil {
+		return err
 	}
-	handler := gateway.NewGateway(policy, state, gateway.Upstream{CredentialsDirectory: credentials}, leader)
+	runtime, err := leadership.New(leadership.Config{Client: client,
+		LeaseName: os.Getenv("GATEWAY_LEASE_NAME"), PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
+		PrepareToLead: state.Check, LogError: logError})
+	if err != nil {
+		return err
+	}
+	handler := gateway.NewGateway(policy, state, gateway.Upstream{CredentialsDirectory: credentials}, runtime)
 	server, err := gateway.NewServer(":8443", handler, "/tls")
 	if err != nil {
 		return err
 	}
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- server.Serve(process, logError) }()
-	if runtime != nil {
-		go runtime.Run(process)
-	}
+	go runtime.Run(process)
 	select {
 	case err := <-serverErr:
-		if runtime != nil {
-			<-runtime.Stop()
-		}
+		<-runtime.Stop()
 		return err
 	case <-signals.Done():
 		handler.BeginDrain()
 		deadline, done := context.WithTimeout(context.Background(), grace)
 		defer done()
-		if runtime == nil {
-			return server.Drain(deadline)
-		}
 		stopped := runtime.Stop()
 		err := server.Drain(deadline)
 		// The stream deadline bounds socket shutdown. A writer must yield the

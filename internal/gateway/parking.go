@@ -31,38 +31,17 @@ func (g *Gateway) serveParking(w http.ResponseWriter, r *http.Request, p Princip
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	details := q.ExpectedPrivileged != nil && q.Availability(action, r.Header.Values(parking.AvailabilityHeader))
-	if p.parking == nil && !details {
-		sendError(w, http.StatusNotFound, "Unknown endpoint.")
-		return
-	}
 	sendJSON(w, http.StatusOK, g.forwardParking(ctx, p, action, q, details))
 }
 
-// Use only the principal's preconfigured enrollment and its existing route.
+// Authorize the principal's existing route with the same checks as a launch.
 // Never create a route or start a workspace in response to a parking request.
 func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string, q parking.GatewayRequest, details bool) parking.Result {
 	unavailable := q.Held("gateway_unavailable")
 	if q.OperationID != "" && action == "status" {
 		unavailable = q.Unknown()
 	}
-	route, enrolled := p.parking[q.WorkspaceID]
 	if g.leader == nil || !g.ready() {
-		return unavailable
-	}
-	// Answer solely from this principal's enrollment and the requested
-	// grant. Never look up or reveal an unenrolled ID's saved route.
-	if !enrolled {
-		requested, ok := p.Route(q.ExpectedProfile)
-		if !details || !ok || q.ExpectedPrivileged == nil || *q.ExpectedPrivileged != requested.Privileged {
-			return unavailable
-		}
-		pools, err := g.authorizedPools(ctx, requested)
-		if err != nil || listed(pools, requested) == nil || ctx.Err() != nil || !g.ready() {
-			return unavailable
-		}
-		return q.Held("not_enrolled")
-	}
-	if q.ExpectedPrivileged != nil && (q.ExpectedProfile != route.Alias || *q.ExpectedPrivileged != route.Privileged) {
 		return unavailable
 	}
 	if action != "status" {
@@ -80,7 +59,18 @@ func (g *Gateway) forwardParking(ctx context.Context, p Principal, action string
 	defer unlock()
 	record, err := g.store.Load(key)
 	missing := details && errors.Is(err, os.ErrNotExist)
-	if !missing && (err != nil || record != route.Record) {
+	if err != nil && !missing {
+		return unavailable
+	}
+	// The saved route, never an old configuration map or a request field,
+	// selects the backend. A missing route can only yield a passive hold.
+	alias := record.Alias
+	if missing {
+		alias = q.ExpectedProfile
+	}
+	route, ok := p.Route(alias)
+	if !ok || (!missing && route.Record != record) ||
+		(q.ExpectedPrivileged != nil && (q.ExpectedProfile != route.Alias || *q.ExpectedPrivileged != route.Privileged)) {
 		return unavailable
 	}
 	pools, err := g.authorizedPools(ctx, route)

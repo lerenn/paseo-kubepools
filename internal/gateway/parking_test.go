@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,9 @@ func TestManualParkingRoute(t *testing.T) {
 	var optIn, forwarded bool
 	backend := backendFunc(func(ctx context.Context, r Route, method, path string, body io.Reader, ct string) (*http.Response, error) {
 		calls++
-		if r.Principal != "worker" || r.Alias != "standard" && !(r.Alias == "other" && path == "/v1/profiles") || r.Pool != "small" {
+		ordinary := (r.Alias == "standard" || r.Alias == "other" && path == "/v1/profiles") && r.Pool == "small" && !r.Privileged
+		elevated := r.Alias == "elevated" && r.Pool == "large" && r.Privileged
+		if r.Principal != "worker" || (!ordinary && !elevated) {
 			t.Fatal("wrong route")
 		}
 		resp := &http.Response{StatusCode: 200, Header: make(http.Header)}
@@ -41,7 +44,14 @@ func TestManualParkingRoute(t *testing.T) {
 			if mode == "unavailable" {
 				return nil, errors.New("unavailable")
 			}
-			resp.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"small","label":"Small","privileged":false}]}`))
+			resp.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"small","label":"Small","privileged":false},{"id":"large","label":"Large","privileged":true}]}`))
+			return resp, nil
+		}
+		if method == http.MethodPut {
+			if path != "/v1/sandboxes/"+mapped || r.parkingTarget != mapped {
+				t.Fatal("launch identity changed")
+			}
+			resp.Body = io.NopCloser(strings.NewReader(`{"sandbox":{"profile":"small"}}`))
 			return resp, nil
 		}
 		posts++
@@ -98,6 +108,7 @@ func TestManualParkingRoute(t *testing.T) {
 	}
 	g := makeGateway()
 	call := func(action, input string, code int) parking.Result {
+		t.Helper()
 		req := httptest.NewRequest("POST", "/v1/gateway/parking/"+action, strings.NewReader(input))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set(workspaceAPIHeader, "2")
@@ -117,31 +128,21 @@ func TestManualParkingRoute(t *testing.T) {
 		return result
 	}
 	query := `{"workspaceId":"sample"}`
-	call("status", query, 404)
-	// With no enrollments the endpoint stays closed to legacy readers,
-	// history and mutations. Only a granted, paired current query opts in.
-	optIn = true
 	paired := `{"workspaceId":"sample","expectedProfile":"standard","expectedPrivileged":false}`
-	call("status", query, 404)
-	call("status", strings.Replace(paired, "}", `,"operationId":"first"}`, 1), 404)
-	for _, action := range []string{"park", "requeue"} {
-		call(action, strings.Replace(paired, "}", `,"operationId":"first","expectedRevision":"`+strings.Repeat("a", 64)+`"}`, 1), 404)
-	}
-	if got := call("status", strings.Replace(paired, "false", "true", 1), 200); got.HoldReason != "gateway_unavailable" || calls != 0 {
-		t.Fatal(got)
-	}
-	if got := call("status", paired, 200); got != (parking.Request{WorkspaceID: "sample"}).Held("not_enrolled") || posts != 0 || calls != 1 {
-		t.Fatal(got)
-	}
-	calls = 0
-	optIn = false
-	call("status", paired, 404)
+	// Old policy is bridge input only. Reject invalid entries, even though a
+	// valid entry will never be consulted for a launch or transition.
 	front.ManualParking = map[string]string{"sample": "other"}
 	config.Principals["client"] = front
 	if _, err := NewPolicy(config); err == nil {
 		t.Fatal("ungranted pool")
 	}
-	front.ManualParking["sample"] = "standard"
+	front.ManualParking = map[string]string{"bad/id": "standard"}
+	config.Principals["client"] = front
+	if _, err := NewPolicy(config); err == nil {
+		t.Fatal("invalid legacy workspace")
+	}
+	front.ManualParking = nil
+	config.Principals["client"] = front
 	g = makeGateway()
 	call("park", `{"workspaceId":"sample","privileged":true}`, 400)
 	call("status", `{"workspaceId":"sample","backend":"elsewhere"}`, 400)
@@ -150,7 +151,7 @@ func TestManualParkingRoute(t *testing.T) {
 	}
 	principal, _ := g.policy.Authenticate("Bearer " + token)
 	route, _ := principal.Route("standard")
-	// A fresh installation can have a valid enrollment before the first
+	// A fresh installation has no saved route before the first
 	// launch. Only the exact, opted-in current observation may report it.
 	if got := call("status", paired, 200); got.HoldReason != "gateway_unavailable" {
 		t.Fatal(got)
@@ -249,11 +250,12 @@ func TestManualParkingRoute(t *testing.T) {
 		t.Fatal(got)
 	}
 	// Two granted aliases can even share a backend pool. Check the
-	// assignment against the enrollment, including while the Pod is absent.
+	// assignment against the saved route, even with conflicting old policy.
 	elevated := true
 	config.Pools["other"] = PoolConfig{Backend: "pool", Pool: "small", Privileged: &privileged}
 	config.Pools["elevated"] = PoolConfig{Backend: "pool", Pool: "large", Privileged: &elevated}
 	front.Pools = []string{"standard", "other", "elevated"}
+	front.ManualParking = map[string]string{"sample": "other"}
 	config.Principals["client"] = front
 	g = makeGateway()
 	assigned := func(body, fields string) string { return strings.TrimSuffix(body, "}") + "," + fields + "}" }
@@ -280,22 +282,27 @@ func TestManualParkingRoute(t *testing.T) {
 	}
 	optIn = true
 	beforeDetails := posts
-	if err := store.Save(WorkspaceKey("client", "different"), route.Record); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"different", "another"} {
-		q := parking.Request{WorkspaceID: id}
-		for _, fields := range []string{exact, `"expectedProfile":"other","expectedPrivileged":false`} {
-			if got := call("status", assigned(`{"workspaceId":"`+id+`"}`, fields), 200); got != q.Held("not_enrolled") || posts != beforeDetails {
-				t.Fatal(got)
-			}
+	// The old map neither authorizes nor restricts a second workspace.
+	for _, fields := range []string{exact, `"expectedProfile":"other","expectedPrivileged":false`} {
+		if got := call("status", assigned(`{"workspaceId":"different"}`, fields), 200); got.HoldReason != "no_route" || posts != beforeDetails {
+			t.Fatal(got)
 		}
 	}
-	for _, fields := range []string{`"expectedProfile":"standard","expectedPrivileged":true`, `"expectedProfile":"unknown","expectedPrivileged":false`} {
+	secondKey := WorkspaceKey("client", "different")
+	if err := store.Save(secondKey, route.Record); err != nil {
+		t.Fatal(err)
+	}
+	for _, fields := range []string{`"expectedProfile":"standard","expectedPrivileged":true`, `"expectedProfile":"unknown","expectedPrivileged":false`, `"expectedProfile":"other","expectedPrivileged":false`} {
 		if got := call("status", assigned(`{"workspaceId":"different"}`, fields), 200); got.HoldReason != "gateway_unavailable" || posts != beforeDetails {
 			t.Fatal(got)
 		}
 	}
+	firstMapped := mapped
+	mapped = strings.TrimPrefix(WorkspacePath(secondKey, "standard"), "/v1/sandboxes/")
+	if got := call("status", missing, 200); !got.CanRequeue || got.WorkspaceID != "different" || posts != beforeDetails+1 {
+		t.Fatal(got)
+	}
+	mapped = firstMapped
 	if got := call("status", assigned(query, exact), 200); !forwarded || !got.CanRequeue {
 		t.Fatal("old controller response rejected")
 	}
@@ -343,8 +350,6 @@ func TestManualParkingRoute(t *testing.T) {
 			t.Fatal(result)
 		}
 	}
-	front.ManualParking["sample"] = "elevated"
-	g = makeGateway()
 	approved, _ := g.policy.Authenticate("Bearer " + token)
 	elevatedRoute, _ := approved.Route("elevated")
 	if err := store.Save(key, elevatedRoute.Record); err != nil {
@@ -353,8 +358,23 @@ func TestManualParkingRoute(t *testing.T) {
 	if got := call("requeue", assigned(back, exact), 200); got.State != "held" || calls != start {
 		t.Fatal("mismatched assignment reached backend")
 	}
-	front.ManualParking["sample"] = "standard"
+	mapped = strings.TrimPrefix(WorkspacePath(key, "elevated"), "/v1/sandboxes/")
+	privilegedFields := `"expectedProfile":"elevated","expectedPrivileged":true`
+	if got := call("status", assigned(query, privilegedFields), 200); !got.CanRequeue {
+		t.Fatal(got)
+	}
+	if got := call("requeue", assigned(back, privilegedFields), 200); got.State != "queued" {
+		t.Fatal(got)
+	}
+	// The same saved record must become unusable when its grant disappears.
+	front.Pools = []string{"standard", "other"}
+	config.Principals["client"] = front
 	g = makeGateway()
+	start = calls
+	if got := call("park", assigned(park, privilegedFields), 200); got.State != "held" || calls != start {
+		t.Fatal("revoked grant reached backend")
+	}
+	mapped = firstMapped
 	if err := store.Save(key, route.Record); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +392,37 @@ func TestManualParkingRoute(t *testing.T) {
 			t.Fatal(m, got)
 		}
 	}
+	// Only the launch path is URL-escaped. Status and mutations carry the
+	// same opaque logical ID in JSON and must resolve the exact saved route.
+	mode = ""
+	for _, id := range []string{"repo/feature", "repo%2Ffeature", "café", "cafe\u0301", strings.Repeat("🌱", 100)} {
+		mapped = strings.TrimPrefix(WorkspacePath(WorkspaceKey("client", id), "standard"), "/v1/sandboxes/")
+		req := httptest.NewRequest(http.MethodPut, "/v1/gateway/sandboxes/"+url.PathEscape(id), strings.NewReader(`{"profile":"standard","root":"/repo"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("logical launch returned %d", w.Code)
+		}
+		for action, input := range map[string]string{"status": query, "park": park, "requeue": back} {
+			n := posts
+			got := call(action, strings.Replace(input, "sample", id, 1), 200)
+			if got.WorkspaceID != id || posts != n+1 || got.State == "held" || got.State == "unknown" {
+				t.Fatal("logical parking identity changed", action, got)
+			}
+		}
+	}
 	before := calls
+	for _, id := range []string{"", "\x00", strings.Repeat("🌱", 101)} {
+		input, _ := json.Marshal(parking.Request{WorkspaceID: id})
+		call("status", string(input), 400)
+	}
+	call("status", `{"workspaceId":"\ud800"}`, 400)
+	call("status", `{"workspaceId":"a","operationId":"repo/feature"}`, 400)
+	if calls != before {
+		t.Fatal("forwarded invalid identifiers")
+	}
 	g.BeginDrain()
 	call("park", park, http.StatusServiceUnavailable)
 	call("requeue", back, http.StatusServiceUnavailable)

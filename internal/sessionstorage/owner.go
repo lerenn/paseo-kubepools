@@ -120,25 +120,39 @@ func (s *Store) DrainedKeys() (map[string]bool, error) {
 	if item, err := s.LoadHandoff(); err != nil || len(item) != 0 {
 		return nil, errors.New("finish the active handoff first")
 	}
+	keys, err := s.ParkingKeys()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(s.workspaces)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !workspaceid.Valid(entry.Name()) || !entry.IsDir() {
+			return nil, errors.New("invalid session entry")
+		}
+		keys[entry.Name()] = true
+	}
+	return keys, nil
+}
+
+// ParkingKeys lists journal directories independently of writer state.
+func (s *Store) ParkingKeys() (map[string]bool, error) {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return nil, err
+	}
 	keys := map[string]bool{}
-	for _, dir := range []string{s.workspaces, s.root} {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return nil, err
+	for _, entry := range entries {
+		name, ok := strings.CutPrefix(entry.Name(), "parking-")
+		if !ok {
+			continue
 		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if dir == s.root {
-				if !strings.HasPrefix(name, "parking-") {
-					continue
-				}
-				name = strings.TrimPrefix(name, "parking-")
-			}
-			if !workspaceid.Valid(name) || !entry.IsDir() {
-				return nil, errors.New("invalid session entry")
-			}
-			keys[name] = true
+		if !workspaceid.Valid(name) || !entry.IsDir() {
+			return nil, errors.New("invalid session entry")
 		}
+		keys[name] = true
 	}
 	return keys, nil
 }

@@ -138,11 +138,11 @@ func newManual(t *testing.T, pool string) *manualFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err = configureManual(h, c, "local", "", "")
+	h, err = configureManual(h, c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := Request{enrolled: true, Principal: "worker", Pool: "tools", Workspace: "gw-" + strings.Repeat("b", 64), Body: map[string]json.RawMessage{"root": wireJSON("/workspace/demo"), "git": wireJSON(map[string]string{"layout": "none"})}}
+	call := Request{parkingTarget: true, Principal: "worker", Pool: "tools", Workspace: "gw-" + strings.Repeat("b", 64), Body: map[string]json.RawMessage{"root": wireJSON("/workspace/demo"), "git": wireJSON(map[string]string{"layout": "none"})}}
 	return &manualFixture{c, api, call, c.workspaceName(call), root, h}
 }
 
@@ -164,8 +164,7 @@ func (f *manualFixture) park(t *testing.T) {
 	p := f.api.pod
 	s := f.status(t, "")
 	if !s.CanPark {
-		_, ok := f.c.fresh.Load(f.name)
-		t.Fatalf("ineligible (fresh %v) %#v", ok, s)
+		t.Fatalf("ineligible %#v", s)
 	}
 	if r := f.apply(t, "park", "pause", s); r.State != "parking" || f.api.deletes != 1 {
 		t.Fatalf("parking %#v", r)
@@ -236,12 +235,16 @@ func TestParkingAvailabilityRequiresAnUnboundSession(t *testing.T) {
 	f.c.jobs, f.c.client = j, j
 	r := parkingRecord{State: "running", Launch: coldLaunch{Sandbox: f.name, Principal: "worker", Pool: "tools",
 		ServiceUID: "service", PodUID: p.Metadata.UID}, Jobs: []jobPin{{Pod: f.name, ParentUID: p.Metadata.UID, Label: "parent", Name: "task"}}}
-	if err := f.c.record(t.Context(), f.name, 0, r); err != nil {
+	_, seq, err := f.c.parkingRecord(f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.record(t.Context(), f.name, seq, r); err != nil {
 		t.Fatal(err)
 	}
 	check("authority_unavailable")
 	r.Jobs[0].UID = "task-uid"
-	if err := f.c.record(t.Context(), f.name, 1, r); err != nil {
+	if err := f.c.record(t.Context(), f.name, seq+1, r); err != nil {
 		t.Fatal(err)
 	}
 	j.job = &leadership.TemporaryJob{Metadata: leadership.Metadata{Name: "task"}}

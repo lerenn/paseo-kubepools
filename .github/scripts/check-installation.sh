@@ -181,6 +181,24 @@ reject 'routes to multiple controller pools' "$helper" "$dir/legacy-gateway.yaml
   --set-json 'gateway.pools.other={"backend":"old-standard","pool":"other","privileged":false}'
 reject 'grants unknown pool alias' "$helper" "$values" gateway template gateway "$chart" \
   --set 'gateway.principals.paseo-daemon.pools={standard,missing}'
+reject 'requires an explicit backend principal' "$helper" "$values" gateway template gateway "$chart" \
+  --set gateway.principals.paseo-daemon.backendPrincipals.standard=123
+reject 'must belong to one Gateway principal' "$helper" "$values" gateway template gateway "$chart" \
+  --set-json 'gateway.principals.other={"pools":["standard"],"backendPrincipals":{"standard":"paseo-daemon"}}'
+yq '.controllers.standard.allowDirectMigration = true' "$values" > "$dir/direct.yaml"
+reject 'Gateway-only access' "$helper" "$dir/direct.yaml" gateway
+reject 'Gateway-only access' "$helper" "$dir/direct.yaml" standard
+yq '.controllers.standard.allowDirectMigration = false' "$values" > "$dir/no-direct.yaml"
+"$helper" "$dir/no-direct.yaml" standard template standard "$chart" > "$dir/no-direct-render.yaml"
+diff "$dir/standard.yaml" "$dir/no-direct-render.yaml"
+for setting in allowDirectMigration=true principals.paseo-daemon.gatewayIdentity= principals.paseo-daemon.tokenSha256=obsolete; do
+  reject 'Gateway-only access' "$helper" "$values" standard template standard "$chart" --set "controller.$setting"
+done
+for setting in poolDefaults.repository.claimName= poolDefaults.worktree.claimName='*' \
+    poolDefaults.sharedHome.claimName=../other pool.optionalMounts.extra.mountPath=/extra \
+    'poolDefaults.podSpec.volumes[0].persistentVolumeClaim.claimName=bad/name'; do
+  reject 'valid PVC claimName' "$helper" "$values" standard template standard "$chart" --set "controller.$setting"
+done
 reject 'which is unavailable on this backend' "$helper" "$values" standard template standard "$chart" \
   --set 'controller.principals.paseo-daemon.pools={docker}'
 
@@ -228,7 +246,93 @@ yq -o=json 'select(.kind == "Deployment")' "$dir/session-data.yaml" | jq -e '
 '
 grep -Fq "m.subPath == 'data/slots/' + object.metadata.name" "$dir/session-data.yaml"
 grep -Fq "m.mountPath == '/sessions' && has(m.subPath) && m.subPath == 'data'" "$dir/session-data.yaml"
+# Both guards preserve the writer fences and accept only a controller-created
+# digest. The session guard also preserves absence on legacy Pods.
+test "$(grep -Fc "['paseo.dev/parking-launch'].matches('^[a-f0-9]{64}$')" "$dir/session-data.yaml")" = 2
+grep -Fq "oldObject.metadata.annotations['paseo.dev/parking-launch']" "$dir/session-data.yaml"
+grep -Fq "k.startsWith('paseo.dev/')" "$dir/session-data.yaml"
+if grep -Eq 'MANUAL_PARKING|PARKING_BACKEND' "$dir/session-data.yaml"; then exit 1; fi
 reject 'accepts claimName' "$helper" "$values" standard template standard "$chart" --set 'controller.sessionStorage.subPath=other'
+
+# A controller upgrade can retain the same release identity on both backends
+# while each pool has its own effective relay. Exercise both entry points.
+release_image=example.invalid/controller@sha256:$(printf '1%.0s' {1..64})
+deployed=deploy.invalid/controller@sha256:$(printf '2%.0s' {1..64})
+standard_relay=standard.invalid/agent/relay@sha256:$(printf '3%.0s' {1..64})
+docker_relay=docker.invalid/guest/relay@sha256:$(printf '4%.0s' {1..64})
+revision() {
+  printf '%s:%s' "$1" "$2" | sha256sum | cut -d' ' -f1
+}
+pod_revision() {
+  yq -r 'select(.kind == "Deployment").spec.template.spec.containers[0].env[] |
+    select(.name == "PASEO_SANDBOX_POD_REVISION").value' "$1"
+}
+yq '
+  .controllers.docker.pool.admission.enabled = true |
+  .controllers.docker.image = "example.invalid/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555" |
+  .controllers.docker.pool.docker.image = "example.invalid/dind@sha256:6666666666666666666666666666666666666666666666666666666666666666"
+' "$values" > "$dir/base.yaml"
+DEPLOYED="$deployed" RELEASE_IMAGE="$release_image" STANDARD_RELAY="$standard_relay" DOCKER_RELAY="$docker_relay" yq '
+  .controllers[].deploymentImage = strenv(DEPLOYED) |
+  .controllers[].workspaceRelease = {"appVersion":"0.9.34","image":strenv(RELEASE_IMAGE)} |
+  .controllers.standard.workspaceRelease.relayImage = strenv(STANDARD_RELAY) |
+  .controllers.docker.workspaceRelease.relayImage = strenv(DOCKER_RELAY)
+' "$dir/base.yaml" > "$dir/pinned.yaml"
+"$helper" "$dir/pinned.yaml" gateway template gateway "$chart" > "$dir/pinned-gateway.yaml"
+diff -u "$dir/gateway.yaml" "$dir/pinned-gateway.yaml"
+for id in standard docker; do
+  relay=$standard_relay
+  if [[ "$id" == docker ]]; then relay=$docker_relay; fi
+  "$helper" "$dir/base.yaml" "$id" > "$dir/base-$id.yaml"
+  "$helper" "$dir/pinned.yaml" "$id" template "$id" "$chart" > "$dir/shared-$id.yaml"
+  helm template "$id" "$chart" -n "$id" -f "$dir/base-$id.yaml" --set-string "image=$deployed" \
+    --set-string "controller.workspaceRelease.appVersion=0.9.34,controller.workspaceRelease.image=$release_image,controller.workspaceRelease.relayImage=$relay" \
+    > "$dir/direct-$id.yaml"
+  diff -u "$dir/direct-$id.yaml" "$dir/shared-$id.yaml"
+  test "$(pod_revision "$dir/shared-$id.yaml")" = "$(revision 0.9.34 "$release_image")"
+  config "$dir/shared-$id.yaml" | jq -e --arg id "$id" --arg relay "$relay" '
+    .pools[$id].mcpRelay.image == $relay and (has("workspaceRelease") | not)'
+  for kind in Deployment Job; do
+    test "$(KIND=$kind yq -r 'select(.kind == strenv(KIND)).spec.template.spec.containers[0].image' "$dir/shared-$id.yaml")" = "$deployed"
+  done
+  grep -F -A1 "c.name == 'bootstrap'" "$dir/shared-$id.yaml" | grep -F 'c.image.matches("^deploy\\.invalid/controller[:@][^/]+$")'
+done
+grep -F -A1 "c.name == 'controller'" "$dir/shared-docker.yaml" | grep -F "c.image == \"$deployed\""
+grep -F -A1 'c.name == "mcp-relay"' "$dir/shared-docker.yaml" | grep -F "c.image == \"$docker_relay\""
+
+# Preserve merged release inputs when selecting just one backend.
+{
+  printf 'retained: &retained\n  workspaceRelease:\n    appVersion: "0.9.34"\n    image: %s\n    relayImage: %s\n' "$release_image" "$standard_relay"
+  sed '/^  standard:$/a\    <<: *retained' "$dir/base.yaml"
+} > "$dir/merged.yaml"
+"$helper" "$dir/merged.yaml" standard template standard "$chart" --set-string "image=$deployed" > "$dir/merged-standard.yaml"
+diff -u "$dir/direct-standard.yaml" "$dir/merged-standard.yaml"
+
+# Identity changes must remain visible. A tag-only historical relay has no
+# shape-preserving conversion to a digest, even when it matched the release.
+"$helper" "$dir/pinned.yaml" standard > "$dir/pinned-standard.yaml"
+direct=(helm template standard "$chart" -n standard -f "$dir/pinned-standard.yaml")
+"${direct[@]}" --set-string controller.workspaceRelease.appVersion=0.9.35 > "$dir/changed.yaml"
+test "$(pod_revision "$dir/changed.yaml")" = "$(revision 0.9.35 "$release_image")"
+"${direct[@]}" --set-string "controller.workspaceRelease.image=$deployed" > "$dir/changed.yaml"
+test "$(pod_revision "$dir/changed.yaml")" = "$(revision 0.9.34 "$deployed")"
+tag=ghcr.io/lerenn/paseo-kubepools:v0.9.34
+"${direct[@]}" --set-string "controller.workspaceRelease.image=$tag" > "$dir/changed.yaml"
+test "$(pod_revision "$dir/changed.yaml")" = "$(revision 0.9.34 "$tag")"
+test "$(config "$dir/changed.yaml" | jq -r '.pools.standard.mcpRelay.image')" = "$standard_relay"
+reject 'digest-pinned' "${direct[@]}" --set-string "controller.workspaceRelease.image=$tag,controller.workspaceRelease.relayImage=$tag"
+TAG_IMAGE="$tag" yq '.controllers.docker.workspaceRelease.relayImage = strenv(TAG_IMAGE)' "$dir/pinned.yaml" > "$dir/tag.yaml"
+reject 'digest-pinned' "$helper" "$dir/tag.yaml" standard
+for bad in '.workspaceRelease = {}' '.controllers.standard.workspaceRelease = null' '.controllers.docker.workspaceRelease.image = "bare"' '.controllers.standard.workspaceRelease.podRevision = "override"'; do
+  yq "$bad" "$dir/pinned.yaml" > "$dir/invalid-release.yaml"
+  reject 'workspaceRelease' "$helper" "$dir/invalid-release.yaml" gateway
+done
+for bad in 'false' '{}' '{"appVersion":"0.9.34","image":"repo:v1"}'; do
+  reject 'workspaceRelease' helm template standard "$chart" -n standard -f "$dir/base-standard.yaml" --set-json "controller.workspaceRelease=$bad"
+done
+for bad in "revision=$(revision 0.9.34 "$release_image")" 'appVersion= 0.9.34' 'image=bad value' 'relayImage=repo@sha256:123'; do
+  reject 'workspaceRelease' "${direct[@]}" --set-string "controller.workspaceRelease.$bad"
+done
 
 # Provider presets mount the plugin's credential mirror, never the daemon's own files.
 "$helper" "$values" standard template standard "$chart" \

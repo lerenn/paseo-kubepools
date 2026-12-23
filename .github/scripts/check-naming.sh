@@ -82,31 +82,51 @@ for release in standard gateway; do
     jq -e '.spec.strategy == {"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}' >/dev/null
 done
 test "$(yq 'select(.kind == "Deployment") | .metadata.name' "$work/gateway-current")" = gateway-kubepools-gateway
-# Exercise the exact opt-in from the guide and the disabled default.
-! grep -q MANUAL_PARKING "$work/render"
-jq -e '[.Role.rules[].resources[]] | index("persistentvolumeclaims") == null' "$work/tree" >/dev/null
-awk '/^```yaml$/ { capture = 1; next } capture && /^```$/ { exit } capture' docs/manual-parking.md > "$work/parking-snippet"
-yq ea '. as $item ireduce ({}; . * $item)' "$shared" "$work/parking-snippet" > "$work/parking"
-"$helper" "$work/parking" gateway template gateway "$pkg" |
-  yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' |
-  jq -e '.principals["paseo-daemon"].manualParking == {"demo":"standard"}' >/dev/null
-"$helper" "$work/parking" standard > "$work/parking-backend"
-helm template standard "$pkg" -n standard -f "$work/parking-backend" > "$work/local"
-yq -o=json '.' "$work/local" | jq -se '
-  map(select(.kind)) | INDEX(.kind) |
-  (.Deployment.spec.template.spec.containers[0].env | map(select(.name=="MANUAL_PARKING"))) ==
-    [{"name":"MANUAL_PARKING","value":"local"}] and
-  [.Role.rules[] | select(.resources | index("persistentvolumeclaims"))] ==
-    [{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get"],
-      "resourceNames":["paseo-repositories","paseo-workspace-sessions","paseo-worktrees"]}]
-' >/dev/null
-grep -Fq "c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1" "$work/local"
-grep -Fq "e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)" "$work/local"
-# Shared and pool-specific mounts are keyed by mount name. Multiple mounts
-# of the same PVC must grant exactly one read of that claim.
+# Upgrade with the complete reviewed values, without legacy switches or workspace
+# lists. Check every backend before the Gateway. Roles remain namespace-local.
+for component in standard docker gateway; do
+  "$helper" "$shared" "$component" template "$component" "$pkg" --is-upgrade > "$work/upgrade"
+  for manifest in "$work/$component-current" "$work/upgrade"; do
+    if grep -Eq 'MANUAL_PARKING|manualParking|PARKING_BACKEND' "$manifest"; then
+      echo "Obsolete parking configuration in $component" >&2
+      exit 1
+    fi
+    yq -o=json '.' "$manifest" | jq -se --arg component "$component" '
+      [.[] | select(.kind=="Role" or .kind=="ClusterRole") | .rules[] |
+        select(.resources | any(.=="persistentvolumeclaims" or .=="*"))] as $reads |
+      if $component=="gateway" then $reads==[] else
+        $reads==[{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get"],
+          "resourceNames":["paseo-repositories","paseo-workspace-sessions","paseo-worktrees"]}] and
+        any(.[]; .kind=="ConfigMap" and (.data."config.json" | fromjson | .allowDirect==false)) and
+        any(.[]; .kind=="Deployment" and
+          any(.spec.template.spec.containers[0].env[];
+            .name=="CONTROLLER_LEADERSHIP_ENABLED" and .value=="true"))
+      end' >/dev/null
+  done
+done
+# Several essential mounts can be distinct subpaths on one PVC.
+for component in standard docker; do
+  "$helper" "$shared" "$component" template "$component" "$pkg" --is-upgrade \
+    --set controller.poolDefaults.worktree.claimName=content,controller.poolDefaults.worktree.subPath=trees \
+    --set controller.poolDefaults.repository.claimName=content,controller.poolDefaults.repository.subPath=repositories \
+    --set controller.poolDefaults.sharedHome.claimName=content |
+    yq -o=json 'select(.kind == "Role")' | jq -e '
+      [.rules[] | select(.resources | index("persistentvolumeclaims"))] ==
+        [{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get"],
+          "resourceNames":["content","paseo-workspace-sessions"]}]' >/dev/null
+done
+# Resolve the final mount set, deduplicate subpaths, and ignore temporary
+# volumes and unrelated PVC declarations even when Helm owns those claims.
 cat > "$work/mounts" <<'EOF'
+persistentVolumeClaims:
+  unrelated: {accessModes: [ReadWriteMany], size: 1Gi}
 controller:
   poolDefaults:
+    sharedHome: {claimName: home, gitConfig: true}
+    podSpec:
+      volumes:
+        - {name: scratch, emptyDir: {}}
+        - {name: assets, persistentVolumeClaim: {claimName: static.assets}}
     optionalMounts:
       shared: {claimName: shared-data, subPath: public, mountPath: /home/paseo/mounts/shared}
   pool:
@@ -114,25 +134,29 @@ controller:
       second: {claimName: shared-data, subPath: second, mountPath: /home/paseo/mounts/second}
       extra: {claimName: local-data, subPath: local, mountPath: /home/paseo/mounts/extra}
 EOF
-for mode in disabled enabled; do
-  values="$work/backend"
-  if [[ $mode == enabled ]]; then values="$work/parking-backend"; fi
-  helm template standard "$pkg" -n standard -f "$values" -f "$work/mounts" > "$work/$mode"
-  yq -o=json 'select(.kind == "Role")' "$work/$mode" | jq -e --arg mode "$mode" '
+helm template standard "$pkg" -n standard -f "$work/backend" -f "$work/mounts" |
+  yq -o=json 'select(.kind == "Role")' | jq -e '
     [.rules[] | select(.resources | index("persistentvolumeclaims"))] ==
-    (if $mode == "enabled" then
       [{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get"],
-        "resourceNames":["local-data","paseo-repositories","paseo-workspace-sessions","paseo-worktrees","shared-data"]}]
-    else [] end)
+        "resourceNames":["home","local-data","paseo-repositories","paseo-workspace-sessions","paseo-worktrees","shared-data","static.assets"]}]
   ' >/dev/null
+# Reject old state even when selecting a different component or using legacy releases.
+for field in '.controllers.standard.manualParking.enabled = false' '.controllers.docker.manualParking.enabled = true' \
+    '.controllers.docker.pool.manualParking = false' '.principals.paseo-daemon.ManualParking.demo = "standard"' \
+    '.principals.paseo-daemon.manualParking.demo = "standard"' '.controllers.standard.principals.paseo-daemon.manualParking = {}'; do
+  yq "$field" "$shared" > "$work/stale"
+  reject "$helper" "$work/stale" gateway
+  reject "$helper" "$work/stale" standard
 done
-for setting in allowDirectMigration=true manualParking.enabled=local manualParking.unexpected=true; do
-  if helm template standard "$pkg" -n standard -f "$work/parking-backend" --set "controller.$setting" >"$work/unexpected" 2>&1; then
-    echo "Expected parking configuration rejection for $setting" >&2
-    exit 1
-  fi
-  grep -Ei 'Gateway-only|manualParking.enabled' "$work/unexpected"
+yq '{"releases": {"standard": .}} | .releases.standard.controller.manualParking.enabled = false' "$work/backend" > "$work/stale"
+reject "$helper" "$work/stale" standard
+yq '{"releases": {"gateway": .}} | .releases.gateway.gateway.principals.paseo-daemon.manualParking = {}' "$work/edge" > "$work/stale"
+reject "$helper" "$work/stale" gateway
+for setting in enabled=true enabled=false enabled=local unexpected=true; do
+  reject helm template standard "$pkg" -n standard -f "$work/backend" --is-upgrade --set "controller.manualParking.$setting"
 done
+reject helm template gateway "$pkg" -n paseo-kubepools -f "$work/edge" --is-upgrade \
+  --set 'gateway.principals.paseo-daemon.manualParking.demo=standard'
 policy=$(jq -r '.ValidatingAdmissionPolicy.metadata.name' "$work/tree")
 render standard --set controller.serviceName=custom-pool-controller
 references custom-pool-controller custom-pool-controller

@@ -209,6 +209,13 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 		headers := make(http.Header)
 		lifecycle.Forward(ctx, headers)
 		identity := lifecycle.Incoming(headers)
+		wantTarget := ""
+		if method == http.MethodPut && path == WorkspacePath(key, "standard") {
+			wantTarget = strings.TrimPrefix(path, "/v1/sandboxes/")
+		}
+		if route.parkingTarget != wantTarget {
+			t.Errorf("parking target on %s %s: got %q, want %q", method, path, route.parkingTarget, wantTarget)
+		}
 		calls <- method + " " + path
 		result := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}
 		switch path {
@@ -267,6 +274,7 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 
 	launch := makeRequest(http.MethodPut, "/v1/gateway/sandboxes/repo%2Ffeature", `{"profile":"standard","root":"/repo","untrustedField":"no","launchId":"`+launchID+`"}`)
 	launch.Header.Set(lifecycle.WorkspaceHeader, lifecycle.WorkspaceKey("forged"))
+	launch.Header.Set("X-Paseo-Parking-Target", "forged")
 	resp, err := client.Do(launch)
 	if err != nil {
 		t.Fatal(err)
@@ -500,6 +508,7 @@ func TestWarmPoolForwardsSurgeTargetAndLargeMountPlans(t *testing.T) {
 	reservations := "[" + strings.Join(plans, ",") + "]"
 	req := httptest.NewRequest(http.MethodPut, "/v1/warm-pool", strings.NewReader(
 		`{"profile":"standard","standbyTarget":2,"unexpected":true,"reservations":`+reservations+`}`))
+	req.Header.Set("X-Paseo-Parking-Target", "forged")
 	resp := httptest.NewRecorder()
 	if err := g.warmPool(resp, req, principal); err != nil || resp.Code != http.StatusOK {
 		t.Fatalf("publish status %d, error %v", resp.Code, err)

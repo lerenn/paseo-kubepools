@@ -105,7 +105,7 @@ func (s *mountSelections) effective(principal, name string, approved []approvedM
 	return result
 }
 
-func (s *mountSelections) set(ctx context.Context, call Request, approved []approvedMount, editable bool) error {
+func (s *mountSelections) set(ctx context.Context, call Request, approved []approvedMount, editable bool, check func([]mountMapping) error) error {
 	if !editable {
 		return &Refusal{Status: 403, Message: "This credential cannot edit mounts for this pool."}
 	}
@@ -145,6 +145,15 @@ func (s *mountSelections) set(ctx context.Context, call Request, approved []appr
 		current[id] = rev
 	} else {
 		delete(current, id)
+	}
+	var proposed []mountMapping
+	for _, m := range approved {
+		if current[m.ID] == revision(m) {
+			proposed = append(proposed, m.mountMapping)
+		}
+	}
+	if err := check(proposed); err != nil {
+		return err
 	}
 	next := maps.Clone(s.selected)
 	if len(current) == 0 {

@@ -38,9 +38,9 @@
 {{- $sessions := $pool.sessionPersistence }}
 {{- $workspaceSecurity := mergeOverwrite (deepCopy (default dict (default dict $pool.podSpec).securityContext)) (default dict (default dict $pool.container).securityContext) }}
 {{- $relayShape := $.Files.Get "files/mcp-relay.json" | fromJson }}
-{{- range list $controllerImage $pool.image $pool.docker.image }}
+{{- range list $controllerImage $pool.image $pool.docker.image $relay.image }}
 {{- if not (regexMatch "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" .) }}
-{{- fail "Docker admission requires digest-pinned controller, workspace and Docker images." }}
+{{- fail "Docker admission requires digest-pinned controller, workspace, Docker and relay images." }}
 {{- end }}
 {{- end }}
 {{- $name := printf "paseo-docker-guest-%s" (printf "%s/%s" $.Release.Namespace $.Release.Name | sha256sum | trunc 16) }}
@@ -185,6 +185,14 @@ spec:
         has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
         object.metadata.labels['paseo.dev/assignment'].matches('^workspace-[0-9a-f]{32}$')
   validations:
+    # The update rule below already freezes both presence and value, including at warm assignment.
+    - expression: >-
+        request.operation != 'CREATE' || !has(object.metadata.annotations) ||
+        !('paseo.dev/parking-launch' in object.metadata.annotations) ||
+        (request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace $controller | toJson }} &&
+          object.metadata.name.matches('^workspace-[0-9a-f]{32}$') &&
+          object.metadata.annotations['paseo.dev/parking-launch'].matches('^[a-f0-9]{64}$'))
+      message: "Only a controller-created workspace can carry a valid parking launch digest."
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
@@ -252,7 +260,7 @@ spec:
             !has(c.command) && !has(c.args) && !has(c.lifecycle) && !has(c.envFrom) &&
             !has(c.livenessProbe) && !has(c.startupProbe) &&
             (!has(c.readinessProbe) || !has(c.readinessProbe.exec)) &&
-            has(c.env) && size(c.env) == {{ if (default dict $.Values.controller.manualParking).enabled }}1 + {{ end }}{{ if ne $controller $deployment }}1 + {{ end }}{{ add (ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 4 0 $controllerRolling) }}
+            has(c.env) && size(c.env) == {{ if ne $controller $deployment }}1 + {{ end }}{{ add (ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 4 0 $controllerRolling) }}
               {{- if $controllerRolling }}
               + size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION'))
               {{- if (default dict $.Values.controller).drainDeadlineMs }}
@@ -260,15 +268,9 @@ spec:
               {{- end }} &&
               size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION')) <= 1
               {{- end }} &&
-            {{- if (default dict $.Values.controller.manualParking).enabled }}
-            c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1 &&
-            {{- end }}
             c.env.all(e,
               {{- if eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true" }}
               (e.name == 'SESSION_STORAGE_NFS_SYNC_EXPORT' && e.value == 'true' && !has(e.valueFrom)) ||
-              {{- end }}
-              {{- if (default dict $.Values.controller.manualParking).enabled }}
-              (e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)) ||
               {{- end }}
               (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
               {{- if $controllerRolling }}
@@ -398,7 +400,7 @@ spec:
                 (!has(m.mountPropagation) || m.mountPropagation == 'None'))) ||
             {{ end }}
             (c.name == {{ $relayShape.name | toJson }} &&
-              c.image == {{ $controllerImage | toJson }} &&
+              c.image == {{ $relay.image | toJson }} &&
               has(c.command) && c.command == {{ $relayShape.command | toJson }} &&
               !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) &&
               !has(c.ports) && !has(c.startupProbe) && !has(c.livenessProbe) &&

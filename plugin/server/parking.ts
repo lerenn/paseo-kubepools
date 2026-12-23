@@ -18,7 +18,7 @@ type Routing = {
 type Pending = ParkingChange & { action: ParkingAction; route: string };
 
 // The daemon owns the connection and assignment. The Gateway checks the
-// resulting preconditions against its independent enrollment on every call.
+// resulting preconditions against the saved route and current grants on every call.
 export function registerParking(server: PluginServerContext, routing: Routing) {
   const changing = new Map<string, string>();
   const stopping = new Set<string>();

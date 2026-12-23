@@ -42,8 +42,7 @@ const (
 )
 
 type replacementResult struct {
-	pending, retry, serving, retiring bool
-	failure                           *Failure
+	pending, retry bool
 }
 
 func newReplacementQueue(journal replacementJournal) *replacementQueue {
@@ -57,12 +56,6 @@ func (q *replacementQueue) enqueue(item replacementItem) {
 		q.order = append(q.order, item.Workspace)
 	}
 	q.pending[item.Workspace] = item
-}
-
-func (q *replacementQueue) remove(workspace string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.removeLocked(workspace)
 }
 
 func (q *replacementQueue) removeLocked(workspace string) {

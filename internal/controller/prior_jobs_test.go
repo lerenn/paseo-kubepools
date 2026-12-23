@@ -1,20 +1,12 @@
 package controller
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
 )
-
-// Ordinary Stop and idle expiry use UID preconditions without an RV.
-type ordinaryJobs struct{ *jobFixture }
-
-func (j ordinaryJobs) DeleteWorkspace(ctx context.Context, p *leadership.WorkspacePod, rv bool) error {
-	return j.parkingAPI.DeleteWorkspace(ctx, p, true)
-}
 
 func stoppedContainers(t *testing.T, p *leadership.WorkspacePod) {
 	t.Helper()
@@ -60,7 +52,6 @@ func TestTemporaryPriorOwner(t *testing.T) {
 			if tc != "surviving-worker" {
 				j.worker = nil
 			}
-			f.c.client = ordinaryJobs{j}
 			old := f.api.pod
 			if tc == "idle" {
 				f.c.activity[f.name] = activityEntry{last: time.Now().Add(-24 * time.Hour)}

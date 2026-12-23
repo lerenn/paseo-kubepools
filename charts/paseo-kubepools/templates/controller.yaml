@@ -67,7 +67,13 @@ spec:
 {{- end }}
 {{- $_ := unset $pool "admission" }}
 {{- end }}
+{{- if or (not $leadership) (and (hasKey $controller "allowDirectMigration") (ne (toJson $controller.allowDirectMigration) "false")) }}
+{{- fail "Manual parking requires Gateway-only access and Lease leadership. Migrate direct clients and remove controller.allowDirectMigration." }}
+{{- end }}
 {{- range $name, $principal := $principals }}
+{{- if or (hasKey $principal "tokenSha256") (not (and (kindIs "string" $principal.gatewayIdentity) (regexMatch "^[a-z0-9-]+([.][a-z0-9-]+)+$" $principal.gatewayIdentity))) }}
+{{- fail (printf "Controller principal %s requires Gateway-only access. Set gatewayIdentity to the Gateway client DNS SAN and remove direct tokens." $name) }}
+{{- end }}
 {{- if not (and (kindIs "slice" $principal.pools) $principal.pools) }}
 {{- fail (printf "Controller principal %s requires an explicit pools grant." $name) }}
 {{- end }}
@@ -77,32 +83,26 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
-{{- $parking := $controller.manualParking }}
-{{- if not (and (kindIs "map" $parking) (kindIs "bool" $parking.enabled) (not (omit $parking "enabled"))) }}
-  {{- fail "Set controller.manualParking.enabled to true or false." }}
-{{- end }}
+{{- /* Derive the Role from the resolved pool, never the list of PVCs owned by the release.
+       An empty resourceNames list would grant reads on every PVC in the namespace. */}}
 {{- $claims := dict }}
-{{- if $parking.enabled }}
-  {{- if or $controller.allowDirectMigration (not $leadership) }}
-    {{- fail "Manual parking requires Gateway-only access and Lease leadership." }}
+{{- range $pool := $workspacePools }}
+  {{- $mounts := list $pool.sessionPersistence $pool.worktree }}
+  {{- range $key := list "repository" "sharedHome" }}
+    {{- if hasKey $pool $key }}
+      {{- $mounts = append $mounts (get $pool $key) }}
+    {{- end }}
   {{- end }}
-  {{- /* Only named PVCs from the rendered workspace storage configuration. */}}
-  {{- range $pool := $workspacePools }}
-    {{- $mounts := list $pool.sessionPersistence $pool.worktree $pool.repository $pool.sharedHome }}
-    {{- range $volume := (default dict $pool.podSpec).volumes }}
-      {{- if $volume.persistentVolumeClaim }}
-        {{- $mounts = append $mounts $volume.persistentVolumeClaim }}
-      {{- end }}
+  {{- range $volume := (default dict $pool.podSpec).volumes }}
+    {{- if hasKey $volume "persistentVolumeClaim" }}
+      {{- $mounts = append $mounts $volume.persistentVolumeClaim }}
     {{- end }}
-    {{- range $mount := concat $mounts (values (default dict $pool.optionalMounts)) }}
-      {{- if $mount }}
-        {{- $claim := required "Manual parking requires an explicit PVC claimName." $mount.claimName }}
-        {{- if not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $claim)) }}
-          {{- fail "Invalid manual parking PVC claimName." }}
-        {{- end }}
-        {{- $_ := set $claims $claim true }}
-      {{- end }}
+  {{- end }}
+  {{- range $mount := concat $mounts (values (default dict $pool.optionalMounts)) }}
+    {{- if not (and (kindIs "map" $mount) (kindIs "string" $mount.claimName) (le (len $mount.claimName) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $mount.claimName)) }}
+      {{- fail "Manual parking requires an explicit, valid PVC claimName for every retained mount." }}
     {{- end }}
+    {{- $_ := set $claims $mount.claimName true }}
   {{- end }}
 {{- end }}
 {{- $warmCompatibility := $rollout.warmCompatibility }}
@@ -114,7 +114,7 @@ spec:
     {{- fail "controller.rollingUpdate.warmCompatibility requires two distinct runtime revision hashes." }}
   {{- end }}
 {{- end }}
-{{- $configFields := dict "requireOwner" (default false $controller.requireOwner) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) }}
+{{- $configFields := dict "requireOwner" (default false $controller.requireOwner) "warmCompatibility" $warmCompatibility "pools" (required "Configure at least one pool." $workspacePools) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" false }}
 {{- if and (hasKey $controller "disableIdleEviction") (not (kindIs "bool" $controller.disableIdleEviction)) }}
   {{- fail "controller.disableIdleEviction must be true or false." }}
 {{- end }}
@@ -132,12 +132,10 @@ kind: Role
 metadata:
   name: {{ $name }}
 rules:
-  {{- if $parking.enabled }}
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    resourceNames: {{ keys $claims | sortAlpha | toJson }}
+    resourceNames: {{ required "Manual parking requires named PVCs." (keys $claims) | sortAlpha | toJson }}
     verbs: ["get"]
-  {{- end }}
   - apiGroups: [""]
     resources: ["services"]
     resourceNames: [{{ $name | quote }}]
@@ -247,7 +245,7 @@ spec:
           env:
             - name: CONTROLLER_CONFIG
               value: /config/config.json
-            {{- if $rolling }}
+            {{- if or $rolling (hasKey $controller "workspaceRelease") }}
             - name: PASEO_SANDBOX_POD_REVISION
               value: {{ include "kubepools.podRevision" . | quote }}
             {{- end }}
@@ -258,10 +256,6 @@ spec:
             {{- if ne $deployment $name }}
             - name: CONTROLLER_DEPLOYMENT
               value: {{ $deployment | quote }}
-            {{- end }}
-            {{- if $parking.enabled }}
-            - name: MANUAL_PARKING
-              value: local
             {{- end }}
             - name: CONTROLLER_SERVICE
               value: {{ $name | quote }}

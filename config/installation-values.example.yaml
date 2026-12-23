@@ -24,8 +24,6 @@ principals:
   paseo-daemon:
     tokenSha256: "REPLACE_WITH_GATEWAY_TOKEN_SHA256"
     pools: [standard, docker]
-    # Enroll only the named workspace after enabling local parking on standard.
-    # manualParking: {demo: standard}
     backendPrincipals:
       standard: paseo-daemon
       docker: paseo-daemon
@@ -45,9 +43,8 @@ poolDefaults:
     claimName: paseo-repositories
     basePath: /srv/paseo/repos
   idleMinutes: 120
-  # When a pool changes, a running workspace is replaced at the first launch after its commands end
-  # (graceful), or at the next launch even while they run (immediate). See docs/setup-advanced.md#pool-change.
-  # poolChange: graceful
+  # Preserve assigned workspace inputs on upgrade. Neither historical poolChange
+  # value permits replacing an incompatible writer. See docs/setup-advanced.md#pool-change.
   # Warm pods per backend (0-64). Each one mounts exactly one checkout that New workspace prepared
   # on the daemon, and a matching launch claims it. A pool may set its own count. Omit or use 0
   # to start every workspace cold. See docs/setup-advanced.md#warm-pods.
@@ -71,9 +68,18 @@ poolDefaults:
       runAsUser: 1000
       runAsGroup: 1000
 
+# Manual Park and Resume use the existing Gateway grants for all workspaces.
+# Before upgrading, remove old parking switches and workspace lists from all releases.
+# Supply complete reviewed values with --reset-values. Preserve Service identities,
+# routes, principal mappings, privileges, session data and PVCs. Upgrade each backend
+# first, including its admission policies and Role (get only on configured PVC names).
+# Verify controller leadership and storage access. For an existing workspace list,
+# first roll only the Gateway image against its retained valid policy. Exclude old
+# leaders and restarts before applying clean Gateway values. Upgrade the plugin last.
+# Hold actions during the transition. Verify every journal and route is readable
+# before any downgrade, including running workspaces. See docs/manual-parking.md.
 controllers:
   standard:
-    # manualParking: {enabled: true}
     namespace:
       name: standard
       create: false

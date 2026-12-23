@@ -6,12 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/podspec"
 	"github.com/lerenn/paseo-kubepools/internal/poolconfig"
 	"github.com/lerenn/paseo-kubepools/internal/sessionstorage"
 )
@@ -21,11 +22,26 @@ type handoffAPI struct {
 	*parkingAPI
 	body           []byte
 	shape          string
+	stamp          string
+	stamped        bool
+	wantStamp      string
 	deleteAttempts int
 }
 
 func (a *handoffAPI) CreateWorkspace(ctx context.Context, obj any) (*leadership.WorkspacePod, error) {
-	a.body, a.shape = wireJSON(obj), revision(obj)
+	// Compare the typed pre-stamp body byte for byte across both versions.
+	// Never mutate the request that is about to be stored by the synthetic API.
+	canonical := obj.(podspec.Pod)
+	canonical.Metadata.Annotations = maps.Clone(canonical.Metadata.Annotations)
+	const key = "paseo.dev/parking-launch"
+	a.stamp, a.stamped = canonical.Metadata.Annotations[key]
+	delete(canonical.Metadata.Annotations, key)
+	a.body, a.shape = wireJSON(canonical), revision(canonical)
+	// These are the three retained claims in render.mjs, with newManual's
+	// fixed UIDs. Keep this independent of the controller's claim selection.
+	a.wantStamp = revision([]any{canonical, map[string]string{
+		"data": "uid-data", "sessions": "uid-sessions", "trees": "uid-trees",
+	}})
 	return a.parkingAPI.CreateWorkspace(ctx, obj)
 }
 
@@ -34,7 +50,7 @@ func (a *handoffAPI) DeleteWorkspace(ctx context.Context, pod *leadership.Worksp
 	return a.parkingAPI.DeleteWorkspace(ctx, pod, rv)
 }
 
-func openHandoff(t *testing.T, previousCreates int, policy string) (*manualFixture, controllerConfig) {
+func openHandoff(t *testing.T, previousCreates int, release string) (*manualFixture, controllerConfig) {
 	t.Helper()
 	f := newManual(t, parkingPool)
 	f.root = "sessions"
@@ -55,7 +71,20 @@ func openHandoff(t *testing.T, previousCreates int, policy string) (*manualFixtu
 		t.Fatal(err)
 	}
 
-	raw := []byte(`{` + policy + `"pools":{"tools":` + parkingPool + `}}`)
+	return f, readRelease(t, f, release)
+}
+
+// Read the rendered inputs verbatim. Re-marshalling the pool could change its revision.
+func readRelease(t *testing.T, f *manualFixture, release string) controllerConfig {
+	t.Helper()
+	raw, err := os.ReadFile(release + ".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	podRevision, err := os.ReadFile(release + ".revision")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := poolconfig.Validate(raw, false); err != nil {
 		t.Fatal(err)
 	}
@@ -64,12 +93,17 @@ func openHandoff(t *testing.T, previousCreates int, policy string) (*manualFixtu
 		t.Fatal(err)
 	}
 	owner := leadership.Metadata{Name: "controller", UID: "service"}
-	f.c.releaseRevision = strings.Repeat("a", 64)
+	f.c.releaseRevision = string(podRevision)
 	f.c.pools, _, err = loadPools(cfg.Pools, owner, f.c.releaseRevision)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f, cfg
+	if cfg.Workloads != nil {
+		if err := cfg.Workloads.validate(f.c.pools); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfg
 }
 
 func sessionNote(f *manualFixture) string {
@@ -94,7 +128,7 @@ func TestBeforeIdleUpgrade(t *testing.T) {
 	if err := os.Chmod("sessions", os.ModeSetgid|0700); err != nil {
 		t.Fatal(err)
 	}
-	f, _ := openHandoff(t, 0, "")
+	f, _ := openHandoff(t, 0, "before")
 	if _, err := f.c.Launch(t.Context(), f.call); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +139,9 @@ func TestBeforeIdleUpgrade(t *testing.T) {
 	savePark(t, f, "pause")
 	created := f.c.client.(*handoffAPI)
 	r, _, err := f.c.parkingRecord(f.name)
+	if created.stamped {
+		t.Fatal("previous release unexpectedly stamped the original launch")
+	}
 	if err != nil || created.shape == "" || r.Launch.Shape != created.shape || f.api.creates != 1 {
 		t.Fatalf("initial launch shape mismatch: %v", err)
 	}
@@ -113,7 +150,7 @@ func TestBeforeIdleUpgrade(t *testing.T) {
 	}
 }
 
-func resumeHandoff(t *testing.T, f *manualFixture, parked, resume string) {
+func resumeHandoff(t *testing.T, f *manualFixture, parked, resume string, expectStamp bool) {
 	t.Helper()
 	creates := f.api.creates
 	want, err := os.ReadFile(parked + ".revision")
@@ -140,6 +177,9 @@ func resumeHandoff(t *testing.T, f *manualFixture, parked, resume string) {
 		t.Fatalf("unexpected writer or session change: %v", err)
 	}
 	created := f.c.client.(*handoffAPI)
+	if created.stamped != expectStamp || expectStamp && created.stamp != created.wantStamp {
+		t.Fatal("unexpected or invalid parking launch digest on resume")
+	}
 	original, err := os.ReadFile("original.json")
 	if err != nil || !bytes.Equal(original, created.body) || created.shape != before.Launch.Shape ||
 		next.Launch.Shape != before.Launch.Shape || f.api.pod.Metadata.Annotations[instanceRevisionAnnotation] != f.c.releaseRevision {
@@ -152,6 +192,11 @@ func resumeHandoff(t *testing.T, f *manualFixture, parked, resume string) {
 }
 
 func TestIdleRollback(t *testing.T) {
-	f, _ := openHandoff(t, 2, "")
-	resumeHandoff(t, f, "again", "rollback")
+	// This is a separate store. No new writer has touched its history.
+	f, _ := openHandoff(t, 1, "before")
+	body, _, err := f.c.store.Parking(f.name)
+	if err != nil || bytes.Contains(body, []byte(`"Ready"`)) {
+		t.Fatal("cannot start an old writer on an extended journal")
+	}
+	resumeHandoff(t, f, "pause", "rollback", false)
 }

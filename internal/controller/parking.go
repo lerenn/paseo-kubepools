@@ -10,23 +10,15 @@ import (
 	"time"
 
 	"github.com/lerenn/paseo-kubepools/internal/parking"
-	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
-// ParkingBackend owns enrollment, authorization and durable writer exclusion.
+// The local backend owns launch evidence and durable writer exclusion.
 // Lookup is passive. Apply must atomically recheck the revision and the single-use
 // grant for this exact target and operation, reject reuse across restarts, and
 // return nil only after durable acceptance. Requeue never resumes execution.
-type ParkingBackend interface {
+type parkingBackend interface {
 	Lookup(ctx context.Context, principal, key, operationID string) (parking.Snapshot, error)
 	Apply(ctx context.Context, principal, key string, op parking.Operation) error
-}
-
-// WithParkingBackend opts a separate handler into manual parking.
-func (h *Handler) WithParkingBackend(b ParkingBackend) *Handler {
-	clone := *h
-	clone.parking = b
-	return &clone
 }
 
 var mappedWorkspace = regexp.MustCompile(`^gw-[0-9a-f]{64}$`)
@@ -51,7 +43,7 @@ func (h *Handler) serveParking(w http.ResponseWriter, r *http.Request, principal
 		reject(w, http.StatusBadRequest, "Invalid parking request.")
 		return
 	}
-	// These headers are reconstructed from the enrolled Gateway route.
+	// These headers are reconstructed from the authorized Gateway route.
 	pool := r.Header.Get("X-Paseo-Sandbox-Profile")
 	c, valid := h.operations.(*Controller)
 	if !valid || c == nil || len(r.Header.Values("X-Paseo-Sandbox-Profile")) != 1 || len(r.Header.Values("X-Paseo-Sandbox-Privileged")) != 1 {
@@ -76,15 +68,14 @@ func (h *Handler) parkingResult(ctx context.Context, principal, pool, action str
 	if !ok || c == nil || c.writers.serviceName == "" || h.leader == nil || !h.ready() || ctx.Err() != nil {
 		return unavailable
 	}
-	key := podspec.EnrollmentKey(principal, q.WorkspaceID, c.writers.serviceName)
-	if c.manual {
-		key = c.workspaceName(Request{Principal: principal, Workspace: q.WorkspaceID})
+	key := c.workspaceName(Request{Principal: principal, Workspace: q.WorkspaceID})
+	if details && action == "status" && q.OperationID == "" {
 		unlock, err := c.lockWorkspace(ctx, key)
 		if err != nil {
 			return unavailable
 		}
 		resolved, pod, err := c.resolveInstance(ctx, principal, key)
-		if err == nil && pod == nil && details && action == "status" && q.OperationID == "" &&
+		if err == nil && pod == nil &&
 			c.retiredSession(ctx, principal, pool, resolved) && h.ready() {
 			unlock()
 			return q.Held("no_active_instance")
@@ -132,7 +123,7 @@ func (h *Handler) parkingResult(ctx context.Context, principal, pool, action str
 		return q.Unknown()
 	}
 	after, valid := read(op.ID)
-	if !valid || after.Pool != before.Pool || *after.Operation != op || (after.State == "running" && (!c.manual || action != "requeue")) {
+	if !valid || after.Pool != before.Pool || *after.Operation != op || (after.State == "running" && action != "requeue") {
 		return q.Unknown()
 	}
 	// API 2 acknowledges restoration separately from the readiness observation.

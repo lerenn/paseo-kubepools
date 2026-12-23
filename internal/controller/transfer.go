@@ -134,7 +134,7 @@ func (r coldLaunch) verifyStorage(m podManifest) error {
 			required[v.Claim] = r.Claims[v.Claim]
 		}
 		if v.Kind == "ephemeral" {
-			temporary = append(temporary, r.Sandbox+"-"+v.Name)
+			temporary = append(temporary, r.physical()+"-"+v.Name)
 		}
 	}
 	if !maps.Equal(required, r.Claims) || !slices.Equal(temporary, r.Temporary) {
@@ -310,7 +310,7 @@ func (p TransferPlan) inspect(store *sessionstorage.Store, readRoutes func() (Ro
 			continue
 		}
 		var r parkingRecord
-		if json.Unmarshal(raw, &r) != nil || !bytes.Equal(raw, wireJSON(r)) || r.Launch.Sandbox != name || r.Launch.Principal != b.principal || b.pool != "" && r.Launch.Pool != b.pool || r.Launch.PodUID == "" || r.Launch.Session != inode || r.State != "parking" || len(r.History) == 0 || r.History[len(r.History)-1].Action != "park" || len(r.Launch.Claims) == 0 {
+		if !decodeRecord(raw, &r) || !bytes.Equal(raw, wireJSON(r)) || r.Launch.Sandbox != name || r.Launch.Principal != b.principal || b.pool != "" && r.Launch.Pool != b.pool || r.Launch.PodUID == "" || r.Launch.Session != inode || r.State != "parking" || len(r.History) == 0 || r.History[len(r.History)-1].Action != "park" || len(r.Launch.Claims) == 0 {
 			return report, errParkingUnavailable
 		}
 		for claim, ref := range r.Launch.Claims {

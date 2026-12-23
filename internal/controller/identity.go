@@ -83,6 +83,10 @@ func (c *Controller) resolveInstance(ctx context.Context, principal, name string
 }
 
 func (c *Controller) find(ctx context.Context, principal, preferred string) (string, *leadership.WorkspacePod, error) {
+	return c.findAssignment(ctx, principal, preferred, useWriter)
+}
+
+func (c *Controller) findAssignment(ctx context.Context, principal, preferred string, use assignmentUse) (string, *leadership.WorkspacePod, error) {
 	name, pod, err := c.resolveInstance(ctx, principal, preferred)
 	if err != nil {
 		return "", nil, err
@@ -94,6 +98,9 @@ func (c *Controller) find(ctx context.Context, principal, preferred string) (str
 		if _, ok := c.pool(principal, pod.Metadata.Annotations[poolAnnotation]); !ok {
 			return "", nil, &Refusal{Status: 403, Message: "Pool access has been removed."}
 		}
+	}
+	if !c.checkRunning(principal, name, pod, use) {
+		return "", nil, incompatibleAssignment()
 	}
 	return name, pod, nil
 }

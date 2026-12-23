@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
-	"github.com/lerenn/paseo-kubepools/internal/parking"
 )
 
 const rolloutRetryHeader = "X-Paseo-Rollout-Retry"
@@ -137,8 +136,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	availability := path == "/v1/parking/status" && r.Method == http.MethodPost && parkingHeader(r.Header, parking.AvailabilityHeader, "1")
-	if availability || principal.parking != nil && strings.HasPrefix(path, "/v1/parking/") {
+	if strings.HasPrefix(path, "/v1/parking/") {
 		g.serveParking(w, r, principal, path)
 		return
 	}
@@ -421,11 +419,9 @@ func (g *Gateway) instance(w http.ResponseWriter, r *http.Request, principal Pri
 	}
 	var data jsonObject
 	if creating {
-		if enrolled, ok := principal.parking[workspace]; ok && enrolled.Record == route.Record {
-			// Mark only the independently routed PUT. Inbound headers and body
-			// fields are never forwarded as enrollment evidence.
-			route.parkingTarget = strings.TrimPrefix(backendPath, "/v1/sandboxes/")
-		}
+		// Only the mapped workspace PUT carries this identity. Never copy a
+		// caller-supplied target or attach one to unassigned warm inventory.
+		route.parkingTarget = strings.TrimPrefix(backendPath, "/v1/sandboxes/")
 		data = keep(input, "root", "gitDir", "git", "ssh")
 		data["profile"] = quoted(route.Pool)
 		data["privileged"] = json.RawMessage(fmt.Sprint(route.Privileged))

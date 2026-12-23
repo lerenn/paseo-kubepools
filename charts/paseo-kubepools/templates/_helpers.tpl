@@ -2,8 +2,37 @@
 {{- default (printf "%s:v%s" .Values.imageRepository .Chart.AppVersion) .Values.image -}}
 {{- end -}}
 
+{{- /* The revision uses the original release inputs verbatim. The relay can
+have a different repository and digest in each backend's effective pool. */ -}}
+{{- define "kubepools.workspaceRelease" -}}
+{{- if hasKey .Values.controller "workspaceRelease" -}}
+  {{- $release := .Values.controller.workspaceRelease -}}
+  {{- if not (and (kindIs "map" $release) (eq (len $release) 3) (kindIs "string" $release.appVersion) (kindIs "string" $release.image) (kindIs "string" $release.relayImage)) -}}
+    {{- fail "controller.workspaceRelease requires exactly three strings: appVersion, image and relayImage. Use the original release inputs and effective relay." -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9.+_-]*$" $release.appVersion) -}}
+    {{- fail "controller.workspaceRelease.appVersion must be the exact original chart AppVersion." -}}
+  {{- end -}}
+  {{- $part := "[a-z0-9]+(([.]|__?|-+)[a-z0-9]+)*" -}}
+  {{- $repo := printf "^([a-zA-Z0-9.-]+:[0-9]+/)?(%s/)*%s" $part $part -}}
+  {{- $tag := ":[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}" -}}
+  {{- $pinned := printf "%s(%s)?@sha256:[a-f0-9]{64}$" $repo $tag -}}
+  {{- if not (or (regexMatch $pinned $release.image) (regexMatch (printf "%s%s$" $repo $tag) $release.image)) -}}
+    {{- fail "controller.workspaceRelease.image must be the exact tagged or digest-pinned image used to derive the previous Pod revision." -}}
+  {{- end -}}
+  {{- if not (regexMatch $pinned $release.relayImage) -}}
+    {{- fail "controller.workspaceRelease.relayImage must be the exact digest-pinned relay image. Stop the upgrade if the old relay used only a tag." -}}
+  {{- end -}}
+  {{- $release | toJson -}}
+{{- else -}}
+  {{- $image := include "kubepools.image" . -}}
+  {{- dict "appVersion" .Chart.AppVersion "image" $image "relayImage" $image | toJson -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "kubepools.podRevision" -}}
-{{- printf "%s:%s" .Chart.AppVersion (include "kubepools.image" .) | sha256sum -}}
+{{- $release := include "kubepools.workspaceRelease" . | fromJson -}}
+{{- printf "%s:%s" $release.appVersion $release.image | sha256sum -}}
 {{- end -}}
 
 {{- define "kubepools.poolIDPattern" -}}
@@ -300,6 +329,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 
 {{- define "kubepools.workspacePools" -}}
 {{- $pools := include "kubepools.rawWorkspacePools" . | fromJson -}}
+{{- $release := include "kubepools.workspaceRelease" . | fromJson -}}
 {{- /* Every workspace pod carries the MCP relay, so agents always reach Paseo's MCP tools. */ -}}
 {{- $relay := include "kubepools.mcpRelaySettings" . | fromJson -}}
 {{- if not (and (kindIs "string" $relay.upstreamURL) (regexMatch `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/mcp/agents$` $relay.upstreamURL) (kindIs "string" $relay.caSecretName) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $relay.caSecretName)) -}}
@@ -315,7 +345,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
   {{- if and (hasKey $pool "mcpRelayEnabled") (not (and (kindIs "bool" $pool.mcpRelayEnabled) $pool.mcpRelayEnabled)) -}}
     {{- fail (printf "Pool %s sets mcpRelayEnabled: %v, but every workspace now has the MCP relay. Remove mcpRelayEnabled." $name $pool.mcpRelayEnabled) -}}
   {{- end -}}
-  {{- $_ := set $pool "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "kubepools.image" $)) -}}
+  {{- $_ := set $pool "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" $release.relayImage) -}}
   {{- $_ := unset $pool "mcpRelayEnabled" -}}
   {{- if hasKey $pool "description" -}}
     {{- $description := $pool.description -}}
@@ -512,6 +542,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
   {{- end -}}
 {{- end -}}
 {{- $principals := required "Configure gateway.principals." $gateway.principals -}}
+{{- $owners := dict -}}
 {{- range $name, $principal := $principals -}}
   {{- if not (and (kindIs "slice" $principal.pools) $principal.pools (kindIs "map" $principal.backendPrincipals)) -}}
     {{- fail (printf "Gateway principal %s requires explicit pools and backendPrincipals grants." $name) -}}
@@ -520,9 +551,16 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
     {{- if not (and (kindIs "string" $alias) (hasKey $routes $alias)) -}}
       {{- fail (printf "Gateway principal %s grants unknown pool alias %v. Preserve the alias when migrating routes." $name $alias) -}}
     {{- end -}}
-    {{- if not (regexMatch $pattern (toString (get $principal.backendPrincipals (get $routes $alias).backend))) -}}
+    {{- $backend := (get $routes $alias).backend -}}
+    {{- $target := get $principal.backendPrincipals $backend -}}
+    {{- if not (and (kindIs "string" $target) (regexMatch $pattern $target)) -}}
       {{- fail (printf "Gateway principal %s requires an explicit backend principal for pool %s." $name $alias) -}}
     {{- end -}}
+    {{- $key := printf "%s/%s" $backend $target -}}
+    {{- if and (hasKey $owners $key) (ne (get $owners $key) $name) -}}
+      {{- fail "Each backend principal must belong to one Gateway principal." -}}
+    {{- end -}}
+    {{- $_ := set $owners $key $name -}}
   {{- end -}}
 {{- end -}}
 {{- dict "backends" $backends "pools" $routes "principals" $principals "clientIdentity" $gateway.clientIdentity | toJson -}}

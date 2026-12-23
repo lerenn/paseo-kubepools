@@ -66,6 +66,18 @@ test("sidebar observations are scoped, passive, bounded and independent of manag
     return workspaceBadges.output.parse(await observe(input, context));
   };
 
+  const exact = ["repo/feature", "repo%2Ffeature", "café", "cafe\u0301", "🌱".repeat(100)];
+  for (const id of exact) {
+    entries.push({ ...target, id });
+    parked.add(id);
+    assert.deepEqual((await read(row(id))).filter(r => r.parked).map(r => r.workspaceId), [id]);
+  }
+  assert.deepEqual(reads, exact);
+  for (const id of ["", "a\0b", "\ud800", "\udfff", "🌱".repeat(100) + "x"]) {
+    await assert.rejects(read(row(id)));
+  }
+  assert.deepEqual(reads, exact);
+  reads.length = inventories.length = 0;
   const a = row("absent"), b = row("linked");
   const result = await read(a, b, row("local"), row("missing"), row("skip"), row("checkout"), row("setup"), row("launch"));
   assert.deepEqual(inventories, [["linked", "absent", "checkout", "setup", "launch"]]);

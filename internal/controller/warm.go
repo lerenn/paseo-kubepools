@@ -343,7 +343,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		}
 		id := pod.Metadata.Labels[reservationLabel]
 		entry, found := pending[id]
-		if pod.Metadata.Labels[assignmentLabel] != "" {
+		if _, claimed := pod.Metadata.Labels[assignmentLabel]; claimed {
 			if found {
 				states[id] = "assigned"
 				replenishing = true
@@ -574,12 +574,8 @@ func (w *warmPool) assignedReservations(pods []leadership.WorkspacePod, principa
 	return assigned
 }
 
-func (w *warmPool) claim(ctx context.Context, call Request, pool controllerPool, workspace string, desired podManifest, credential string) (*leadership.WorkspacePod, string, string, error) {
-	release, err := w.controller.poolLocks.acquire(ctx, executionKey(call.Principal, call.Pool))
-	if err != nil {
-		return nil, "", "", err
-	}
-	defer release()
+func (w *warmPool) claimLocked(ctx context.Context, call Request, pool controllerPool, workspace string, desired podManifest, credential string, beforeClaim func(leadership.WorkspacePod) error) (*leadership.WorkspacePod, string, string, error) {
+	// Launch holds the pool lock through assignment and session binding.
 	existing, err := w.assigned(ctx, call.Principal, workspace)
 	if err != nil {
 		pod, summary, err := w.recoverClaim(ctx, call.Principal, workspace, err)
@@ -624,7 +620,8 @@ func (w *warmPool) claim(ctx context.Context, call Request, pool controllerPool,
 		}
 	})
 	for _, pod := range pods {
-		if !w.controller.writers.owns(&pod, call.Principal) || assigned[pod.Metadata.Labels[reservationLabel]] {
+		_, hasAssignment := pod.Metadata.Labels[assignmentLabel]
+		if hasAssignment || !w.controller.writers.owns(&pod, call.Principal) || assigned[pod.Metadata.Labels[reservationLabel]] {
 			continue
 		}
 		summary = "no warm pod was built for this checkout"
@@ -634,6 +631,11 @@ func (w *warmPool) claim(ctx context.Context, call Request, pool controllerPool,
 			problem = &warmProblem{Reason: "reservation-gone"}
 		} else if current.reservations[index].baseStale {
 			problem = &warmProblem{Reason: "base-changed"}
+		} else if !sameRevisions(pod.Metadata.Annotations, desired.annotations[instanceRevisionAnnotation],
+			desired.annotations[executionRevisionAnnotation], desired.annotations[settingsAnnotation]) {
+			// A previous standby can be retained during rotation without
+			// granting permission to bind a mismatched physical writer.
+			problem = &warmProblem{Reason: "revision-mismatch"}
 		} else if problem == nil || w.compatiblePrevious(&pod, problem, components) {
 			problem = nil
 			if fields := checkoutMismatch(&pod, current.reservations[index].staged); len(fields) > 0 {
@@ -659,6 +661,9 @@ func (w *warmPool) claim(ctx context.Context, call Request, pool controllerPool,
 		if !podStatus(&pod).Ready {
 			own = "the matching warm pod is still starting"
 			continue
+		}
+		if err := beforeClaim(pod); err != nil {
+			return nil, "", "", err
 		}
 		claimed, err := w.client.ClaimWorkspace(ctx, &pod, map[string]string{assignmentLabel: workspace}, launchAnnotations(call.Identity))
 		if err == nil && claimed != nil {
@@ -697,7 +702,8 @@ func (w *warmPool) tick(ctx context.Context) error {
 		}
 		for _, pod := range pods {
 			principal, name := pod.Metadata.Labels[principalLabel], pod.Metadata.Labels[poolLabel]
-			if name == "" || pod.Metadata.DeletionTimestamp != nil || !c.writers.owns(&pod, principal) {
+			_, claimed := pod.Metadata.Labels[assignmentLabel]
+			if claimed || name == "" || pod.Metadata.DeletionTimestamp != nil || !c.writers.owns(&pod, principal) {
 				continue
 			}
 			release, err := c.poolLocks.acquire(ctx, executionKey(principal, name))

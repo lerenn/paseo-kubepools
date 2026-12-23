@@ -91,6 +91,10 @@ func (a *workloadAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 403, "Workload unavailable.")
 		return
 	}
+	if !c.compatibleRunning(p.Metadata.Labels[principalLabel], key, p) {
+		reject(w, 409, incompatibleAssignment().Message)
+		return
+	}
 	release, ok := c.leader.EnterMutation(ctx)
 	if !ok {
 		retry(w, "Controller unavailable.")

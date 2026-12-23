@@ -3,13 +3,19 @@
 {{- define "kubepools.checkNames" -}}
 {{- $c := .Values.controller -}}
 {{- $g := .Values.gateway -}}
+{{- $removedParking := "Removed manualParking. Delete controller switches and principal workspace lists. Upgrade backends with complete values and --reset-values before the Gateway and plugin. See docs/manual-parking.md." -}}
 {{- range $scope := list .Values $c $g -}}
+  {{- if hasKey $scope "manualParking" -}}{{- fail $removedParking -}}{{- end -}}
   {{- range $old := list "legacyWorkspaceNames" "retainLegacyServingTLS" "sandbox" "profile" "profiles" -}}
     {{- if hasKey $scope $old -}}
       {{- fail (printf "Removed setting %s. Use poolDefaults, pool and pools. See docs/naming.md before upgrading." $old) -}}
     {{- end -}}
   {{- end -}}
   {{- range $principal := $scope.principals -}}
+    {{- /* The JSON decoder also recognizes case variants of legacy principal fields. */ -}}
+    {{- range $field := keys $principal -}}
+      {{- if eq (lower $field) "manualparking" -}}{{- fail $removedParking -}}{{- end -}}
+    {{- end -}}
     {{- if hasKey $principal "profiles" -}}{{- fail "Removed principal profiles. Use pools." -}}{{- end -}}
   {{- end -}}
 {{- end -}}
@@ -21,6 +27,7 @@
 {{- if hasKey (default dict (default dict .Values.docker).admission) "profile" -}}{{- fail "Removed admission profile. Use pool." -}}{{- end -}}
 {{- range $all := list .Values.pools $c.pools (list $c.poolDefaults $c.pool) -}}
   {{- range $spec := $all -}}
+    {{- if and (kindIs "map" $spec) (hasKey $spec "manualParking") -}}{{- fail $removedParking -}}{{- end -}}
     {{- if and (kindIs "map" $spec) (hasKey $spec "profileChange") -}}{{- fail "Removed profileChange. Use poolChange." -}}{{- end -}}
   {{- end -}}
 {{- end -}}
