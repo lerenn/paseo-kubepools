@@ -20,6 +20,7 @@ type assignmentUse int
 const (
 	useWriter assignmentUse = iota
 	recoverLaunch
+	discoverLaunch
 )
 
 // Called under the workspace lock. A compatible prior render is required even
@@ -57,11 +58,17 @@ func (c *Controller) compatibleAssignment(principal, workspace string, p *leader
 		// Discovery for PUT only. The previous receipt cannot authorize use
 		// or retirement of a candidate, even if the Pod reports Ready.
 		// Never send an unverified candidate through failure cleanup.
-		return use == recoverLaunch && p.Metadata.DeletionTimestamp == nil && podFailure(p) == nil
+		return (use == recoverLaunch || use == discoverLaunch) && p.Metadata.DeletionTimestamp == nil && podFailure(p) == nil
 	}
 	if p.Metadata.DeletionTimestamp != nil {
 		// A committed cold Park omits the running stamp by design.
-		return launch.owner(c, p)
+		if launch.owner(c, p) {
+			return true
+		}
+		// Kubernetes may still return the terminating pod after the writer
+		// finalizer is released. Only the initial PUT lookup can report it
+		// as deleting. Never authorize a writer or create a successor here.
+		return use == discoverLaunch && launch.samePod(c, p) && p.SessionWriterStopped() && launch.unbound(c, p.Metadata.Name)
 	}
 	inode, err := c.store.SessionInode(workspace, launch.physical())
 	return err == nil && inode == launch.Session && launch.writerLayout(c, p, pool, desired)

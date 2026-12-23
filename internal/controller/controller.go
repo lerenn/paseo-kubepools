@@ -502,7 +502,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	name, pod, err := c.findAssignment(ctx, call.Principal, name, recoverLaunch)
+	name, pod, err := c.findAssignment(ctx, call.Principal, name, discoverLaunch)
 	if err != nil {
 		return nil, err
 	}
