@@ -2,6 +2,7 @@
 // Use a rollback chart that supports canonical workspace keys and Lease leadership.
 // E2E_CANDIDATE_CHART and E2E_CANDIDATE_VERSION select and verify an unpublished chart.
 import assert from "node:assert/strict";
+import { api2, bounded, checkParking, closeChildren, commandOptions, parkHistory, parkSettled, parseReply } from "./e2e-guards.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -40,7 +41,7 @@ const temp = mkdtempSync(join(tmpdir(), "rolling-handoff-"));
 const retryHeader = "x-paseo-rollout-retry";
 
 function run(command, args, input) {
-  const result = spawnSync(command, args, { input, encoding: "utf8", timeout: 90_000 });
+  const result = spawnSync(command, args, { input, encoding: "utf8", ...commandOptions(90_000) });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stderr}`);
   return result.stdout;
@@ -137,14 +138,17 @@ function rejectUpgrade(name, values, failure) {
   assert.match(result.stderr, failure);
 }
 
-async function until(description, check) {
+async function until(description, check, { retryErrors = true } = {}) {
   const deadline = Date.now() + 90_000;
   let last;
   while (Date.now() < deadline) {
     try {
       const value = await check();
       if (value) return value;
-    } catch (error) { last = error; }
+    } catch (error) {
+      if (!retryErrors) throw error;
+      last = error;
+    }
     await delay(250);
   }
   throw new Error(`Timed out waiting for ${description}.`, { cause: last });
@@ -193,7 +197,9 @@ function jsonRequest({ port, ...tls }, method, path, body, hold = false) {
       try {
         const chunks = [];
         for await (const chunk of response) chunks.push(chunk);
-        resolve({ status: response.statusCode, headers: response.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        const bytes = Buffer.concat(chunks);
+        const parsed = path.startsWith("/v1/gateway/parking/") ? parseReply(bytes) : JSON.parse(bytes.toString());
+        resolve({ status: response.statusCode, headers: response.headers, body: parsed });
       } catch (error) { reject(error); }
     });
     req.on("error", reject);
@@ -276,30 +282,37 @@ async function parkAcrossRoll(server) {
   assert.deepEqual(await exec(server, "new", `echo retained > ${file}`), { code: 0, stdout: "" });
 
   async function rpc(edge, action, operationId, expectedRevision) {
-    const { status, body } = await call(edge, "POST", `/v1/gateway/parking/${action}`, {
+    const { status, headers, body } = await call(edge, "POST", `/v1/gateway/parking/${action}`, {
       workspaceId: "new", expectedProfile: settings.profile, expectedPrivileged: false, operationId, expectedRevision,
     });
     assert.equal(status, 200, JSON.stringify(body));
+    assert.equal(headers["x-paseo-sandbox-api"], "2");
+    api2(headers);
     assert.equal(body.workspaceId, "new");
     if (operationId) {
       assert.equal(body.operationId, operationId);
       assert.equal(body.canPark, false);
       assert.equal(body.canRequeue, false);
     }
+    checkParking(body, operationId, expectedRevision);
     return body;
   }
   const eligible = await until("the idle workspace to allow Park", async () => {
     const s = await rpc(server, "status");
+    assert.equal(s.state, "running");
     return s.canPark && s;
-  });
+  }, { retryErrors: false });
   // Mutations are each issued once. Only passive status reads may repeat.
   const parkId = randomUUID();
   const ack = await rpc(server, "park", parkId, eligible.revision);
   assert.ok(["parking", "parked"].includes(ack.state), JSON.stringify(ack));
+  assert.match(ack.revision, /^[a-f0-9]{64}$/);
+  assert.notEqual(ack.revision, eligible.revision);
   const parked = await until("the original writer to retire", async () => {
     const s = await rpc(server, "status", parkId);
-    return s.state === "parked" && s;
-  });
+    return parkSettled(ack, s) && s;
+  }, { retryErrors: false });
+  assert.match(parked.revision, /^[a-f0-9]{64}$/);
   function absent() {
     assert.equal(k("get", "pod", name, "--ignore-not-found", "-o", "name").trim(), "");
     assert.equal(inode(`workspaces/${name}`), session);
@@ -307,32 +320,41 @@ async function parkAcrossRoll(server) {
   absent();
 
   return async (edge, controllerPod, gatewayPod, { compatible = true, restore = false } = {}) => {
-    absent();
-    assert.deepEqual(storage(), retained);
-    for (const [service, pod] of [[backend, controllerPod], [gateway, gatewayPod]]) {
-      const uid = pod.metadata.uid;
-      assert.equal(holder(service), uid);
-      assert.deepEqual(podsFor(service).filter(ready).map(p => p.metadata.uid), [uid]);
-      assert.ok(endpoint(service, uid));
+    function guard() {
+      absent();
+      assert.deepEqual(storage(), retained);
+      for (const [service, pod] of [[backend, controllerPod], [gateway, gatewayPod]]) {
+        const uid = pod.metadata.uid;
+        assert.equal(holder(service), uid);
+        assert.deepEqual(podsFor(service).filter(ready).map(p => p.metadata.uid), [uid]);
+        assert.ok(endpoint(service, uid));
+      }
     }
-    const history = await rpc(edge, "status", parkId);
+    const history = await parkHistory(parkId, guard, (id, signal) =>
+      rpc({ ...edge, signal }, "status", id));
     assert.equal(history.state, "parked");
     assert.equal(history.revision, parked.revision);
     if (compatible) assert.deepEqual(history, parked);
+    else assert.deepEqual(history, { ...parked, holdReason: "queue_unavailable" });
     const current = await rpc(edge, "status");
     assert.equal(current.state, "parked");
     assert.equal(current.operationId, parkId);
     assert.equal(current.revision, parked.revision);
+    assert.equal(current.canPark, false);
     assert.equal(current.canRequeue, compatible);
     if (!compatible) assert.equal(current.holdReason, "queue_unavailable");
-    absent();
+    else assert.equal(current.holdReason, undefined);
+    bounded(Date.now() + 30_000, guard);
     if (!restore) return;
 
     const returnId = randomUUID();
     const accepted = await rpc(edge, "requeue", returnId, current.revision);
     assert.equal(accepted.state, "restoring", JSON.stringify(accepted));
-    await until("explicit Requeue to restore the workspace", async () =>
-      (await rpc(edge, "status", returnId)).state === "running");
+    await until("explicit Requeue to restore the workspace", async () => {
+      const status = await rpc(edge, "status", returnId);
+      assert.ok(["restoring", "running"].includes(status.state));
+      return status.state === "running";
+    }, { retryErrors: false });
     const replacement = get("pod", name);
     assert.notEqual(replacement.metadata.uid, original.metadata.uid);
     assert.match(replacement.metadata.annotations["paseo.dev/parking-launch"], /^[a-f0-9]{64}$/);
@@ -651,6 +673,9 @@ try {
   else await verifyHandoff();
 } finally {
   for (const session of sessions) session.destroy();
-  for (const child of children) child.kill();
+  await closeChildren(children).catch(error => {
+    console.error("Fixture child cleanup failed", error.message);
+    process.exitCode = 1;
+  });
   rmSync(temp, { recursive: true, force: true });
 }
