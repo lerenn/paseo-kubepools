@@ -19,8 +19,10 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { connect } from "node:http2";
-import { request } from "node:https";
+import { acknowledgedWriter, api2, assertOwner, bounded, checkParking, checkProfile, closeChildren,
+  commandOptions, drainListener, jsonCall, listen, parseReply, profileConnection, stopOnce, verifiedWrite } from "./e2e-guards.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,7 +53,7 @@ const peers = new Map();
 const children = [];
 
 function run(command, args, { input, allowFailure = false } = {}) {
-  const result = spawnSync(command, args, { input, encoding: "utf8", timeout: 600_000 });
+  const result = spawnSync(command, args, { input, encoding: "utf8", ...commandOptions(600_000) });
   if (result.error) throw result.error;
   if (!allowFailure) assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stderr}`);
   return result;
@@ -68,6 +70,7 @@ async function eventually(what, check, timeoutMs = 300_000) {
       const value = await check();
       if (value) return value;
     } catch (error) {
+      if (error.writeFailed || error.invalidObservation) throw error;
       last = error;
     }
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}${last ? `: ${last.message}` : ""}`);
@@ -216,15 +219,29 @@ async function install(id, port) {
 
 // A port-forward follows one controller pod; start a new one after a controller restart.
 const forwards = new Map();
-async function forward(namespace, port, podName, remotePort = podName ? 8443 : 443, backend = namespace) {
+async function forward(namespace, port, podName, remotePort = podName ? 8443 : 443, backend = namespace, drain) {
   assert.ok(backends.has(backend));
-  peers.set(port, backends.get(backend));
-  forwards.get(port)?.kill();
+  const previous = forwards.get(port);
+  if (previous && !previous.closed) {
+    const closed = once(previous.child, "close", { signal: AbortSignal.timeout(10_000) });
+    previous.child.kill();
+    await closed;
+  }
+  drain?.signal.throwIfAborted();
+  const target = podName ? `pod/${podName}` : `service/${backendService(namespace)}`;
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward",
-    podName ? `pod/${podName}` : `service/${backendService(namespace)}`, `${port}:${remotePort}`], { stdio: "ignore" });
-  forwards.set(port, child);
+    "--address", "127.0.0.1", target, `:${remotePort}`], { stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
-  await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
+  if (drain) drain.forward = child;
+  const listener = await listen(child, target, drain);
+  forwards.set(port, listener);
+  peers.set(port, backends.get(backend));
+  if (drain) {
+    checkProfile(peers.get(port).id, await call(port, "GET", "/v1/profiles"));
+  } else {
+    await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
+  }
+  assertOwner(forwards, port, listener);
 }
 
 // Forward through a fixture Pod that stays alive during the controller rollout. A Kubernetes
@@ -241,15 +258,26 @@ async function forwardDrainingController(pod, port) {
     });
     process.stdin.resume();
     process.stdin.on("end", () => process.exit(0));
-    server.listen(${port}, "127.0.0.1");`;
+    server.listen(${port}, "127.0.0.1", () => {
+      const { address, port } = server.address();
+      console.log("Listening on " + address + ":" + port);
+    });`;
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", mcp.namespace, "exec", "-i", fixture.metadata.name,
-    "--", "node", "-e", proxy], { stdio: ["pipe", "ignore", "inherit"] });
+    "--", "node", "-e", proxy], { stdio: ["pipe", "pipe", "inherit"] });
   children.push(child);
-  await forward(mcp.namespace, port, fixture.metadata.name, port, pod.metadata.namespace);
-  return () => {
-    forwards.get(port)?.kill();
+  let drain;
+  const stop = () => {
+    drain?.forward?.kill();
     child.stdin.end();
   };
+  try {
+    drain = await drainListener(child, port);
+    await forward(mcp.namespace, port, fixture.metadata.name, port, pod.metadata.namespace, drain);
+    return stop;
+  } catch (error) {
+    stop();
+    throw error;
+  }
 }
 
 function controllerRequest(id, method, path, body) {
@@ -277,47 +305,148 @@ function controllerRequest(id, method, path, body) {
   return { path, headers, body };
 }
 
-function call(port, method, route, input) {
-  const { id, tls } = peers.get(port);
+async function call(port, method, route, input, beforeWrite) {
+  const peer = peers.get(port);
+  const { id, tls } = peer;
+  const listener = forwards.get(port);
   const { path, headers, body } = controllerRequest(id, method, route, input);
-  return new Promise((resolve, reject) => {
-    const payload = body === undefined ? undefined : JSON.stringify(body);
-    const req = request({
-      host: "127.0.0.1", port, method, path, ...tls, agent: false, timeout: 20_000,
-      headers: { ...headers, ...(payload && { "content-type": "application/json" }) },
-    }, (res) => {
-      let text = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => { text += chunk; });
-      res.on("end", () => {
-        const parsed = text ? JSON.parse(text) : {};
-        if (res.statusCode >= 200 && res.statusCode < 300) resolve(parsed);
-        else reject(Object.assign(new Error(`${method} ${path}: ${res.statusCode} ${parsed.error ?? text}`), {
-          status: res.statusCode, headers: res.headers,
-        }));
-      });
-    });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", reject);
-    req.end(payload);
-  });
+  const options = {
+    host: "127.0.0.1", port: listener.port, method, path, ...tls, agent: false, timeout: 20_000,
+    headers: { ...headers, ...(body && { "content-type": "application/json" }) },
+  };
+  if (method === "GET") {
+    assertOwner(forwards, port, listener);
+    if (listener.drain) options.signal = AbortSignal.any([listener.drain.signal, AbortSignal.timeout(20_000)]);
+    return jsonCall(options, body);
+  }
+  if (route === "/v1/parking/status") {
+    try {
+      assertOwner(forwards, port, listener);
+      const status = await jsonCall(options, body);
+      checkParking(status);
+      assert.equal(status.workspaceId, body.workspaceId);
+      assert.equal(status.state, "running");
+      return status;
+    } catch (error) {
+      error.invalidObservation = true;
+      throw error;
+    }
+  }
+  let phase = "profiles";
+  try {
+    assertOwner(forwards, port, listener);
+    if (id !== "docker" && route !== "/v1/warm-pool") {
+      phase = "dispatch";
+      return await jsonCall(options, body);
+    }
+    const result = await verifiedWrite(id, options, body, () => {
+      phase = "target";
+      beforeWrite?.();
+      assertOwner(forwards, port, listener);
+      phase = "dispatch";
+    }, controllerRequest(id, "GET", "/v1/profiles").headers);
+    // All forwards for one backend share the same writer pins. A pending
+    // acknowledgement already identifies the pod. Only a confirmed Stop
+    // permits a fresh UID on the next launch.
+    if (route.startsWith("/v1/sandboxes/")) {
+      const writers = peer.writers ??= new Map();
+      if (method === "PUT") {
+        const uid = result.sandbox.podUid;
+        if (writers.has(route)) assert.equal(uid, writers.get(route), "Docker launch changed writer");
+        writers.set(route, uid);
+      } else if (method === "DELETE") {
+        writers.delete(route);
+      }
+    }
+    return result;
+  } catch (error) {
+    // Propagate the original refusal and never let eventually replay an
+    // uncertain write. A probe rejection is not a launch refusal.
+    if (error.beforeWrite) phase = "profiles";
+    if (phase !== "dispatch" || error instanceof DOMException) error = new Error(error.message, { cause: error });
+    error.message = `${id === "docker" ? "Docker" : "Standard"} ${method} ${route} (${phase}, ${listener.target}, pid ${listener.child.pid}): ${error.message}`;
+    error.writeFailed = true;
+    error.beforeWrite = phase !== "dispatch";
+    throw error;
+  }
+}
+
+// Stop resolves the current writer by name. Never send a second DELETE after
+// losing the response. Observe the original identity through Kubernetes only.
+async function stopWriter(id, port, workspace, original) {
+  const route = `/v1/sandboxes/${workspace}`;
+  if (id !== "docker") return call(port, "DELETE", route);
+  acknowledgedWriter(peers.get(port), workspace, original);
+  const namespace = namespaceFor(id);
+  const key = workspaceName("e2e", mappedWorkspace("e2e", workspace, id), backendService(namespace));
+  const { name } = original.metadata;
+  const inspect = () => {
+    const raw = kubectl("-n", namespace, "get", "pod", name, "--ignore-not-found", "-o", "json");
+    return raw.trim() ? JSON.parse(raw) : null;
+  };
+  const inode = () => run(runtime, ["exec", node, "stat", "-c", "%d:%i",
+    `${fixtureStorage}/${namespace}/sessions/data/slots/${name}/${key}`]).stdout.trim();
+  await stopOnce(original, key, inspect, inode, (check) => call(port, "DELETE", route, undefined, check));
 }
 
 // One command through the controller's HTTP/2 exec path, which activates the session slot.
-function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
-  return new Promise((resolve, reject) => {
-    const { id, tls } = peers.get(port);
-    const { path, headers } = controllerRequest(id, "POST", `/v1/sandboxes/${workspace}/exec`);
-    const session = connect(`https://127.0.0.1:${port}`, tls);
+async function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
+  const { id, tls } = peers.get(port);
+  const listener = forwards.get(port);
+  assertOwner(forwards, port, listener);
+  const profile = id === "docker" || listener.drain ? profileConnection(listener.port, tls) : undefined;
+  const session = connect(`https://127.0.0.1:${listener.port}`,
+    profile ? { ...tls, createConnection: profile.createConnection } : tls);
+  const failed = new Promise((_, reject) => {
     session.on("error", reject);
-    const deadline = setTimeout(() => {
-      session.destroy();
-      reject(new Error("exec timed out"));
-    }, 120_000);
-    session.on("close", () => clearTimeout(deadline));
+    session.once("close", () => reject(new Error("exec connection closed")));
+  });
+  let phase = "profiles";
+  const deadline = setTimeout(() => session.destroy(new Error("exec timed out")), 120_000);
+  const signal = listener.drain?.signal;
+  const abort = () => session.destroy(signal.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    // Both backends must verify the held exec on its actual HTTP/2 session.
+    if (profile) {
+      const probe = session.request({ ":method": "GET", ":path": "/v1/profiles",
+        ...controllerRequest(id, "GET", "/v1/profiles").headers });
+      const [response] = await Promise.race([
+        once(probe, "response"), failed,
+        once(probe, "close").then(() => { throw new Error("exec probe closed without a response"); }),
+      ]);
+      assert.equal(response[":status"], 200);
+      assert.equal(response["x-paseo-sandbox-api"], "2");
+      api2(response);
+      const chunks = [];
+      for await (const chunk of probe) chunks.push(chunk);
+      assert.ok(!probe.aborted && !probe.rstCode, "exec probe interrupted");
+      profile.verify(probe.id);
+      checkProfile(id, parseReply(Buffer.concat(chunks)));
+      assertOwner(forwards, port, listener);
+      assert.ok(!session.closed && !session.destroyed, "exec probe connection closed");
+    }
+    phase = "dispatch";
+    return await Promise.race([runExec(session, id, workspace, cwd, script, env, onStdout), failed]);
+  } catch (error) {
+    error.writeFailed = true;
+    error.message = `${id} exec ${workspace} (${phase}, ${listener.target}, pid ${listener.child.pid}): ${error.message}`;
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    clearTimeout(deadline);
+    session.destroy();
+    profile?.close();
+  }
+}
+
+function runExec(session, id, workspace, cwd, script, env, onStdout) {
+  return new Promise((resolve, reject) => {
+    const { path, headers } = controllerRequest(id, "POST", `/v1/sandboxes/${workspace}/exec`);
     const stream = session.request({
       ":method": "POST", ":path": path, ...headers, "content-type": "application/octet-stream",
     });
+    stream.on("error", reject);
     const frame = (type, payload = Buffer.alloc(0)) => {
       const header = Buffer.alloc(5);
       header[0] = type;
@@ -331,7 +460,14 @@ function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
     let buffer = Buffer.alloc(0);
     let status = 0;
     const output = { stdout: "", stderr: "" };
-    stream.on("response", (headers) => { status = headers[":status"]; });
+    // A buffered connection can deliver headers and exit bytes together.
+    // Decode only after the response status and API version are verified.
+    stream.pause();
+    stream.on("response", (headers) => {
+      try { api2(headers); } catch (error) { reject(error); return; }
+      status = headers[":status"];
+      stream.resume();
+    });
     stream.on("data", (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
       if (status !== 200) return;
@@ -361,11 +497,13 @@ function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
 
 async function scenario(id, port) {
   const stops = [];
+  let refreshError;
   try {
     await steps(id, port, stops);
   } finally {
-    for (const stop of stops) stop();
+    for (const stop of stops) refreshError = await stop();
   }
+  if (refreshError) throw refreshError;
 }
 
 // Real Git metadata at the paths the daemon and the workspaces share, made as UID 1000 by a helper pod
@@ -535,7 +673,8 @@ async function steps(id, port, stops) {
   const revision = "a".repeat(64);
   // The SSH files the plugin would discover in the daemon's ~/.ssh (names only).
   const ssh = ["id_ed25519", "id_ed25519.pub", "known_hosts"];
-  const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations, ssh })
+  const sendInventory = (reservations, targetPort = port) => call(targetPort, "PUT", "/v1/warm-pool",
+    { profile: id, credentialRevision: revision, reservations, ssh })
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
   // How each launch started the workspace, as the controller reports it to the daemon.
   const starts = [];
@@ -547,8 +686,40 @@ async function steps(id, port, stops) {
   const events = (reason) => JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", `reason=${reason}`, "-o", "json")).items;
   // Like the daemon, keep publishing the current reservations so the inventory never expires.
   let current = [];
-  const publisher = setInterval(() => void publish(current).catch(() => undefined), 5_000);
-  stops.push(() => clearInterval(publisher));
+  // A roll may interrupt a background probe. Never let a later refresh
+  // conceal a failed PUT or resubmit inventory after response loss.
+  let pending, failedRefresh, inventoryPort = port, paused = false;
+  async function publish(reservations) {
+    if (pending) await pending;
+    if (failedRefresh) throw failedRefresh;
+    const update = sendInventory(reservations, inventoryPort);
+    pending = update.catch(error => {
+      if (!error.beforeWrite) failedRefresh = error;
+    }).finally(() => { pending = undefined; });
+    return update;
+  }
+  // Drain any publication before changing controllers. Renew immediately
+  // on the verified successor, even while the old exec is still held.
+  async function handoff(nextPort, change) {
+    paused = true;
+    if (pending) await pending;
+    if (failedRefresh) throw failedRefresh;
+    await change();
+    inventoryPort = nextPort;
+    await publish(current);
+    paused = false;
+  }
+  const publisher = setInterval(() => {
+    if (paused || pending || failedRefresh) return;
+    publish(current).catch(error => {
+      console.warn("Inventory refresh failed", error.message);
+    });
+  }, 5_000);
+  stops.push(async () => {
+    clearInterval(publisher);
+    await pending;
+    return failedRefresh;
+  });
   const byReservation = (name) => pods(namespace, `paseo.dev/reservation=${name}`).filter((pod) => !pod.metadata.deletionTimestamp);
 
   // 1. One reserved checkout, one warm pod with exact mounts.
@@ -568,9 +739,10 @@ async function steps(id, port, stops) {
   // 2. The launch claims the same Ready pod, after the plugin's claim moved its admin directory back.
   unpark(first.id);
   await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
-  const [claimed] = byReservation(first.id);
+  const [claimed] = bounded(Date.now() + 10_000, () => byReservation(first.id));
+  acknowledgedWriter(peers.get(port), "ws", claimed);
   assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
-  // A retried PUT after a client timeout carries no start, so look for the warm claim among the reports.
+  // A later readiness response can omit the initial warm claim.
   assert.deepEqual(starts.filter((start) => start.warm), [{ warm: true }], "the launch reports the warm claim");
   const service = `${id}-pool-controller`;
   const workspace = workspaceName("e2e", mappedWorkspace("e2e", "ws", id), service);
@@ -688,7 +860,7 @@ async function steps(id, port, stops) {
       pod.metadata.annotations["paseo.dev/sandbox-pod-revision"] === expectedRevision && pod;
   });
   const rolled = await workspaceRevisionRoll(id, port, namespace, launch, starts, first.root, workspace, claimed,
-    claudeFile, codexFile, claudeSession, codexSession, { standby, replenished });
+    claudeFile, codexFile, claudeSession, codexSession, handoff, { standby, replenished });
   const replenishedNow = byReservation(second.id)[0];
   assert.ok(ready(replenishedNow));
   assert.notEqual(replenishedNow.metadata.uid, replenished.metadata.uid);
@@ -697,14 +869,14 @@ async function steps(id, port, stops) {
   starts.length = 0;
   launchId = crypto.randomUUID();
   const coldLaunch = launchId;
-  await call(port, "DELETE", "/v1/sandboxes/ws");
+  await stopWriter(id, port, "ws", rolled);
   await eventually(`${id} stopped pod retired`, () =>
     !pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller").some((pod) => pod.metadata.uid === rolled.metadata.uid));
   current = [{ ...second, claimed: false }];
   await publish(current);
   await eventually(`${id} relaunch ready`, async () => (await launch(first.root)).sandbox?.ready);
   // Cold pods are named after the workspace's generated key.
-  const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", workspace, "-o", "json"));
+  const replacement = acknowledgedWriter(peers.get(port), "ws", getPod(namespace, workspace));
   assert.ok(ready(replacement), "the relaunch starts a Ready cold pod for the workspace");
   const [cold] = forPod(replacement.metadata.uid, "provision", "cold-created");
   assert.ok(cold && cold.workspaceKey === workspaceKey && cold.launchId === coldLaunch);
@@ -712,7 +884,7 @@ async function steps(id, port, stops) {
   assert.ok(cleaned && cleaned.workspaceKey === workspaceKey);
   assert.equal(forPod(rolled.metadata.uid, "deletion", "requested").length, 1);
   // The cold start says why, to the daemon and in kubectl get events, as does the stop that preceded it.
-  // A retried PUT after a client timeout carries no start, so look for the cold start rather than the last one.
+  // The initial cold start may precede the Ready response.
   assert.deepEqual(starts.filter((start) => start.cold), [{ cold: "no warm pod was built for this checkout" }]);
   await eventually(`${id} cold start event`, () => events("ColdStart").some(({ involvedObject, message }) =>
     involvedObject.kind === "Deployment" && involvedObject.name === service && /started cold: no warm pod was built for this checkout/.test(message)));
@@ -755,10 +927,11 @@ async function steps(id, port, stops) {
   // 7. Longhorn regression: the share manager resets the claim root to 0777 on every start.
   // The controller must still start, and the same sessions must still resume.
   onNode(`chmod 0777 ${fixtureStorage}/${namespace}/sessions && chown 0:0 ${fixtureStorage}/${namespace}/sessions`);
-  kubectl("-n", namespace, "rollout", "restart", `deployment/${service}`);
-  kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
-  await forward(namespace, port);
-  await publish(current);
+  await handoff(port, async () => {
+    kubectl("-n", namespace, "rollout", "restart", `deployment/${service}`);
+    kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
+    await forward(namespace, port);
+  });
   // Verify recovery of the previous leader's evidence before any new launch.
   await eventually(`${id} existing workspace permits manual Park after restart`, checkPark);
   launchId = crypto.randomUUID();
@@ -775,15 +948,15 @@ async function steps(id, port, stops) {
 
   if (id === "standard") {
     await crashRecovery(id, port, namespace, launch, starts, first.root);
-    await poolChange(id, port, namespace, launch, starts, first.root, workspace);
+    await poolChange(id, port, namespace, launch, starts, first.root, workspace, handoff);
   }
 
   // Repeat with a cold writer and its active exec, using the same real chart roll.
-  const coldWriter = getPod(namespace, workspace);
-  await workspaceRevisionRoll(id, port, namespace, launch, starts, first.root, workspace, coldWriter,
-    claudeFile, codexFile, claudeSession, codexSession);
+  const coldWriter = acknowledgedWriter(peers.get(port), "ws", getPod(namespace, workspace));
+  const restored = await workspaceRevisionRoll(id, port, namespace, launch, starts, first.root, workspace, coldWriter,
+    claudeFile, codexFile, claudeSession, codexSession, handoff);
 
-  await call(port, "DELETE", "/v1/sandboxes/ws");
+  await stopWriter(id, port, "ws", restored);
   await submoduleChecks(id, port, privileged);
   console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
 }
@@ -842,8 +1015,16 @@ async function submoduleChecks(id, port, privileged) {
   git(`cd ${superRoot} && git worktree add -q --detach ${plainRoot}`);
   const root = `${worktrees}/abcd1234/sub-${id}`;
   const submodules = adoptedWorktree(`sub-${id}`);
+  const writer = (workspace) => {
+    if (id !== "docker") return;
+    const namespace = namespaceFor(id);
+    const key = workspaceName("e2e", mappedWorkspace("e2e", workspace, id), backendService(namespace));
+    return acknowledgedWriter(peers.get(port), workspace, getPod(namespace, key));
+  };
   const plainMs = await timed("plain", plainRoot);
+  const plain = writer("plain");
   const subMs = await timed("sub", root, submodules);
+  const sub = writer("sub");
   const nest = `${root}/s0/nest`;
   const result = await exec(port, "sub", nest, `set -u
     git status --porcelain >/dev/null && echo status-ok
@@ -861,8 +1042,8 @@ async function submoduleChecks(id, port, privileged) {
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split("\n"), ["status-ok", "committed", "fetched", "branched"],
     `${id}: agents work in a nested submodule, whose repository config and hooks stay read-only`);
-  await call(port, "DELETE", "/v1/sandboxes/sub");
-  await call(port, "DELETE", "/v1/sandboxes/plain");
+  await stopWriter(id, port, "sub", sub);
+  await stopWriter(id, port, "plain", plain);
   console.log(`${id}: submodules work in the workspace; ${submodules.length} submodules started in ${subMs} ms, none in ${plainMs} ms`);
 }
 
@@ -941,10 +1122,13 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
   const again = await oom(`${id} second OOM`);
   await eventually(`${id} crash-loop guard`, async () => {
     try {
-      await launch(root);
-      return false;
+      const { sandbox } = await launch(root);
+      if (!sandbox.ready && !sandbox.deleting) return false;
+      throw Object.assign(new Error("Expected the crash-loop refusal"), { writeFailed: true });
     } catch (error) {
-      return /409 The workspace crashed again/.test(error.message) && oomText.test(error.message);
+      if (error.status === 409 && /409 The workspace crashed again/.test(error.message) &&
+          oomText.test(error.message)) return true;
+      throw error;
     }
   }, 60_000);
   assert.equal(current().metadata.uid, again.metadata.uid, "the crash-looping pod is kept for inspection");
@@ -968,7 +1152,7 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
 }
 
 function getPod(namespace, name) {
-  return JSON.parse(kubectl("-n", namespace, "get", "pod", name, "-o", "json"));
+  return bounded(Date.now() + 10_000, () => JSON.parse(kubectl("-n", namespace, "get", "pod", name, "-o", "json")));
 }
 
 function unchangedWriter(namespace, before) {
@@ -987,8 +1171,9 @@ async function expectIncompatible(launch) {
   // accept an intermediate launch, even if a later request would be refused.
   const result = await eventually("the previous controller drain to clear", () => launch().then(
     value => ({ value }),
-    error => error.status === 503 && error.headers["x-paseo-rollout-retry"] === "1" ? false : { error },
+    error => error.previousController === true ? false : { error },
   ));
+  if (result.error && result.error.status !== 409) throw result.error;
   assert.equal(result.error?.status, 409, "an incompatible writer must be held");
   assert.match(result.error.message, /restore the matching configuration/i);
   assert.equal(result.error.headers["retry-after"], undefined);
@@ -1003,7 +1188,7 @@ async function rollBackend(id, namespace, port, source, ...overrides) {
 
 // 9. Two incompatible writers must both stay put. Once the actual settings
 // match again, an independent Stop still fences reuse until the old UID is gone.
-async function poolChange(id, port, namespace, launch, starts, root, workspace) {
+async function poolChange(id, port, namespace, launch, starts, root, workspace, handoff) {
   const service = backendService(namespace);
   const prepared = preparedCheckout(randomBytes(16).toString("hex"));
   unpark(prepared.id);
@@ -1017,8 +1202,8 @@ async function poolChange(id, port, namespace, launch, starts, root, workspace) 
   const other = getPod(namespace, second);
   const memory = first.spec.containers.find(c => c.name === "main").resources.limits.memory;
   assert.equal(memory, "256Mi");
-  const change = value => rollBackend(id, namespace, port, chart,
-    "--set-string", `controller.pool.container.resources.limits.memory=${value}`);
+  const change = value => handoff(port, () => rollBackend(id, namespace, port, chart,
+    "--set-string", `controller.pool.container.resources.limits.memory=${value}`));
   const config = () => JSON.parse(kubectl("-n", namespace, "get", "configmap", service, "-o", "json")).data["config.json"];
   const original = config();
   starts.length = 0;
@@ -1067,7 +1252,7 @@ async function poolChange(id, port, namespace, launch, starts, root, workspace) 
 }
 
 async function workspaceRevisionRoll(id, port, namespace, launch, starts, root, workspace, before,
-  claudeFile, codexFile, claudeSession, codexSession, warm) {
+  claudeFile, codexFile, claudeSession, codexSession, handoff, warm) {
   const kind = warm ? "claimed warm" : "cold";
   const oldUid = before.metadata.uid;
   const oldRevision = before.metadata.annotations["paseo.dev/sandbox-pod-revision"];
@@ -1099,10 +1284,12 @@ async function workspaceRevisionRoll(id, port, namespace, launch, starts, root, 
   const probe = warm ? "ws-leader-handoff" : "ws-cold-handoff";
   try {
     starts.length = 0;
-    run("helm", ["--kubeconfig", kubeconfig, "upgrade", id, upgradedChart, "-n", namespace, "--reuse-values"]);
-    const successor = await eventually(`${id} successor controller holds the Lease and is Ready`, () =>
-      controllers().find((pod) => ready(pod) && pod.metadata.uid !== oldController.metadata.uid), 90_000);
-    await forward(namespace, successorPort, successor.metadata.name);
+    await handoff(successorPort, async () => {
+      run("helm", ["--kubeconfig", kubeconfig, "upgrade", id, upgradedChart, "-n", namespace, "--reuse-values"]);
+      const successor = await eventually(`${id} successor controller holds the Lease and is Ready`, () =>
+        controllers().find((pod) => ready(pod) && pod.metadata.uid !== oldController.metadata.uid), 90_000);
+      await forward(namespace, successorPort, successor.metadata.name);
+    });
     const stale = () => pods(namespace, "app.kubernetes.io/managed-by=paseo-pool-controller")
       .find(({ metadata }) => metadata.uid === oldUid);
     assert.equal(stale()?.metadata.deletionTimestamp, undefined, "the active workspace remains on its original UID");
@@ -1117,7 +1304,8 @@ async function workspaceRevisionRoll(id, port, namespace, launch, starts, root, 
       });
       return state?.ready && !state.deleting;
     }, 60_000);
-    const admitted = getPod(namespace, workspaceName("e2e", mappedWorkspace("e2e", probe, id), service));
+    const admitted = acknowledgedWriter(peers.get(successorPort), probe,
+      getPod(namespace, workspaceName("e2e", mappedWorkspace("e2e", probe, id), service)));
     assert.equal(admitted.metadata.annotations["paseo.dev/sandbox-pod-revision"], newRevision);
     const drain = JSON.parse(kubectl("-n", namespace, "get", "lease", `paseo-drain-${oldController.metadata.uid}`, "-o", "json"));
     assert.equal(drain.spec.holderIdentity, oldController.metadata.uid);
@@ -1126,27 +1314,29 @@ async function workspaceRevisionRoll(id, port, namespace, launch, starts, root, 
     await assert.rejects(launch(root, successorPort), error =>
       error.status === 503 && error.headers["x-paseo-rollout-retry"] === "1" && /previous controller/i.test(error.message));
     assert.ok(stale() && !stale().metadata.deletionTimestamp);
-    await call(successorPort, "DELETE", `/v1/sandboxes/${probe}`);
+    await stopWriter(id, successorPort, probe, admitted);
   } finally {
     git(`touch ${root}/${marker}`);
   }
   const finished = await active;
   assert.equal(finished.code, 0, finished.stderr);
   assert.match(finished.stdout, /old-controller-exec-finished/);
-  kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
-  await forward(namespace, port);
-  forwards.get(successorPort)?.kill();
+  await handoff(port, async () => {
+    kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
+    await forward(namespace, port);
+    forwards.get(successorPort)?.child.kill();
+  });
   console.log(`${id}: the old controller finished its exec after the successor admitted a new workspace.`);
 
   await expectIncompatible(() => launch(root));
   unchangedWriter(namespace, before);
   assert.deepEqual(starts, []);
   const rotated = warm && await warm.standby(warm.replenished.metadata.uid, newRevision);
-  await rollBackend(id, namespace, port, chart);
+  await handoff(port, () => rollBackend(id, namespace, port, chart));
   if (warm) await warm.standby(rotated.metadata.uid, oldRevision);
   assert.ok((await launch(root)).sandbox?.ready);
   assert.ok(starts.every(start => !start.replaced));
-  const recovered = unchangedWriter(namespace, before);
+  const recovered = acknowledgedWriter(peers.get(port), "ws", unchangedWriter(namespace, before));
   assert.equal(recovered.metadata.annotations["paseo.dev/sandbox-pod-revision"], oldRevision);
   const resumed = await exec(port, "ws", root, `cat ${claudeFile} ${codexFile}`);
   assert.equal(resumed.code, 0, resumed.stderr);
@@ -1170,6 +1360,9 @@ try {
   await scenario("docker", 18444);
   console.log("Warm pod session persistence end-to-end checks passed.");
 } finally {
-  for (const child of children) child.kill();
+  await closeChildren(children).catch(error => {
+    console.error("Fixture child cleanup failed", error.message);
+    process.exitCode = 1;
+  });
   rmSync(work, { recursive: true, force: true });
 }
