@@ -1156,6 +1156,7 @@ async function workspaceRevisionRoll(id, port, namespace, launch, starts, root, 
   return recovered;
 }
 
+let relay;
 try {
   assert.equal(kubectl("config", "current-context").trim(), `kind-${node.replace(/-control-plane(?:\d+)?$/, "")}`,
     "The fixture requires its matching disposable kind context.");
