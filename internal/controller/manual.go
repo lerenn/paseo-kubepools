@@ -207,10 +207,15 @@ func (r coldLaunch) pinned() bool {
 }
 
 func (r coldLaunch) owner(c *Controller, p *leadership.WorkspacePod) bool {
+	return r.samePod(c, p) && slices.Contains(p.Metadata.Finalizers, sessionstorage.Finalizer)
+}
+
+// Physical identity alone does not establish an active session binding.
+func (r coldLaunch) samePod(c *Controller, p *leadership.WorkspacePod) bool {
 	if p == nil || p.Metadata.Name != r.physical() || slotWorkspace(p) != r.Sandbox ||
 		r.PodUID == "" || p.Metadata.UID != r.PodUID || p.Metadata.ResourceVersion == "" ||
 		!c.writers.owns(p, r.Principal) || r.ServiceUID != c.writers.serviceUID ||
-		!slices.Contains(p.Metadata.Finalizers, sessionstorage.Finalizer) || p.Metadata.Annotations[poolAnnotation] != r.Pool ||
+		p.Metadata.Annotations[poolAnnotation] != r.Pool ||
 		len(p.Metadata.Owners) != 1 {
 		return false
 	}
