@@ -77,8 +77,8 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 		cutoff = 0
 	}
 	hasLeadership := os.Getenv("CONTROLLER_LEADERSHIP_ENABLED") == "true"
-	if releaseRevision != "" && !hasLeadership {
-		return errors.New("workspace release replacement requires controller leadership")
+	if !hasLeadership || config.AllowDirect {
+		return errors.New("workspace parking requires controller leadership and Gateway-only access")
 	}
 	pools, gid, err := load(config.Pools, owner, releaseRevision)
 	if err != nil {
@@ -148,43 +148,35 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 		}
 		return c.mounts.reload(ctx)
 	}
-	var runtime *leadership.Runtime
-	healthAddress := ""
-	if hasLeadership {
-		healthAddress = ":8080"
-		runtime, err = leadership.New(leadership.Config{
-			Client: client, LeaseName: service, DeploymentName: deployment, PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
-			EnableDrainRecords: true, ControllerDrainDeadline: cutoff, PrepareToLead: prepare, LogError: logError,
-		})
-		if err != nil {
-			return err
-		}
-		c.leader = runtime
-		c.writers.draining = runtime.WorkspaceDraining
+	runtime, err := leadership.New(leadership.Config{
+		Client: client, LeaseName: service, DeploymentName: deployment, PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
+		EnableDrainRecords: true, ControllerDrainDeadline: cutoff, PrepareToLead: prepare, LogError: logError,
+	})
+	if err != nil {
+		return err
 	}
+	c.leader = runtime
+	c.writers.draining = runtime.WorkspaceDraining
 	handler, err := New(config.Principals, config.AllowDirect, c.leader, c)
 	if err != nil {
 		return err
 	}
-	handler, err = configureManual(handler, c, os.Getenv("MANUAL_PARKING"), os.Getenv("PARKING_BACKEND_ORIGIN"), os.Getenv("PARKING_BACKEND_TLS_DIR"))
+	handler, err = configureManual(handler, c)
 	if err != nil {
 		return err
 	}
-	server, err := NewServer(":8443", healthAddress, handler, "/tls", os.Getenv("GATEWAY_CLIENT_CA_FILE"))
+	server, err := NewServer(":8443", ":8080", handler, "/tls", os.Getenv("GATEWAY_CLIENT_CA_FILE"))
 	if err != nil {
 		return err
 	}
 	if cfg := config.Workloads; cfg != nil {
-		if !hasLeadership || cfg.validate(pools) != nil {
+		if cfg.validate(pools) != nil {
 			return invalidWorkload
 		}
 		c.jobs = client
 		server.enableWorkloads(":"+strconv.Itoa(int(cfg.Port)), &workloadAPI{c, cfg})
 	}
 	for name, pool := range pools {
-		if !c.manual && (config.Workloads == nil || config.Workloads.Pools[name].NamePrefix == "") {
-			continue
-		}
 		pool.protectedEnv = literalKeys(config.Pools[name])
 		pools[name] = pool
 	}
@@ -192,18 +184,11 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 	if err != nil {
 		return err
 	}
-	if !hasLeadership {
-		if err := prepare(); err != nil {
-			return err
-		}
-	}
 	running, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	maintenance, stopMaintenance := context.WithCancel(running)
 	defer stopMaintenance()
-	if runtime != nil {
-		go runtime.Run(running)
-	}
+	go runtime.Run(running)
 	c.startMaintenance(maintenance)
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.Serve(running, logError) }()
@@ -212,21 +197,16 @@ func runController(ctx context.Context, load poolLoader, logError func(error)) e
 	case err = <-serverDone:
 	}
 	stopMaintenance()
-	var leadershipStopped <-chan struct{}
-	if runtime != nil {
-		leadershipStopped = runtime.Stop()
-	}
+	leadershipStopped := runtime.Stop()
 	deadline, end := context.WithTimeout(context.Background(), grace)
 	defer end()
-	if runtime != nil {
-		go func() {
-			select {
-			case <-runtime.DrainCutoff():
-				end()
-			case <-deadline.Done():
-			}
-		}()
-	}
+	go func() {
+		select {
+		case <-runtime.DrainCutoff():
+			end()
+		case <-deadline.Done():
+		}
+	}()
 	serverErr := server.Drain(deadline)
 	if leadershipStopped != nil {
 		select {

@@ -299,7 +299,11 @@ func TestTemporaryWorkloadCycle(t *testing.T) {
 				{first, {Action: "requeue", ID: first.ID, ExpectedRevision: last.ExpectedRevision}},
 			} {
 				r.History = history
-				if err := f.c.record(t.Context(), f.name, n, r); err != nil {
+				if err := f.c.record(t.Context(), f.name, n, r); err == nil {
+					t.Fatal("invalid history written")
+				}
+				// Inject the invalid record directly to exercise the reader too.
+				if err := f.c.store.AppendParking(f.name, n, wireJSON(r)); err != nil {
 					t.Fatal(err)
 				}
 				n++
@@ -443,7 +447,7 @@ func TestTemporaryVolumesAndInit(t *testing.T) {
 			t.Fatal(err)
 		}
 		claim := f.name + "-transient"
-		f.api.claims[claim] = &leadership.VolumeClaim{}
+		f.api.claims[claim] = temporaryClaim(f.api.pod, claim)
 		if r := f.apply(t, "park", "pause", f.status(t, "")); r.State != "parking" {
 			t.Fatal(r)
 		}

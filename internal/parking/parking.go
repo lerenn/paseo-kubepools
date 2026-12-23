@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -21,7 +24,12 @@ type Operation struct {
 // CompletedCycles accepts the alternating, append-only operations stored by
 // the local controller. Job receipts can precede the first Park.
 func CompletedCycles(history []Operation) bool {
-	if len(history)%2 != 0 {
+	return ValidHistory(history, false)
+}
+
+// ValidHistory also checks an accepted Park that has not been resumed.
+func ValidHistory(history []Operation, parked bool) bool {
+	if (len(history)%2 == 1) != parked {
 		return false
 	}
 	seen := make(map[string]bool)
@@ -116,7 +124,7 @@ func sameObject(input, expected []byte) bool {
 			}
 		} else if want[0] == '"' {
 			var s string
-			if raw[0] != '"' || json.Unmarshal(raw, &s) != nil {
+			if raw[0] != '"' || !pairedSurrogates(raw) || json.Unmarshal(raw, &s) != nil {
 				return false
 			}
 			value, _ := json.Marshal(s)
@@ -131,6 +139,41 @@ func sameObject(input, expected []byte) bool {
 	return err == nil && end == json.Delim('}') && len(fields) == 0
 }
 
+// encoding/json substitutes U+FFFD for lone surrogate escapes. Reject
+// those spellings instead of routing them to an unrelated valid ID. The
+// decoder has already checked JSON syntax, including all escape lengths.
+func pairedSurrogates(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if raw[i] != 'u' {
+			continue
+		}
+		unit, _ := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		i += 4
+		if !utf16.IsSurrogate(rune(unit)) {
+			continue
+		}
+		if unit >= 0xdc00 || i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+			return false
+		}
+		low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+		if err != nil || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return true
+}
+
+// Logical IDs have the same limits as Gateway launch. They are opaque
+// inputs to the existing principal mapping, never backend names or paths.
+func logicalWorkspace(id string) bool {
+	return id != "" && utf8.ValidString(id) && !strings.ContainsRune(id, 0) && len(utf16.Encode([]rune(id))) <= 200
+}
+
 // GatewayRequest carries optional preconditions derived from the assigned
 // workspace. They can only narrow an existing enrollment. The controller and
 // older Gateways continue to reject both fields on their strict Request wire.
@@ -142,7 +185,7 @@ type GatewayRequest struct {
 
 func ParseGatewayRequest(r io.Reader, action string) (GatewayRequest, bool) {
 	var q GatewayRequest
-	if !decode(r, &q) || !q.valid(action) || (q.ExpectedProfile == "") != (q.ExpectedPrivileged == nil) {
+	if !decode(r, &q) || !logicalWorkspace(q.WorkspaceID) || !q.valid(action) || (q.ExpectedProfile == "") != (q.ExpectedPrivileged == nil) {
 		return GatewayRequest{}, false
 	}
 	return q, true
@@ -150,16 +193,13 @@ func ParseGatewayRequest(r io.Reader, action string) (GatewayRequest, bool) {
 
 func ParseRequest(r io.Reader, action string) (Request, bool) {
 	var q Request
-	if !decode(r, &q) || !q.valid(action) {
+	if !decode(r, &q) || !identifier.MatchString(q.WorkspaceID) || !q.valid(action) {
 		return Request{}, false
 	}
 	return q, true
 }
 
 func (q Request) valid(action string) bool {
-	if !identifier.MatchString(q.WorkspaceID) {
-		return false
-	}
 	switch action {
 	case "status":
 		return q.ExpectedRevision == "" && (q.OperationID == "" || identifier.MatchString(q.OperationID))

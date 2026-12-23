@@ -46,10 +46,13 @@ func (c *Controller) event(pod *leadership.WorkspacePod, reason, message, eventT
 	if len(units) > 1024 {
 		message = string(utf16.Decode(units[:1024]))
 	}
+	// Use the client that accepted this event, even if the controller's
+	// destination changes before the asynchronous delivery runs.
+	client, deployment := c.client, c.deployment
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := c.client.CreateEvent(ctx, pod, c.deployment, reason, message, eventType); err != nil {
+		if err := client.CreateEvent(ctx, pod, deployment, reason, message, eventType); err != nil {
 			c.logError(err)
 		}
 	}()

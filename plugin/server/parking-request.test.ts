@@ -112,7 +112,25 @@ test("manual parking sends one validated request after the final local check", a
   const unknown = { ...held, state: "unknown", holdReason: "operation_unknown" };
   body = JSON.stringify(unknown);
   assert.deepEqual(await parkingRequest(c, "status", query), unknown);
+  for (const workspaceId of ["repo/feature", "repo%2Ffeature", "café/🌱", "🌱".repeat(100)]) {
+    body = JSON.stringify({ ...parked, workspaceId });
+    assert.equal((await parkingRequest(c, "park", { ...change, workspaceId })).workspaceId, workspaceId);
+    assert.deepEqual(wire, { ...change, workspaceId });
+    assert.equal((await parkingRequest(c, "status", { ...query, workspaceId })).workspaceId, workspaceId);
+    assert.deepEqual(wire, { ...query, workspaceId });
+    body = JSON.stringify({ ...queued, workspaceId });
+    assert.equal((await parkingRequest(c, "requeue", { ...back, workspaceId })).workspaceId, workspaceId);
+    assert.deepEqual(wire, { ...back, workspaceId });
+    assert.deepEqual(sent.slice(-3), ["park", "status", "requeue"].map(action => "POST /v1/gateway/parking/" + action));
+  }
+  body = JSON.stringify({ ...parked, workspaceId: "repo/feature" });
+  await assert.rejects(parkingRequest(c, "status", { ...query, workspaceId: "repo%2Ffeature" }));
   const attempts = sent.length;
+  for (const workspaceId of ["", "\0", "\udc00", "x\ud800", "🌱".repeat(101)]) {
+    await assert.rejects(parkingRequest(c, "status", { workspaceId }));
+  }
+  await assert.rejects(parkingRequest(c, "status", { ...query, operationId: "repo/feature" }));
+  assert.equal(sent.length, attempts);
   statusCode = 503;
   headers["x-paseo-rollout-retry"] = "1";
   await assert.rejects(parkingRequest(c, "park", change));

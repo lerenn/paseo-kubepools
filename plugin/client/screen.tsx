@@ -483,11 +483,10 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                   const recovering = !!(label || parking?.parked || parking?.receipt && parking.receipt.state !== "held" ||
                     parking?.current?.state === "held" || row.parked || row.parking?.parked);
                   const protectedRow = recovering || !!row.availability || row.sandbox === "unknown";
-                  // Empty, fully linked inventory permits reviewing an ordinary
-                  // assignment only. Saving still requires checkRoutingChange.
+                  // A legacy parking refusal cannot rule out a retained session.
+                  // Saving a stopped assignment still requires checkRoutingChange.
                   const reviewRoute = !!chosen && !recovering && !row.checkout && (!row.setup || row.setup.state === "done") &&
-                    (row.sandbox === "absent" && !row.availability ||
-                     row.sandbox === "unknown" && row.inventoryClear && row.availability === "not_enrolled");
+                    row.sandbox === "absent" && !row.availability;
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;

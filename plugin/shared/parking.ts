@@ -1,12 +1,15 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const parkingId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/);
+// Workspace IDs are opaque launch identities. Count UTF-16 units, rejecting
+// isolated surrogate code units without normalizing or decoding the string.
+export const parkingWorkspaceId = z.string().refine(id => id.length > 0 && id.length <= 200 && !/[\0\uD800-\uDFFF]/u.test(id));
+const operationId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/);
 const revision = z.string().regex(/^[0-9a-f]{64}$/);
 
 export const parkingQuery = z.strictObject({
-  workspaceId: parkingId,
-  operationId: parkingId.optional(),
+  workspaceId: parkingWorkspaceId,
+  operationId: operationId.optional(),
 });
 export const parkingChange = parkingQuery.required().extend({ expectedRevision: revision });
 export type ParkingAction = "park" | "requeue";
@@ -14,11 +17,12 @@ export type ParkingQuery = z.infer<typeof parkingQuery>;
 export type ParkingChange = z.infer<typeof parkingChange>;
 
 const refusal = z.enum(["gateway_unavailable", "authority_unavailable", "operation_conflict", "revision_changed", "not_eligible"]);
+// Older Gateways can still return not_enrolled. It conveys no permission.
 const availabilityReason = z.enum(["not_enrolled", "no_route", "no_active_instance"]);
 export const parkingStatus = z.strictObject({
-  workspaceId: parkingId,
+  workspaceId: parkingWorkspaceId,
   revision: z.union([revision, z.literal("unavailable")]),
-  operationId: parkingId.optional(),
+  operationId: operationId.optional(),
   state: z.enum(["running", "parking", "parked", "queued", "restoring", "held", "unknown"]),
   canPark: z.boolean(),
   canRequeue: z.boolean(),

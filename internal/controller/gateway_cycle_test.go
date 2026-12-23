@@ -38,7 +38,7 @@ func TestManualGatewayCycle(t *testing.T) {
 			policy, err := gateway.NewPolicy(gateway.Config{
 				Backends:   map[string]gateway.BackendConfig{"basic": {URL: "https://standard.example.test"}, "workspace": {URL: server.URL, CAFile: &ca}},
 				Pools:      map[string]gateway.PoolConfig{"standard": {Backend: "basic", Pool: "standard", Privileged: &no}, "tools": {Backend: "workspace", Pool: "tools", Privileged: &no}},
-				Principals: map[string]gateway.PrincipalConfig{"client": {TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"tools"}, BackendPrincipals: map[string]string{"workspace": "worker"}, ManualParking: map[string]string{"demo": "tools"}}}})
+				Principals: map[string]gateway.PrincipalConfig{"client": {TokenSHA256: hex.EncodeToString(hash[:]), Pools: []string{"tools"}, BackendPrincipals: map[string]string{"workspace": "worker"}}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -52,7 +52,7 @@ func TestManualGatewayCycle(t *testing.T) {
 					r.Header.Set(parking.AvailabilityHeader, "1")
 				}
 				r.Header.Set("Content-Type", "application/json")
-				r.Header.Set("X-Paseo-Parking-Target", strings.TrimPrefix(gateway.WorkspacePath(gateway.WorkspaceKey("client", "ordinary"), "tools"), "/v1/sandboxes/"))
+				r.Header.Set("X-Paseo-Parking-Target", strings.TrimPrefix(gateway.WorkspacePath(gateway.WorkspaceKey("client", "spoofed"), "tools"), "/v1/sandboxes/"))
 				w := httptest.NewRecorder()
 				g.ServeHTTP(w, r)
 				if w.Code/100 != 2 {
@@ -60,7 +60,7 @@ func TestManualGatewayCycle(t *testing.T) {
 				}
 				return w
 			}
-			launch := map[string]any{"profile": "tools", "root": "/workspace/demo", "git": map[string]string{"layout": "none"}, "manualParking": true}
+			launch := map[string]any{"profile": "tools", "root": "/workspace/demo", "git": map[string]string{"layout": "none"}}
 			request("PUT", "sandboxes/demo", launch)
 			f.name = f.api.pod.Metadata.Name
 			call := func(action, id, rev string) parking.Result {
@@ -135,15 +135,17 @@ func TestManualGatewayCycle(t *testing.T) {
 			if _, after, err := f.c.parkingRecord(f.name); err != nil || after != seq || f.api.creates != 2 || f.api.deletes != 2 {
 				t.Fatal("observation changed workspace")
 			}
-			// A caller cannot enroll a second workspace with its own body or headers.
+			// A second assignment also gets proof, ignoring the spoofed target.
 			f.api.pending = false
 			w := request("PUT", "sandboxes/ordinary", launch)
 			var reply struct{ Start struct{ Cold string } }
 			if err = json.Unmarshal(w.Body.Bytes(), &reply); err != nil || reply.Start.Cold == "" {
 				t.Fatalf("ordinary warm selection skipped %s", w.Body)
 			}
-			if _, ok := f.c.fresh.Load(f.api.pod.Metadata.Name); ok {
-				t.Fatal("untrusted enrollment")
+			q = parking.Request{WorkspaceID: "ordinary"}
+			ordinary := request("POST", "parking/status", parking.GatewayRequest{Request: q, ExpectedProfile: "tools", ExpectedPrivileged: &no})
+			if got, ok := parking.ParseResult(ordinary.Body, "status", q); !ok || !got.CanPark {
+				t.Fatal("missing proof for ordinary assignment")
 			}
 		})
 	}

@@ -150,6 +150,11 @@ func (r coldLaunch) claims(ctx context.Context, c *Controller, m podManifest, in
 		if err != nil || claim == nil || claim.Metadata.Name != v.Claim || claim.Metadata.UID == "" || claim.Metadata.DeletionTimestamp != nil || !initial && (claim.Spec.VolumeName == "" || claim.Status.Phase != "Bound") || slices.ContainsFunc(claim.Metadata.Owners, func(o leadership.Owner) bool { return o.Kind == "Pod" }) {
 			return nil, errParkingUnavailable
 		}
+		for _, old := range pins {
+			if old.UID == claim.Metadata.UID || old.Volume != "" && old.Volume == claim.Spec.VolumeName {
+				return nil, errParkingUnavailable
+			}
+		}
 		pins[v.Claim] = claimPin{claim.Metadata.UID, claim.Spec.VolumeName}
 	}
 	if !initial && !maps.EqualFunc(r.Claims, pins, func(old, next claimPin) bool {
@@ -160,9 +165,30 @@ func (r coldLaunch) claims(ctx context.Context, c *Controller, m podManifest, in
 	return pins, nil
 }
 
+func temporaryNames(m podManifest, pod string) ([]string, error) {
+	spec, err := m.storage()
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, raw := range spec.Volumes {
+		v, err := classify(raw)
+		if err != nil {
+			return nil, err
+		}
+		if v.Kind == "ephemeral" {
+			names = append(names, pod+"-"+v.Name)
+		}
+	}
+	return names, nil
+}
+
 // The generic ephemeral controller deletes its claim asynchronously. A new
 // Pod with the same name must not race the old claim or adopt a replacement.
 func (r coldLaunch) temporaryGone(ctx context.Context, c *Controller) bool {
+	if !r.destinationFree(ctx, c) {
+		return false
+	}
 	for _, name := range r.Temporary {
 		if claim, err := c.client.GetVolumeClaim(ctx, name); err != nil || claim != nil {
 			return false

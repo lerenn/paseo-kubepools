@@ -37,7 +37,7 @@ type controllerPool struct {
 	protectedEnv                        []string
 	info, requiredMounts                any
 	idle                                time.Duration
-	docker, immediate                   bool
+	docker                              bool
 	warmCount                           int
 	dynamicWarm                         bool
 	settingsRevision, executionRevision string
@@ -48,6 +48,7 @@ type controllerPool struct {
 
 type podManifest struct {
 	object              any
+	selected            []mountMapping
 	name                string
 	labels, annotations map[string]string
 }
@@ -78,9 +79,7 @@ type Controller struct {
 	keys                 map[string]string
 	jobs                 jobClient
 	streams              workloadStreams
-	manual               bool
 	disableIdleEviction  bool
-	fresh                sync.Map
 	client               workspaceClient
 	store                *sessionstorage.Store
 	leader               streamLeader
@@ -145,7 +144,9 @@ func (c *Controller) SetMounts(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	if err := c.mounts.set(ctx, call, pool.optional, slices.Contains(c.principals[call.Principal].MountEditors, call.Pool)); err != nil {
+	if err := c.mounts.set(ctx, call, pool.optional, slices.Contains(c.principals[call.Principal].MountEditors, call.Pool), func(next []mountMapping) error {
+		return c.checkMountEdit(call, pool, next)
+	}); err != nil {
 		return nil, err
 	}
 	return c.Mounts(ctx, call)
@@ -260,7 +261,7 @@ func (c *Controller) retireDead(ctx context.Context, pod *leadership.WorkspacePo
 		c.reportFailure(pod, failure)
 		return failure, false, nil
 	}
-	err := c.client.DeleteWorkspace(ctx, pod, false)
+	err := c.client.DeleteWorkspace(ctx, pod, true)
 	if err == nil {
 		c.reportFailure(pod, failure)
 		c.reportPod(pod, "pod-failed", "deleted")
@@ -280,11 +281,9 @@ func (c *Controller) stale(pod *leadership.WorkspacePod, principal, workspace st
 	a := pod.Metadata.Annotations
 	reason := ""
 	switch {
-	case c.releaseRevision != "" && a[instanceRevisionAnnotation] != c.releaseRevision:
+	case a[instanceRevisionAnnotation] != c.releaseRevision:
 		reason = "SandboxUpdated"
-	case a[settingsAnnotation] != "" && a[settingsAnnotation] != pool.settingsRevision:
-		reason = "ProfileChanged"
-	case a[settingsAnnotation] == "" && a[executionRevisionAnnotation] != pool.executionRevision:
+	case !sameRevisions(a, c.releaseRevision, pool.executionRevision, pool.settingsRevision):
 		reason = "ProfileChanged"
 	}
 	if reason == "" {
@@ -293,100 +292,72 @@ func (c *Controller) stale(pod *leadership.WorkspacePod, principal, workspace st
 	return &replacementItem{Workspace: workspace, Principal: principal, PodName: pod.Metadata.Name, PodUID: pod.Metadata.UID, Reason: reason, Identity: podIdentity(pod)}
 }
 
-func (c *Controller) staysAttached(item replacementItem, pod *leadership.WorkspacePod) bool {
-	pool, _ := c.pool(item.Principal, pod.Metadata.Annotations[poolAnnotation])
-	return c.activityFor(item.Workspace).active > 0 && (item.Reason != "ProfileChanged" || !pool.immediate)
-}
-
-func (c *Controller) advanceReplacement(ctx context.Context, item replacementItem, started bool, begin func() error, launch bool) (replacementResult, error) {
-	if c.writers.busy(item.Workspace) || c.parked(item.Workspace) {
-		return replacementResult{retry: true}, nil
+// A replacement request contains a source UID and a reason, not the
+// intended target render. Never replay a delete from such a request.
+// Only settle a durable intent after positively identifying the retired
+// writer, its unchanged configuration and its unbound session.
+func (c *Controller) advanceReplacement(ctx context.Context, item replacementItem, started bool) (replacementResult, error) {
+	hold := replacementResult{retry: !started, pending: started}
+	if c.store == nil || c.writers.busy(item.Workspace) || c.parked(item.Workspace) {
+		return hold, nil
 	}
-	current, err := c.client.GetWorkspace(ctx, item.PodName)
+	_, current, err := c.resolveInstance(ctx, item.Principal, item.Workspace)
 	if err != nil {
-		return replacementResult{}, err
+		return hold, err
 	}
-	failure := &Failure{Reason: item.Reason}
-	if current == nil || current.Metadata.UID != item.PodUID || current.Metadata.DeletionTimestamp != nil {
-		if !started {
-			return replacementResult{}, nil
+	r, n, err := c.parkingRecord(item.Workspace)
+	if err != nil || !c.compatibleAssignment(item.Principal, item.Workspace, current, r.Launch, useWriter) {
+		return hold, err
+	}
+	if !started {
+		// A compatible writer needs no replacement. An absent writer
+		// without a matching launch receipt is still unverified.
+		if current == nil && (!r.Launch.pinned() || r.Launch.PodUID != item.PodUID || r.Launch.physical() != item.PodName) {
+			return hold, nil
 		}
-		c.crashes.replacing(item.Workspace, item.PodUID, *failure)
-		retired, err := handoffComplete(item, current, c.store.BoundPod)
-		if retired && err == nil {
-			controllerEvent(item.Identity, "replacement", "retired", "")
-		}
-		return replacementResult{failure: failure, retiring: true, pending: !retired}, err
-	}
-	if !c.writers.owns(current, item.Principal) {
-		return replacementResult{pending: started}, nil
-	}
-	stale := c.stale(current, item.Principal, item.Workspace)
-	if !started && (stale == nil || stale.Reason != item.Reason) {
 		return replacementResult{}, nil
 	}
-	pool, _ := c.pool(item.Principal, current.Metadata.Annotations[poolAnnotation])
-	immediate := launch && item.Reason == "ProfileChanged" && pool.immediate
-	if !immediate && c.activityFor(item.Workspace).active > 0 {
-		return replacementResult{failure: failure, retry: true, serving: !started && c.staysAttached(item, current)}, nil
+	if current != nil || n == 0 || !r.Launch.pinned() || r.Launch.physical() != item.PodName ||
+		r.Launch.PodUID != item.PodUID || !r.Launch.writerGone(ctx, c) ||
+		!c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
+		return hold, nil
 	}
-	if err := begin(); err != nil {
-		return replacementResult{}, err
+	retired, err := handoffComplete(item, current, c.store.BoundPod)
+	if err != nil || !retired {
+		return hold, err
 	}
-	reason := "controller-updated"
-	if item.Reason == "ProfileChanged" {
-		reason = "profile-changed"
+	oldPins := r.Launch.Claims
+	if !r.Launch.retained(ctx, c) || !r.Launch.unbound(c, item.PodName) || !c.live(ctx, item.Workspace) {
+		return hold, nil
 	}
-	c.transition(current, "replacement", "started", reason)
-	if err := c.client.DeleteWorkspace(ctx, current, false); err != nil {
-		if !errors.Is(err, leadership.ErrConflict) {
-			c.transition(current, "deletion", "failed", reason)
-			return replacementResult{}, err
-		}
-	} else {
-		c.reportPod(current, reason, "deleted")
+	if _, err := c.commitBindings(ctx, r, n, oldPins); err != nil {
+		return hold, err
 	}
-	c.crashes.replacing(item.Workspace, item.PodUID, *failure)
-	return replacementResult{failure: failure, retiring: true, pending: true}, nil
-}
-
-func (c *Controller) retireStale(ctx context.Context, pod *leadership.WorkspacePod, principal, workspace string, launch bool) (*replacementResult, error) {
-	if pod == nil || pod.Metadata.DeletionTimestamp != nil {
-		return nil, nil
-	}
-	item := c.stale(pod, principal, workspace)
-	if item == nil {
-		return nil, nil
-	}
-	c.replacements.enqueue(*item)
-	if c.staysAttached(*item, pod) {
-		return &replacementResult{serving: true}, nil
-	}
-	state, result, err := c.replacements.run(workspace, nil, func(item replacementItem, started bool, begin func() error) (replacementResult, error) {
-		return c.advanceReplacement(ctx, item, started, begin, launch)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if state != replacementProcessed {
-		result.pending = true
-	}
-	return &result, nil
+	c.crashes.replacing(item.Workspace, item.PodUID, Failure{Reason: item.Reason})
+	controllerEvent(item.Identity, "replacement", "retired", "")
+	return replacementResult{}, nil
 }
 
 func (c *Controller) drainReplacements(ctx context.Context) error {
+	// Visit each held in-memory request at most once per pass. A durable
+	// intent retains its existing priority over the entire queue.
+	held := make(map[string]bool)
 	for {
 		state, result, err := c.replacements.run("", func(item replacementItem) bool {
-			return !c.writers.busy(item.Workspace) && c.activityFor(item.Workspace).active == 0
-		}, func(item replacementItem, started bool, begin func() error) (replacementResult, error) {
+			return !held[item.Workspace] && !c.writers.busy(item.Workspace) && c.activityFor(item.Workspace).active == 0
+		}, func(item replacementItem, started bool, _ func() error) (replacementResult, error) {
 			release, err := c.locks.acquire(ctx, item.Workspace)
 			if err != nil {
 				return replacementResult{}, err
 			}
 			defer release()
-			return c.advanceReplacement(ctx, item, started, begin, false)
+			result, err := c.advanceReplacement(ctx, item, started)
+			if result.retry {
+				held[item.Workspace] = true
+			}
+			return result, err
 		})
-		if err != nil || state != replacementProcessed || result.pending || result.retry {
+		if err != nil || state != replacementProcessed || result.pending {
 			return err
 		}
 	}
@@ -407,21 +378,17 @@ func (c *Controller) Status(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	if pod != nil {
-		failure, replaced, err := c.retireDead(ctx, pod, name)
+		_, replaced, err := c.retireDead(ctx, pod, name)
 		if err != nil {
 			return nil, err
-		}
-		if failure == nil {
-			replacement, err := c.retireStale(ctx, pod, call.Principal, name, false)
-			if err != nil {
-				return nil, err
-			}
-			replaced = replacement != nil && replacement.retiring
 		}
 		if replaced {
 			pod, err = c.client.GetWorkspace(ctx, pod.Metadata.Name)
 			if err != nil {
 				return nil, err
+			}
+			if pod != nil && !c.compatibleRunning(call.Principal, name, pod) {
+				return nil, incompatibleAssignment()
 			}
 		}
 	}
@@ -445,7 +412,10 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	if pod != nil {
-		if err := c.client.DeleteWorkspace(ctx, pod, false); err != nil {
+		if err := c.recordReady(ctx, name, pod); err != nil {
+			return nil, err
+		}
+		if err := c.client.DeleteWorkspace(ctx, pod, true); err != nil {
 			c.transition(pod, "deletion", "failed", "deleted-by-request")
 			return nil, err
 		}
@@ -491,11 +461,15 @@ func (c *Controller) matches(pod *leadership.WorkspacePod, principal string, des
 }
 
 func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (*leadership.WorkspacePod, error) {
+	return c.createInSlot(ctx, manifest, c.stampLaunch(ctx, manifest))
+}
+
+func (c *Controller) createInSlot(ctx context.Context, manifest podManifest, object any) (*leadership.WorkspacePod, error) {
 	defer c.store.Created(manifest.name)
 	if err := c.store.PrepareSlot(manifest.name); err != nil {
 		return nil, err
 	}
-	created, err := c.client.CreateWorkspace(ctx, manifest.object)
+	created, err := c.client.CreateWorkspace(ctx, object)
 	var rejected *leadership.APIError
 	if errors.As(err, &rejected) && slices.Contains([]int{400, 403, 422}, rejected.Status) {
 		if cleanupErr := c.store.Retire(manifest.name, ""); cleanupErr != nil {
@@ -528,7 +502,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	name, pod, err := c.find(ctx, call.Principal, name)
+	name, pod, err := c.findAssignment(ctx, call.Principal, name, recoverLaunch)
 	if err != nil {
 		return nil, err
 	}
@@ -556,42 +530,43 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 	if pod != nil && pod.Metadata.DeletionTimestamp != nil {
 		return map[string]any{"sandbox": podStatus(pod)}, nil
 	}
-	if pod != nil && c.matches(pod, call.Principal, desired) {
-		replacement, err := c.retireStale(ctx, pod, call.Principal, name, true)
-		if err != nil {
-			return nil, err
-		}
-		if replacement != nil && replacement.retiring {
-			c.crashes.told(name)
-			status := podStatus(pod)
-			status.Deleting = true
-			return map[string]any{"sandbox": status, "start": map[string]any{"replaced": replacement.failure}}, nil
-		}
-		if replacement != nil && !replacement.serving {
-			status := podStatus(pod)
-			status.Ready = false
-			return map[string]any{"sandbox": status, "pending": "replacement"}, nil
-		}
+	// Freeze one pool selection across both provisioning paths, binding
+	// and the launch receipt. Workspace then pool is also the Park lock order.
+	unlockPool, err := c.poolLocks.acquire(ctx, executionKey(call.Principal, call.Pool))
+	if err != nil {
+		return nil, err
 	}
-	coldCreated := false
+	defer unlockPool()
+	record, n, err := c.parkingRecord(name)
+	if err != nil || n != 0 && record.Launch.Pool != call.Pool {
+		return nil, incompatibleAssignment()
+	}
+	prior := &record.Launch
+	oldPins := prior.Claims
+	persist := func() error {
+		next, err := c.commitBindings(ctx, record, n, oldPins)
+		if err == nil {
+			n, oldPins = next, prior.Claims
+		}
+		return err
+	}
 	start := map[string]any{}
 	if pod == nil {
-		held, err := c.replacements.handoffFor(name)
-		if err != nil {
-			return nil, err
-		}
-		if held != nil {
-			return map[string]any{"sandbox": nil, "pending": "replacement"}, nil
-		}
 		if err := c.store.RequireUnbound(name); err != nil {
 			return nil, err
 		}
 		identity := call.Identity
 		identity.Sandbox = name
-		if pool.warmCount > 0 && !(c.manual && call.enrolled) {
+		if pool.warmCount > 0 {
 			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
-			pod, cold, outcome, err = c.warm.claim(ctx, call, pool, name, desired, credential)
+			beforeClaim := func(p leadership.WorkspacePod) error {
+				if err := c.checkStandby(ctx, call, prior, p); err != nil {
+					return err
+				}
+				return persist()
+			}
+			pod, cold, outcome, err = c.warm.claimLocked(ctx, call, pool, name, desired, credential, beforeClaim)
 			if err != nil {
 				return nil, err
 			}
@@ -618,9 +593,19 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			}
 		}
 		maps.Copy(desired.annotations, launchAnnotations(call.Identity))
-		pod, err = c.createWithSlot(ctx, desired)
+		if prior.pinned() {
+			pins, e := (coldLaunch{}).claims(ctx, c, desired, true)
+			if e != nil || !prior.retained(ctx, c) || !prior.accepts(pool, pins) || !prior.unbound(c, name) || !c.live(ctx, name) {
+				return nil, incompatibleAssignment()
+			}
+			if err := persist(); err != nil {
+				return nil, err
+			}
+			pod, err = c.createInSlot(ctx, desired, stampedPod(desired, stamp(desired, pins)))
+		} else {
+			pod, err = c.createWithSlot(ctx, desired)
+		}
 		if err == nil && pod != nil {
-			coldCreated = true
 			c.transition(pod, "provision", "cold-created", "")
 		}
 		if errors.Is(err, leadership.ErrConflict) {
@@ -640,12 +625,34 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 	if !c.matches(pod, call.Principal, desired) {
 		return nil, &Refusal{Status: 409, Message: "Remove the existing workspace before changing its pool or workspace paths."}
 	}
+	// A claim recovery or CREATE conflict can return a different Pod from
+	// the one resolved before provisioning. Check it before binding storage.
+	if !c.checkRunning(call.Principal, name, pod, recoverLaunch) {
+		return nil, incompatibleAssignment()
+	}
 	if pod.Metadata.DeletionTimestamp == nil {
-		if err := c.store.Activate(pod.Metadata.Name, name, pool.mappings); err != nil {
+		if prior.pinned() {
+			if pod.Metadata.UID != prior.PodUID {
+				if _, err := c.successor(ctx, call, pod, prior); err != nil {
+					return nil, err
+				}
+				// Provisioning must already have committed any first binding.
+				// The UID-only stamp cannot recover a missing volume from a
+				// prior interrupted attempt. Do not guess from today's PVC.
+				if !maps.Equal(oldPins, prior.Claims) {
+					return nil, incompatibleAssignment()
+				}
+			}
+			if err := c.store.ActivateRetained(name, pod.Metadata.Name, prior.Session, pod.Metadata.UID != prior.PodUID); err != nil {
+				return nil, incompatibleAssignment()
+			}
+		} else if err := c.store.Activate(pod.Metadata.Name, name, pool.mappings); err != nil {
 			return nil, err
 		}
-		if c.manual && call.enrolled && coldCreated {
-			c.freshLaunch(ctx, call, pod)
+		if call.parkingTarget {
+			if err := c.pinLaunch(ctx, call, pod, record, n); err != nil {
+				return nil, err
+			}
 		}
 		if failure := c.crashes.replaced(name); failure != nil {
 			start["replaced"] = failure
@@ -725,16 +732,15 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 	if expected := r.Header.Values("X-Paseo-Sandbox-Privileged"); len(expected) > 0 && (len(expected) != 1 || expected[0] != fmt.Sprint(pool.docker)) {
 		return &Refusal{Status: 409, Message: "Pool privilege changed. Reopen the session in Paseo."}
 	}
-	if stale := c.stale(pod, call.Principal, name); stale != nil {
-		held, err := c.replacements.handoffFor(name)
-		if err != nil {
-			return err
-		}
-		if held != nil || !c.staysAttached(*stale, pod) {
-			return &Refusal{Status: 409, Message: "Pool settings or release changed. Launch again to refresh the workspace."}
-		}
+	record, _, err := c.parkingRecord(name)
+	if err != nil {
+		return incompatibleAssignment()
 	}
-	if err := c.store.Activate(pod.Metadata.Name, name, pool.mappings); err != nil {
+	if record.Launch.pinned() {
+		if err := c.store.ActivateRetained(name, pod.Metadata.Name, record.Launch.Session, false); err != nil {
+			return incompatibleAssignment()
+		}
+	} else if err := c.store.Activate(pod.Metadata.Name, name, pool.mappings); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

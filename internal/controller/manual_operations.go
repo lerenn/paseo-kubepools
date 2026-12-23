@@ -40,12 +40,10 @@ func (c *Controller) retiredSession(ctx context.Context, principal, pool, name s
 			!parking.CompletedCycles(r.History) {
 			return false
 		}
-		for _, job := range r.Jobs {
-			if job.Pod != name || job.ParentUID != r.Launch.PodUID || job.Name == "" || job.UID == "" || job.Label == "" {
-				return false
-			}
+		if !r.validJobGroup() {
+			return false
 		}
-		if !c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
+		if !r.Launch.writerGone(ctx, c) || !c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
 			return false
 		}
 	}
@@ -66,7 +64,7 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 	c := l.c
 	var v parkingView
 	resolved, pod, err := c.resolveInstance(ctx, principal, name)
-	if err != nil || resolved != name || pod != nil && pod.Metadata.Name != name {
+	if err != nil || resolved != name {
 		return v, errParkingUnavailable
 	}
 	r, n, err := c.parkingRecord(name)
@@ -83,11 +81,15 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			return v, errParkingUnavailable
 		}
 		v.Operation = &r.History[index]
-		if index < latest {
+		// Current operations still require the live writer. Only a
+		// superseded operation can use a persisted historical receipt.
+		if index < latest || index < r.Prior {
 			if v.Operation.Action == "park" {
 				v.State = "parked"
-			} else {
+			} else if r.confirmed(id) {
 				v.State = "running"
+			} else {
+				return v, errParkingUnavailable
 			}
 			return v, nil
 		}
@@ -100,7 +102,7 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			return v, nil
 		}
 		v.HoldReason = "retirement_unconfirmed"
-		if pod != nil || !c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
+		if pod != nil || !r.Launch.writerGone(ctx, c) || !c.jobsGone(ctx, r.Jobs) || !r.Launch.temporaryGone(ctx, c) {
 			return v, nil
 		}
 		inode, err := c.store.SessionInode(name, "")
@@ -113,14 +115,22 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		if pod == nil || !c.writers.owns(pod, principal) {
 			return v, errParkingUnavailable
 		}
+		if r.Launch.pinned() && pod.Metadata.UID != r.Launch.PodUID {
+			// A targetless PUT can finish the move without a new receipt.
+			// Never describe an unbound candidate as running.
+			inode, err := c.store.SessionInode(name, pod.Metadata.Name)
+			if err != nil || inode != r.Launch.Session {
+				return v, errParkingUnavailable
+			}
+		}
 		v.Pool = pod.Metadata.Annotations[poolAnnotation]
 		v.State = "running"
 		v.Revision = revision([]any{v.Revision, pod.Metadata.UID, pod.Metadata.ResourceVersion})
-		if id != "" && r.Launch.PodUID != pod.Metadata.UID {
+		if id != "" && !r.Launch.owner(c, pod) {
 			return v, errParkingUnavailable
 		}
 		if pod.Status.Phase != "Running" || !podStatus(pod).Ready || pod.Metadata.DeletionTimestamp != nil {
-			if latest < 0 || r.Launch.PodUID != pod.Metadata.UID {
+			if latest < r.Prior || r.Launch.PodUID != pod.Metadata.UID {
 				return v, errParkingUnavailable
 			}
 			v.State = "restoring"
@@ -131,18 +141,16 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 			return v, nil
 		}
 		v.HoldReason = "activity_unverified"
-		known, ok := c.fresh.Load(name)
-		if !ok || c.stale(pod, principal, name) != nil {
+		if !r.Launch.pinned() || c.stale(pod, principal, name) != nil {
 			return v, nil
 		}
 		if !r.reconcileJobs(ctx, c, pod) {
 			return v, nil
 		}
-		r.Launch = known.(coldLaunch)
 		if !r.Launch.matches(c, pod) || r.Launch.Principal != principal || r.Launch.Pool != v.Pool {
 			return v, nil
 		}
-		inode, err := c.store.SessionInode(name, name)
+		inode, err := c.store.SessionInode(name, r.Launch.physical())
 		if err != nil || inode != r.Launch.Session {
 			return v, nil
 		}
@@ -155,16 +163,21 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 		return v, nil
 	}
 	desired, _, err := r.Launch.render(c, pool)
-	if err != nil || pod != nil && !r.Launch.layout(c, pod, desired) {
+	if err != nil || r.Launch.verifyStorage(desired) != nil ||
+		pod != nil && (!r.Launch.writerLayout(c, pod, pool, desired) || !r.Launch.temporaryReadable(ctx, c)) {
 		return v, nil
 	}
 	pins, err := r.Launch.claims(ctx, c, desired, false)
 	if err != nil || !c.live(ctx, name) {
 		return v, nil
 	}
+	if v.State == "running" {
+		// In particular bind the first observed volume of a delayed-binding PVC.
+		v.Revision = revision([]any{v.Revision, pins})
+	}
 	r.Launch.Claims = pins
 	if v.State == "running" && len(r.Jobs) > 0 {
-		if _, err := c.ownedJobs(ctx, name, r.Launch.PodUID, r.Jobs); err != nil {
+		if _, err := c.ownedJobs(ctx, r.Launch.physical(), r.Launch.PodUID, r.Jobs); err != nil {
 			return v, nil
 		}
 	}
@@ -182,11 +195,28 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 		return err
 	}
 	defer unlock()
+	// Launch and warm claim acquire these locks in the same order. Freeze
+	// optional mount selection across the final render, intent and API calls.
+	current, n, err := c.parkingRecord(name)
+	if err != nil || n == 0 || current.Launch.Principal != principal {
+		return errParkingUnavailable
+	}
+	release, err := c.poolLocks.acquire(ctx, executionKey(principal, current.Launch.Pool))
+	if err != nil {
+		return err
+	}
+	defer release()
 	v, err := l.observe(ctx, principal, name, "")
 	if err != nil || !v.Matches(principal, name, "") || v.Revision != op.ExpectedRevision || op.ID == "" || slices.ContainsFunc(v.record.History, func(old parking.Operation) bool { return old.ID == op.ID }) {
 		return errParkingUnavailable
 	}
+	if op.Action == "park" && v.CanPark {
+		v.record.observeReady(c, v.pod)
+	}
 	v.record.History = append(v.record.History, op)
+	if !parking.ValidHistory(v.record.History, op.Action == "park") {
+		return errParkingUnavailable
+	}
 	commit := func(state string) error {
 		v.record.State = state
 		if !c.live(ctx, name) {
@@ -203,15 +233,24 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 		if _, err = v.record.Launch.claims(ctx, c, v.manifest, false); err != nil {
 			return err
 		}
+		if !v.sameWriter(ctx, c) {
+			return errParkingUnavailable
+		}
+		// Keep the exact legacy cold Park representation. The stamp is a
+		// running-writer check, outside the canonical cold restore shape.
+		stamp := v.record.Launch.Stamp
+		if v.record.Launch.Warm == nil {
+			v.record.Launch.Stamp = ""
+		}
 		if err := commit("parking"); err != nil {
 			return err
 		}
-		c.fresh.Delete(name)
+		v.record.Launch.Stamp = stamp
 		uid := v.pod.Metadata.UID
 		if err := c.streams.stop(ctx, uid); err != nil {
 			return err
 		}
-		jobs, err := c.ownedJobs(ctx, name, uid, v.record.Jobs)
+		jobs, err := c.ownedJobs(ctx, v.pod.Metadata.Name, uid, v.record.Jobs)
 		if err != nil {
 			return err
 		}
@@ -226,7 +265,7 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 		if _, err = v.record.Launch.claims(ctx, c, v.manifest, false); err != nil {
 			return err
 		}
-		if !c.live(ctx, name) {
+		if !v.sameWriter(ctx, c) {
 			return errParkingUnavailable
 		}
 		// Normal graceful termination, conditional on both UID and resourceVersion.
@@ -237,6 +276,20 @@ func (l localParking) Apply(ctx context.Context, principal, name string, op park
 	default:
 		return errParkingUnavailable
 	}
+}
+
+// Read both forms of ownership again. A lost assignment or a second
+// physical writer must not be hidden by a successful name-only GET.
+func (v *parkingView) sameWriter(ctx context.Context, c *Controller) bool {
+	r := v.record.Launch
+	_, p, err := c.resolveInstance(ctx, r.Principal, r.Sandbox)
+	pool, ok := c.pool(r.Principal, r.Pool)
+	if err != nil || !ok || !r.writerLayout(c, p, pool, v.manifest) || p.Metadata.ResourceVersion != v.pod.Metadata.ResourceVersion ||
+		p.Status.Phase != "Running" || !podStatus(p).Ready || !r.temporaryReadable(ctx, c) {
+		return false
+	}
+	inode, err := c.store.SessionInode(r.Sandbox, r.physical())
+	return err == nil && inode == r.Session && c.live(ctx, r.Sandbox)
 }
 
 // A rejected or ambiguous create holds the journal at restoring. Never clean
@@ -256,7 +309,7 @@ func (l localParking) restore(ctx context.Context, v *parkingView, commit func(s
 	if inode, err := c.store.SessionInode(name, ""); err != nil || inode != r.Session {
 		return errParkingUnavailable
 	}
-	if current, err := c.client.GetWorkspace(ctx, name); err != nil || current != nil {
+	if _, current, err := c.resolveInstance(ctx, r.Principal, name); err != nil || current != nil || !r.writerGone(ctx, c) {
 		return errParkingUnavailable
 	}
 	if _, err := r.claims(ctx, c, v.manifest, false); err != nil {
@@ -265,28 +318,36 @@ func (l localParking) restore(ctx context.Context, v *parkingView, commit func(s
 	if !r.temporaryGone(ctx, c) || !c.jobsGone(ctx, v.record.Jobs) || !c.live(ctx, name) {
 		return errParkingUnavailable
 	}
-	created, err := c.client.CreateWorkspace(ctx, desired.object)
-	if err != nil || created == nil || created.Metadata.UID == r.PodUID {
+	digest := stamp(desired, r.Claims)
+	created, err := c.client.CreateWorkspace(ctx, stampedPod(desired, digest))
+	if err != nil || created == nil || created.Metadata.UID == r.PodUID || !c.live(ctx, name) {
 		return errParkingUnavailable
 	}
-	r.PodUID = created.Metadata.UID
+	r.PodUID, r.Stamp, r.Warm = created.Metadata.UID, digest, nil
+	r.Temporary, err = temporaryNames(desired, name)
+	if err != nil {
+		return err
+	}
 	v.record.Jobs = nil
-	if !r.layout(c, created, v.manifest) {
+	pool, ok := c.pool(r.Principal, r.Pool)
+	if !ok || !r.writerLayout(c, created, pool, desired) {
 		return errParkingUnavailable
 	}
 	if _, err := r.claims(ctx, c, v.manifest, false); err != nil {
 		return err
 	}
-	if !c.live(ctx, name) {
+	_, current, err := c.resolveInstance(ctx, r.Principal, name)
+	if err != nil || !r.writerLayout(c, current, pool, desired) || !c.live(ctx, name) {
 		return errParkingUnavailable
 	}
 	if err := c.store.RestoreSlot(name, r.Session); err != nil {
 		return err
 	}
+	v.record.State = "running"
+	v.record.observeReady(c, current)
 	if err := commit("running"); err != nil {
 		return err
 	}
-	c.fresh.Store(name, *r)
 	c.touch(name, 0)
 	return nil
 }

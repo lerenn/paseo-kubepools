@@ -52,7 +52,7 @@ func loadPools(raw map[string]json.RawMessage, owner leadership.Metadata, releas
 		}
 		pools[name] = controllerPool{
 			info: pool.Info(name), requiredMounts: required,
-			idle: idle, docker: pool.Privileged(), warmCount: warmCount, dynamicWarm: pool.WarmPoolSizing != nil, immediate: pool.PoolChange == "immediate",
+			idle: idle, docker: pool.Privileged(), warmCount: warmCount, dynamicWarm: pool.WarmPoolSizing != nil,
 			settingsRevision: settingsRevision, executionRevision: executionRevision, mappings: storage.Mappings(), optional: approvedMounts(optional),
 			build: func(podName, principal string, request map[string]json.RawMessage, optional []mountMapping) (podManifest, error) {
 				selected := make([]podspec.Mount, 0, len(optional))

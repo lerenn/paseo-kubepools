@@ -226,7 +226,7 @@ if (generated) {
   assert.equal(rendered.stdout.match(dockerGuard)?.length, 2);
   assert.equal(rendered.stdout.match(sessionGuard)?.length, 2);
   assert.ok(rendered.stdout.includes(`request.userInfo.username == "${replicasetController}"`));
-  assert.doesNotMatch(rendered.stdout, /"admission":/);
+  assert.doesNotMatch(rendered.stdout, /"admission":|MANUAL_PARKING|manualParking/);
 
   const username = "system:kube-controller-manager";
   const override = helm({ ...pool, admission: { enabled: true, replicaSetControllerUsername: username } });
@@ -366,6 +366,12 @@ dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
 dryRun(pod());
 dryRun(pod(gitPath));
+const launchKey = "paseo.dev/parking-launch";
+for (const digest of ["a".repeat(64), "", "A".repeat(64), "a".repeat(63), "g".repeat(64)]) {
+  const candidate = pod(gitPath);
+  candidate.metadata.annotations[launchKey] = digest;
+  dryRun(candidate, { denied: digest === "a".repeat(64) ? undefined : /parking launch digest/ });
+}
 // The source checkout holding .git is mounted read-only in main, exactly.
 const sourceMount = (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "repository" && m.readOnly);
 assert.equal(sourceMount(pod(gitPath)).mountPath, gitPath.slice(0, -5));
@@ -511,6 +517,8 @@ install(["-n", guest, "create", "service", "clusterip", controller, "--clusterip
 warmPod.metadata.ownerReferences[0].uid = JSON.parse(kubectl(["-n", guest, "get", "service", controller, "-o", "json"])).metadata.uid;
 Object.assign(warmPod.metadata.labels, { "paseo.dev/pool": poolName, "paseo.dev/reservation": "a".repeat(32) });
 warmPod.metadata.annotations["paseo.dev/pool-revision"] = "b".repeat(64);
+// Exercise immutability both with and without evidence on the standby.
+if (generated) warmPod.metadata.annotations[launchKey] = "c".repeat(64);
 kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(warmPod) });
 const updateDenial = /may only gain its workspace assignment once/;
 function patchWarm(patch, { user = identity, denied, dryRun = true } = {}) {
@@ -519,6 +527,11 @@ function patchWarm(patch, { user = identity, denied, dryRun = true } = {}) {
 }
 const assign = (value) => ({ metadata: { labels: { "paseo.dev/assignment": value } } });
 patchWarm(assign("workspace-" + "2".repeat(32)));
+for (const digest of generated ? ["d".repeat(64), null] : ["d".repeat(64)]) {
+  const changed = assign("workspace-" + "2".repeat(32));
+  changed.metadata.annotations = { [launchKey]: digest };
+  patchWarm(changed, { denied: updateDenial });
+}
 patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm(assign("sbx-" + "A".repeat(32)), { denied: updateDenial });
 patchWarm(assign("workspace-" + "a".repeat(31)), { denied: updateDenial });
@@ -793,6 +806,9 @@ if (generated) {
   dryRun(stamped, { user: replicasetController });
   // Both active policies independently deny these Pod shapes. Kubernetes can report either one first.
   const overlappingDenial = /The Docker guest admits only|Only Paseo workspace pods, the Paseo controller/;
+  const obsolete = structuredClone(storedController);
+  obsolete.spec.containers[0].env.push({ name: "MANUAL_PARKING", value: "local" });
+  dryRun(obsolete, { user: replicasetController, denied: overlappingDenial });
   const wrongRevision = structuredClone(stamped);
   wrongRevision.spec.containers[0].env.at(-1).value = "not-a-chart-revision";
   dryRun(wrongRevision, { user: replicasetController, denied: overlappingDenial });

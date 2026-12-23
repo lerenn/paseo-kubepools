@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { parkingChange } from "./parking.js";
+import { parkingChange, parkingWorkspaceId } from "./parking.js";
 import { connectionSchema, poolId, settingsSchema } from "./settings.js";
 
 export const checkStatus = z.enum(["ok", "fail", "unknown"]);
@@ -99,7 +99,7 @@ export const instanceState = z.enum(["running", "starting", "stopping", "stuck",
 export type InstanceState = z.infer<typeof instanceState>;
 export const checkoutState = z.enum(["moving", "failed"]);
 // Observations carry neither operation IDs nor permission to act. Empty
-// inventory describes visibility, not assignment, retirement or enrollment.
+// inventory describes visibility, not assignment, retirement or authority to park.
 export const parkingObservation = z.enum(["not_enrolled", "no_route", "no_active_instance", "authority_unavailable",
   "gateway_unavailable", "conflict", "transport", "parking", "queued", "restoring"]);
 export type ParkingObservation = z.infer<typeof parkingObservation>;
@@ -121,7 +121,7 @@ export const workspaceLaunchStatus = defineRpc({
 });
 // A badge never needs an operation receipt, revision or permission to act.
 export const badgeAssignment = z.object({
-  workspaceId: z.string().min(1).max(200),
+  workspaceId: parkingWorkspaceId,
   pool: poolId,
   privileged: z.boolean().optional(),
 });

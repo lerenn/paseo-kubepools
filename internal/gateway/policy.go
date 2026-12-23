@@ -43,6 +43,7 @@ type PoolConfig struct {
 }
 
 type PrincipalConfig struct {
+	// Accepted only for upgrades. Validated, then discarded before serving.
 	ManualParking     map[string]string `json:"manualParking,omitempty"`
 	TokenSHA256       string            `json:"tokenSha256"`
 	Pools             []string          `json:"pools"`
@@ -58,7 +59,6 @@ type Route struct {
 }
 
 type Principal struct {
-	parking map[string]Route
 	Name    string
 	hash    []byte
 	routes  map[string]Route
@@ -146,14 +146,9 @@ func NewPolicy(cfg Config) (*Policy, error) {
 		if len(principal.routes) == 0 {
 			return nil, fmt.Errorf("principal %q needs at least one approved pool", name)
 		}
-		if len(config.ManualParking) > 0 {
-			principal.parking = make(map[string]Route)
-			for workspace, alias := range config.ManualParking {
-				route, ok := principal.Route(alias)
-				if !ok || !parkingWorkspace.MatchString(workspace) {
-					return nil, fmt.Errorf("manual parking requires a valid workspace and a granted pool")
-				}
-				principal.parking[workspace] = route
+		for workspace, alias := range config.ManualParking {
+			if _, ok := principal.Route(alias); !ok || !parkingWorkspace.MatchString(workspace) {
+				return nil, fmt.Errorf("obsolete manualParking entry is invalid or references an ungranted pool. Remove manualParking")
 			}
 		}
 		policy.principals = append(policy.principals, principal)

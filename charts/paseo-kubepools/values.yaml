@@ -65,11 +65,17 @@ controller:
   requireOwner: false
   # Keep assigned workspaces through idle periods without changing the pool revision.
   disableIdleEviction: false
+  # For a compatible controller upgrade, retain all three exact values for this
+  # backend (controllers.<id>.workspaceRelease in shared installation values).
+  # Omit for fresh installs. Hold upgrades with a tag-only or unknown old relay.
+  # workspaceRelease:
+  #   appVersion: "<original chart AppVersion>"
+  #   image: "<original resolved release image used for the Pod revision>"
+  #   relayImage: "<effective relay repository>@sha256:<original digest>"
   serviceName: ""
   deploymentName: ""
-  # Local parking is opt-in. Enroll individual IDs separately at the Gateway.
-  manualParking:
-    enabled: false
+  # Every backend supports manual Park and Resume through its authenticated Gateway.
+  # The controller reads the identity of configured PVCs by name. It never parks on a timer.
   # Normal upgrades require RWX or colocated RWO session storage.
   # Recreate with Lease leadership is reserved for the one-time maintenance bootstrap.
   rollingUpdate:

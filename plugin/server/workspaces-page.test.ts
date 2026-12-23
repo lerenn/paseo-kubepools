@@ -99,10 +99,10 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
   assert.match(display(), /In PR Paseo Playbooks PR #432/);
   assert.doesNotMatch(display(), /github\.com\/lerenn\/pa/);
   assert.match(display(), /Stopped workspace.*No running workspace.*Change pool for Stopped workspace/);
-  assert.match(display(), /Ordinary.*No visible Pods.*Parking is not enabled.*Change pool for Ordinary.*Use local execution for Ordinary/);
+  assert.match(display(), /Ordinary.*No visible Pods.*older parking policy.*finish the upgrade/);
   assert.match(display(), /Fresh.*No active route.*Parking is unavailable until you launch/);
   assert.match(display(), /Retained.*No active Pod.*retained session/);
-  assert.doesNotMatch(display(), /(?:Change pool|Use local execution|Forward ports|Stop workspace) for (?:Held|Retained|Fresh)/);
+  assert.doesNotMatch(display(), /(?:Change pool|Use local execution|Forward ports|Stop workspace) for (?:Ordinary|Held|Retained|Fresh)/);
   assert.match(display(), /Stop workspace for Pending workspace/);
   assert.match(display(), /Stuck stopping, ask an administrator/);
   assert.doesNotMatch(display(), /PPM daemon|Enable workspace|Stop workspace for Stuck workspace/);

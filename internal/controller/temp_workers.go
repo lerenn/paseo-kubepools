@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
+	"github.com/lerenn/paseo-kubepools/internal/workspaceid"
 )
 
 type jobClient interface {
@@ -45,7 +46,7 @@ func (c *Controller) recorded(key string, pin jobPin) bool {
 
 func (c *Controller) record(ctx context.Context, key string, seq int, r parkingRecord) error {
 	data, err := json.Marshal(r)
-	if err != nil || ctx.Err() != nil || !c.leader.Accepting() || c.writers.busy(key) {
+	if err != nil || !r.validReceipts() || ctx.Err() != nil || !c.leader.Accepting() || c.writers.busy(key) {
 		return errParkingUnavailable
 	}
 	return c.store.AppendParking(key, seq, data)
@@ -98,24 +99,39 @@ func (a *workloadAPI) create(ctx context.Context, p *leadership.WorkspacePod, t 
 	return pin, c.record(context.WithoutCancel(ctx), key, seq+1, r)
 }
 
-// A cold launch after an ordinary Stop or idle expiry can reuse a Pod
-// name. Under the workspace lock, reconcile only the previous incarnation.
-// Lookup operates on a copy. The next admitted mutation journals the result
-// together with its own intent, leaving prior operation receipts untouched.
+// An older writer's confirmed pins can survive a launch if cleanup
+// finished later. A mixed or unresolved set is never evidence of absence.
+func (r parkingRecord) validJobGroup() bool {
+	if len(r.Jobs) == 0 {
+		return true
+	}
+	parent, physical := r.Jobs[0].ParentUID, r.Jobs[0].Pod
+	if parent == "" || !workspaceid.Valid(physical) || r.Launch.pinned() && parent == r.Launch.PodUID && physical != r.Launch.physical() {
+		return false
+	}
+	for _, pin := range r.Jobs {
+		if pin.Pod != physical || pin.ParentUID != parent || pin.UID == "" || pin.Name == "" || pin.Label == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// After Stop or idle expiry a workspace can switch physical Pods. Under
+// the workspace lock, reconcile only the previous incarnation. Lookup
+// operates on a copy. Writes carry forward any uncertain submission.
 func (r *parkingRecord) reconcileJobs(ctx context.Context, c *Controller, p *leadership.WorkspacePod) bool {
 	if len(r.Jobs) == 0 {
 		return true
 	}
-	parent := r.Jobs[0].ParentUID
-	for _, pin := range r.Jobs {
-		if parent == "" || pin.Pod != p.Metadata.Name || pin.ParentUID != parent || pin.UID == "" || pin.Name == "" || pin.Label == "" {
-			return false
-		}
+	if !r.validJobGroup() {
+		return false
 	}
+	parent, physical := r.Jobs[0].ParentUID, r.Jobs[0].Pod
 	if parent == p.Metadata.UID {
-		return true
+		return physical == p.Metadata.Name
 	}
-	if p.Metadata.Name != r.Launch.Sandbox || !c.jobsGone(ctx, r.Jobs) {
+	if slotWorkspace(p) != r.Launch.Sandbox || !c.jobsGone(ctx, r.Jobs) {
 		return false
 	}
 	r.Jobs = nil

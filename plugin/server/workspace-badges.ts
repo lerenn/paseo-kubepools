@@ -2,7 +2,7 @@ import type { PluginHandlerContext, PluginSettings } from "@getpaseo/plugin/serv
 import type { z } from "zod";
 import { podInventory, type ParkingObservation, type WorkspaceBadge, type WorkspaceProgress, type workspaceBadges } from "../shared/contracts.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
-import { parkingId, type ParkingStatus } from "../shared/parking.js";
+import type { ParkingStatus } from "../shared/parking.js";
 import { isConfigured, type settingsSchema } from "../shared/settings.js";
 import { badgeInventory, ControllerError, GatewayUnavailable, parkingRequest, pools } from "./controller.js";
 
@@ -149,7 +149,7 @@ export function createBadgeReader(deps: Dependencies, budgetMs = 4_000) {
       }
       // A legacy assignment can still report linked progress, but cannot pin a parking read.
       if (row.privileged === undefined || row.sandbox === "starting" || row.checkout ||
-          row.setup && row.setup.state !== "done" || !parkingId.safeParse(id).success) continue;
+          row.setup && row.setup.state !== "done") continue;
       // Older Gateways can report a complete empty inventory, but do not
       // acknowledge a missing link. An unlinked Pod might be this workspace.
       if (!grant.controller || inventory.pods.some(p => !p.controller)) continue;

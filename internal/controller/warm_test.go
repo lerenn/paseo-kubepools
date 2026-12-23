@@ -13,6 +13,17 @@ import (
 	"github.com/lerenn/paseo-kubepools/internal/lifecycle"
 )
 
+// Standalone inventory fixtures simulate two serialized first launches.
+// Controller.Launch holds this lock through activation and journal commit.
+func (w *warmPool) claim(ctx context.Context, call Request, pool controllerPool, workspace string, desired podManifest, credential string) (*leadership.WorkspacePod, string, string, error) {
+	release, err := w.controller.poolLocks.acquire(ctx, executionKey(call.Principal, call.Pool))
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer release()
+	return w.claimLocked(ctx, call, pool, workspace, desired, credential, func(leadership.WorkspacePod) error { return nil })
+}
+
 type claimLookup struct {
 	warmClient
 	standbyErr, recheckErr error

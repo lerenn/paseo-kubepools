@@ -76,8 +76,15 @@ func (l *workspaceLocks) acquire(ctx context.Context, workspace string) (func(),
 	}
 }
 
+// Scoped to one retirement attempt. A host check must not discard an
+// observed first binding or allow an append before positive termination.
+type retirementCheck struct {
+	stopped bool
+	pins    map[string]claimPin
+}
+
 type writerManager struct {
-	retirementAllowed       func(context.Context, *leadership.WorkspacePod) bool
+	retirementAllowed       func(context.Context, *leadership.WorkspacePod, *retirementCheck) bool
 	serviceName, serviceUID string
 	client                  instanceClient
 	slots                   sessionSlots
@@ -166,11 +173,11 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 		!m.owns(current, current.Metadata.Labels[principalLabel]) || m.busy(key) {
 		return nil
 	}
-	if m.retirementAllowed != nil && !m.retirementAllowed(ctx, current) {
-		return nil
-	}
+	var check retirementCheck
 	if !canRetireStorage(current) {
-		if !m.fence.eligible(current) {
+		// Check assignment before contacting the fence. No durable changes
+		// are allowed until termination has been confirmed.
+		if !m.fence.eligible(current) || m.retirementAllowed != nil && !m.retirementAllowed(ctx, current, &check) {
 			return nil
 		}
 		stopped, err := m.fence.stopped(ctx, current)
@@ -185,6 +192,10 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 		if current.Metadata.UID != candidate.Metadata.UID || current.Metadata.ResourceVersion != verified || m.busy(key) {
 			return nil
 		}
+	}
+	check.stopped = true
+	if m.retirementAllowed != nil && !m.retirementAllowed(ctx, current, &check) {
+		return nil
 	}
 	if m.transition != nil {
 		m.transition(current, "termination", "started", "")

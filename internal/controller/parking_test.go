@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/lerenn/paseo-kubepools/internal/parking"
-	"github.com/lerenn/paseo-kubepools/internal/podspec"
 )
 
 type parkingFixture struct {
@@ -46,7 +45,7 @@ func parkingHandler(t *testing.T) (*Handler, *parkingFixture, parking.Request) {
 	}
 	q := parking.Request{WorkspaceID: "gw-" + strings.Repeat("c", 64), OperationID: "first", ExpectedRevision: strings.Repeat("a", 64)}
 	f := &parkingFixture{}
-	f.current = parking.Snapshot{Principal: "worker", Sandbox: podspec.EnrollmentKey("worker", q.WorkspaceID, c.writers.serviceName), Pool: "small", Revision: q.ExpectedRevision, State: "running", CanPark: true}
+	f.current = parking.Snapshot{Principal: "worker", Sandbox: c.workspaceName(Request{Principal: "worker", Workspace: q.WorkspaceID}), Pool: "small", Revision: q.ExpectedRevision, State: "running", CanPark: true}
 	f.exact = f.current
 	f.exact.State = "parked"
 	f.exact.CanPark = false
@@ -55,9 +54,10 @@ func parkingHandler(t *testing.T) (*Handler, *parkingFixture, parking.Request) {
 	return h, f, q
 }
 
-func TestParkingRequiresOptInAndVerifiedGateway(t *testing.T) {
+func TestParkingRequiresAuthorityAndVerifiedGateway(t *testing.T) {
 	base, f, q := parkingHandler(t)
-	enabled := base.WithParkingBackend(f)
+	enabled := *base
+	enabled.parking = f
 	expectedPool := "small"
 	expectedPrivilege := "false"
 	call := func(h *Handler, body, dns string) int {
@@ -76,11 +76,11 @@ func TestParkingRequiresOptInAndVerifiedGateway(t *testing.T) {
 		return w.Code
 	}
 	b, _ := json.Marshal(q)
-	if call(base, string(b), "gateway.example.test") != 404 || call(enabled, string(b), "other.example.test") != 401 {
+	if call(base, string(b), "gateway.example.test") != 404 || call(&enabled, string(b), "other.example.test") != 401 {
 		t.Fatal("unexpected access")
 	}
 	for _, extra := range []string{`"actor":"other"`, `"expected\u0052evision":"extra"`, `"principal":"worker"`, `"action":"park"`, `"operationId":null`} {
-		if call(enabled, "{"+extra+","+string(b[1:]), "gateway.example.test") != 400 {
+		if call(&enabled, "{"+extra+","+string(b[1:]), "gateway.example.test") != 400 {
 			t.Fatal("invalid field accepted")
 		}
 	}
@@ -88,24 +88,25 @@ func TestParkingRequiresOptInAndVerifiedGateway(t *testing.T) {
 		t.Fatal("backend contacted")
 	}
 	expectedPrivilege = "true"
-	if call(enabled, string(b), "gateway.example.test") != 403 {
+	if call(&enabled, string(b), "gateway.example.test") != 403 {
 		t.Fatal("privilege drift")
 	}
 	expectedPrivilege = "false"
 	expectedPool = "large"
-	if call(enabled, string(b), "gateway.example.test") != 200 || f.writes != 0 {
+	if call(&enabled, string(b), "gateway.example.test") != 200 || f.writes != 0 {
 		t.Fatal("assignment drift")
 	}
 	expectedPool = "small"
 	f.reads = 0
-	if call(enabled, string(b), "gateway.example.test") != 200 || f.writes != 1 || f.reads != 2 {
+	if call(&enabled, string(b), "gateway.example.test") != 200 || f.writes != 1 || f.reads != 2 {
 		t.Fatal("operation missing")
 	}
 }
 
 func TestParkingOnlyReportsExactReceipt(t *testing.T) {
 	base, f, q := parkingHandler(t)
-	h := base.WithParkingBackend(f)
+	h := base
+	h.parking = f
 	do := func(action string, query parking.Request) parking.Result {
 		return h.parkingResult(t.Context(), "worker", "small", action, query, false)
 	}
@@ -161,7 +162,8 @@ func TestParkingFailsClosed(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			h, f, q := parkingHandler(t)
 			test.change(f)
-			got := h.WithParkingBackend(f).parkingResult(t.Context(), "worker", "small", "park", q, false)
+			h.parking = f
+			got := h.parkingResult(t.Context(), "worker", "small", "park", q, false)
 			if got.CanPark || got.CanRequeue || f.writes != test.wantWrites || test.wantWrites == 0 && got.State != "held" || test.wantWrites == 1 && got != q.Unknown() {
 				t.Fatal(got)
 			}

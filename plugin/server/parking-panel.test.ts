@@ -30,6 +30,7 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   const reads: ParkingQuery[] = [];
   let stops = 0, discover = true, lose = true, refuseReturn = true, includeRecovery = true;
   let observed = "running";
+  let reason: string | undefined;
   let badgeReads = 0;
   t.mock.module(new URL("./controller.ts", import.meta.url), { namedExports: {
     pools: async () => {
@@ -39,6 +40,11 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     parkingRequest: async (_: unknown, action: string, input: ParkingChange, beforeSend?: () => void) => {
       if (action === "status") {
         reads.push(input);
+        if (reason) {
+          const running = reason === "activity_unverified";
+          return { workspaceId, state: running ? "running" : "held", revision: running ? revision : "unavailable",
+            canPark: false, canRequeue: false, holdReason: reason };
+        }
         if (!changes.length) return { workspaceId, state: "running", canPark: true, canRequeue: false, revision };
         if (lose) {
           lose = false;
@@ -114,6 +120,20 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     await act(async () => view.root.findAllByProps({ accessibilityRole: "tab", accessibilityLabel: name })[0]!.props.onPress());
   };
   assert.equal(reads.length, 0);
+  // A Ready Pod alone cannot authorize Park. Temporary activity and missing
+  // launch evidence share a hold, and a legacy Gateway can still refuse.
+  for (const [hold, advice] of [
+    ["activity_unverified", /commands, port forwards.*If an administrator confirms missing launch evidence.*next requested normal launch/],
+    ["authority_unavailable", /could not verify parking status.*verify the workspace and its storage/],
+    ["not_enrolled", /older parking policy.*finish the upgrade/],
+  ] as const) {
+    reason = hold;
+    await press("Parking status");
+    assert.match(JSON.stringify(view.toJSON()), advice);
+    assert.ok(!labels().some(l => ["Park workspace", "Requeue workspace"].includes(l)));
+    assert.equal(changes.length + stops, 0);
+  }
+  reason = undefined;
   observed = "empty";
   await press("Refresh status");
   assert.match(JSON.stringify(view.toJSON()), /No visible Pods/);

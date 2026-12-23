@@ -217,13 +217,7 @@ spec:
           c.image.matches({{ printf "^%s[:@][^/]+$" (regexQuoteMeta (include "kubepools.imageRepository" .)) | toJson }}) &&
           !has(c.command) && !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) &&
           has(c.env) &&
-            {{- if (default dict $.Values.controller.manualParking).enabled }}
-            c.env.filter(e, e.name == 'MANUAL_PARKING').size() == 1 &&
-            {{- end }}
             c.env.all(e,
-            {{- if (default dict $.Values.controller.manualParking).enabled }}
-            (e.name == 'MANUAL_PARKING' && e.value == 'local' && !has(e.valueFrom)) ||
-            {{- end }}
             (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
             {{- if $controllerRolling }}
             (e.name == 'PASEO_SANDBOX_POD_REVISION' && e.value.matches('^[a-f0-9]{64}$') && !has(e.valueFrom)) ||
@@ -266,6 +260,17 @@ spec:
       expression: >-
         {{- include "kubepools.sessionBootstrapPodCEL" (dict "root" $ "user" $jobUser) | nindent 8 }}
   validations:
+    # Older Pods and launches without verified evidence have no digest. Never
+    # permit a later assignment, metadata edit or finalizer update to add one.
+    - expression: >-
+        request.operation == 'CREATE' ?
+          (!('paseo.dev/parking-launch' in variables.annotations) ||
+            (variables.workspace && variables.annotations['paseo.dev/parking-launch'].matches('^[a-f0-9]{64}$'))) :
+          (has(oldObject.metadata.annotations) && 'paseo.dev/parking-launch' in oldObject.metadata.annotations ?
+            ('paseo.dev/parking-launch' in variables.annotations &&
+              variables.annotations['paseo.dev/parking-launch'] == oldObject.metadata.annotations['paseo.dev/parking-launch']) :
+            !('paseo.dev/parking-launch' in variables.annotations))
+      message: "A parking launch digest is optional at workspace creation and immutable thereafter."
     - expression: >-
         !object.spec.volumes.exists(v, has(v.ephemeral))
       message: "Pods that use the Paseo session claim cannot have ephemeral volumes, which could clone the claim."

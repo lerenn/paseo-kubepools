@@ -180,6 +180,7 @@ jobs:
         with: {node-version: '22'}
       - uses: actions/setup-go@v5
         with: {go-version: '1.25', cache: false}
+      - uses: azure/setup-helm@v4
       - name: Park on v0.9.34, upgrade and roll back with the same session journal
         shell: bash
         run: |
@@ -191,7 +192,7 @@ jobs:
           build_fixture() {
             local dir="$work/$1"
             mkdir "$dir"
-            git archive "$2" go.mod go.sum internal | tar -x -C "$dir"
+            git archive "$2" go.mod go.sum internal charts/paseo-kubepools | tar -x -C "$dir"
             cp .github/e2e/parking/handoff_test.go "$dir/internal/controller/"
             if [[ "$1" == current ]]; then
               cp .github/e2e/parking/upgrade_test.go "$dir/internal/controller/"
@@ -200,16 +201,28 @@ jobs:
           }
           build_fixture previous "$previous"
           build_fixture current HEAD
+          (cd "$work" && node "$GITHUB_WORKSPACE/.github/e2e/parking/render.mjs")
           cd "$work"
           run_phase() {
-            "./$1.test" -test.v -test.timeout=1m -test.run "^$2$" | tee "$2.log"
+            "$work/$1.test" -test.v -test.timeout=1m -test.run "^$2$" | tee "$2.log"
             grep -Fq -- "--- PASS: $2 (" "$2.log"
           }
-          run_phase previous TestBeforeIdleUpgrade
-          run_phase current TestIdleUpgrade
-          run_phase previous TestIdleRollback
+          for fixture in stock split zero; do
+            echo "Parking handoff with $fixture inputs"
+            cd "$work/$fixture"
+            mkdir pre-write
+            cp before.json before.revision after.json after.revision pre-write/
+            (
+              cd pre-write
+              run_phase previous TestBeforeIdleUpgrade
+              run_phase current TestPreWrite
+              run_phase previous TestIdleRollback
+            )
+            run_phase previous TestBeforeIdleUpgrade
+            run_phase current TestIdleUpgrade
+            run_phase current TestCompatibleRollback
+          done
       - run: go install sigs.k8s.io/kind@v0.31.0
-      - uses: azure/setup-helm@v4
       - name: Warm claim, session persistence and replenishment on Kubernetes (Standard and Docker)
         run: |
           set -o pipefail
@@ -236,16 +249,20 @@ jobs:
           done
           for role in standard docker; do
             grep -q "^$role: the old controller finished its exec after the successor admitted a new workspace\.$" "$RUNNER_TEMP/e2e.log"
-            grep -q "^$role: claimed warm pod .* retired after release revision update; same sessions resumed" "$RUNNER_TEMP/e2e.log"
+            for kind in "claimed warm" cold; do
+              grep -q "^$role: $kind writer held on drift and reused the same UID and sessions after restoration\.$" "$RUNNER_TEMP/e2e.log"
+            done
           done
-          grep -q '^standard: workspace handoffs stayed serialized through old UID retirement and queued launches retried\.$' "$RUNNER_TEMP/e2e.log"
+          grep -q '^standard: pool drift held both writers and Stop released only the selected UID after restoration\.$' "$RUNNER_TEMP/e2e.log"
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
-      - name: Canonical rolling handoff, parked workspace and rollback to v0.9.33
+      - name: Canonical rolling handoff and parked workspace
+        run: E2E_NAMESPACE=rolling-canonical node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
+      - name: Rollback to v0.9.33 before new journal writes
         run: |
           git worktree add --detach "$RUNNER_TEMP/bridge" 9af48584be7ae6daabf5468a87bcc2fa71ff8504
           docker build -t paseo-controller:bridge "$RUNNER_TEMP/bridge"
           kind load docker-image paseo-controller:bridge --name e2e
-          E2E_NAMESPACE=rolling-canonical E2E_ROLLBACK_CHART="$RUNNER_TEMP/bridge/charts/paseo-kubepools" E2E_ROLLBACK_IMAGE=paseo-controller:bridge \
+          E2E_NAMESPACE=rolling-prewrite E2E_ROLLBACK_CHART="$RUNNER_TEMP/bridge/charts/paseo-kubepools" E2E_ROLLBACK_IMAGE=paseo-controller:bridge \
             node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
       # Keep the original route-copy and rollback tests on the last release
       # able to open v0.8.19 stores. Never feed those stores to a fresh controller.

@@ -7,6 +7,14 @@
 {{- if or (hasKey .Values.gateway "enabled") (hasKey (default dict .Values.controller) "enabled") }}
 {{- fail "Replace legacy gateway.enabled and controller.enabled with installation.role." }}
 {{- end }}
+{{- range $scope := list .Values .Values.gateway .Values.controller.poolDefaults .Values.controller.pool }}
+{{- if and (kindIs "map" $scope) (hasKey $scope "workspaceRelease") }}
+{{- fail "Set workspaceRelease only under controller in a backend release." }}
+{{- end }}
+{{- end }}
+{{- if and (eq (include "kubepools.installationRole" .) "gateway") (hasKey .Values.controller "workspaceRelease") }}
+{{- fail "controller.workspaceRelease belongs to a backend release." }}
+{{- end }}
 {{- if and (eq (include "kubepools.installationRole" .) "gateway") (kindIs "map" .Values.docker) (kindIs "map" .Values.docker.admission) .Values.docker.admission.enabled }}
 {{- fail "An enabled legacy docker.admission guard must be installed by its backend release." }}
 {{- end }}

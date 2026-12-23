@@ -48,7 +48,7 @@ type Handler struct {
 	allowDirect bool
 	leader      Leader
 	operations  Operations
-	parking     ParkingBackend
+	parking     parkingBackend
 }
 
 type Leader interface {
@@ -57,13 +57,13 @@ type Leader interface {
 }
 
 type Request struct {
-	enrolled  bool
-	Principal string
-	Workspace string
-	Pool      string
-	Body      map[string]json.RawMessage
-	Identity  lifecycle.Identity
-	PodPort   string
+	parkingTarget bool
+	Principal     string
+	Workspace     string
+	Pool          string
+	Body          map[string]json.RawMessage
+	Identity      lifecycle.Identity
+	PodPort       string
 }
 
 type Operations interface {
@@ -278,7 +278,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if viaGateway {
 			request.Identity = lifecycle.Incoming(r.Header)
 			if values := r.Header.Values("X-Paseo-Parking-Target"); r.Method == http.MethodPut && len(values) == 1 && values[0] == request.Workspace && mappedWorkspace.MatchString(request.Workspace) && len(r.Header.Values("X-Paseo-Backend-Principal")) == 1 && len(r.Header.Values("Authorization")) == 0 && r.Header.Get(apiHeader) == "2" {
-				request.enrolled = true
+				request.parkingTarget = true
 			}
 		}
 		if request.Identity.WorkspaceKey == "" {

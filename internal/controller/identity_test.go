@@ -152,14 +152,19 @@ func TestDistinctWarmSlotAndWriterSweep(t *testing.T) {
 
 func TestOfflineControllerTransferAndRollback(t *testing.T) {
 	for _, rounds := range []int{1, 2, 3} {
-		t.Run(strconv.Itoa(rounds), func(t *testing.T) { transferAndResume(t, rounds) })
+		t.Run(strconv.Itoa(rounds), func(t *testing.T) { transferAndResume(t, rounds, false) })
 	}
+	t.Run("shared-optional", func(t *testing.T) { transferAndResume(t, 3, true) })
 }
 
-func transferAndResume(t *testing.T, rounds int) {
+func transferAndResume(t *testing.T, rounds int, optional bool) {
 	endpoint := func(name, uid string) TransferEndpoint {
 		host := name + ".team.svc"
-		pool := strings.Replace(parkingPool, `"runAsGroup":1000}`, `"runAsGroup":1000},"env":[{"name":"SERVICE_URL","value":"https://`+host+`:8444"}]`, 1)
+		base := parkingPool
+		if optional {
+			base = optionalPool(true)
+		}
+		pool := strings.Replace(base, `"runAsGroup":1000}`, `"runAsGroup":1000},"env":[{"name":"SERVICE_URL","value":"https://`+host+`:8444"}]`, 1)
 		if rounds == 2 {
 			// Two mounts of one PVC must still require exactly one data pin.
 			pool = strings.Replace(pool, `"emptyDir":{}`, `"persistentVolumeClaim":{"claimName":"data"}`, 1)
@@ -173,7 +178,16 @@ func transferAndResume(t *testing.T, rounds int) {
 	if err := routes.Save(key, route); err != nil {
 		t.Fatal(err)
 	}
-	f := newManual(t, parkingPool)
+	f := newManual(t, string(plan.From.Pools["tools"]))
+	if optional {
+		addBooks(f)
+		enabled := map[string]string{}
+		for _, m := range f.c.pools["tools"].optional {
+			enabled[m.ID] = revision(m)
+		}
+		plan.Selections[revision([]string{"worker", "tools"})] = enabled
+		f.c.mounts.selected = plan.Selections
+	}
 	f.call.Workspace = strings.TrimPrefix(gateway.WorkspacePath(key, route.Alias), "/v1/sandboxes/")
 	s := f.c.store
 	for name, q := range f.api.claims {
@@ -197,6 +211,17 @@ func transferAndResume(t *testing.T, rounds int) {
 	}
 	original := f.api.pod
 	f.park(t)
+	creates := 1
+	var readyBytes []byte
+	if rounds == 3 {
+		if f.apply(t, "requeue", "return", f.status(t, "")).State != "restoring" ||
+			f.apply(t, "park", "pause-again", f.status(t, "")).State != "parking" {
+			t.Fatal("second cycle")
+		}
+		readyBytes = wireJSON([]readyReceipt{{OperationID: "return", PodUID: f.api.pod.Metadata.UID}})
+		f.retire(t, f.api.pod)
+		creates++
+	}
 	inode, err := s.SessionInode(f.name, "")
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +229,10 @@ func transferAndResume(t *testing.T, rounds int) {
 	r, seq, err := f.c.parkingRecord(f.name)
 	if err != nil {
 		t.Fatal(err)
+	}
+	approvalBytes := r.Launch.Request[approvalKey]
+	if optional && len(approvalBytes) == 0 {
+		t.Fatal("missing approved revisions")
 	}
 	readRoutes := func() (RouteExport, error) {
 		return plan.TransferRoutes(routes, os.Geteuid(), "")
@@ -227,6 +256,24 @@ func transferAndResume(t *testing.T, rounds int) {
 	badRecord.Launch.Claims = maps.Clone(r.Launch.Claims)
 	delete(badRecord.Launch.Claims, "data")
 	last := filepath.Join(f.root, "parking-"+f.name, strconv.Itoa(seq))
+	if len(readyBytes) != 0 {
+		for _, invalid := range [][]readyReceipt{
+			{{"unknown", r.Launch.PodUID}}, {{"pause", r.Launch.PodUID}}, {{"return", "wrong-writer"}},
+			{{"return", r.Launch.PodUID}, {"return", r.Launch.PodUID}},
+		} {
+			bad := r
+			bad.Ready = invalid
+			if err = os.WriteFile(last, wireJSON(bad), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := plan.Transfer(s, readRoutes, ""); err == nil {
+				t.Fatal("transfer accepted invalid readiness")
+			}
+			if _, _, err := f.c.parkingRecord(f.name); err == nil {
+				t.Fatal("reader accepted invalid readiness")
+			}
+		}
+	}
 	if err = os.WriteFile(last, wireJSON(badRecord), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -333,18 +380,27 @@ func transferAndResume(t *testing.T, rounds int) {
 		}
 		use(plan.To)
 		f.c.keys = owner.Keys
+		if len(readyBytes) != 0 {
+			raw, _ := f.journal(t)
+			if !bytes.Contains(raw, append([]byte(`"Ready":`), readyBytes...)) || f.status(t, "return").State != "running" {
+				t.Fatal("readiness receipt lost or changed")
+			}
+		}
+		if transferred, _, err := f.c.parkingRecord(f.name); err != nil || !bytes.Equal(approvalBytes, transferred.Launch.Request[approvalKey]) {
+			t.Fatal("approval evidence changed", err)
+		}
 		if !f.status(t, "").CanRequeue {
 			t.Fatal("destination cannot resume")
 		}
 		plan.From, plan.To = plan.To, plan.From
 	}
-	if _, err = f.c.Launch(t.Context(), f.call); err == nil || f.api.creates != 1 {
+	if _, err = f.c.Launch(t.Context(), f.call); err == nil || f.api.creates != creates {
 		t.Fatal("automatic replacement")
 	}
 	if res := f.apply(t, "requeue", "resume", f.status(t, "")); res.State != "restoring" {
 		t.Fatal(res)
 	}
-	if f.api.pod.Metadata.Owners[0].UID != plan.From.UID || f.api.pod.Metadata.Labels[managedLabel] != managedBy || f.api.pod.Metadata.Name != f.name || f.api.creates != 2 {
+	if f.api.pod.Metadata.Owners[0].UID != plan.From.UID || f.api.pod.Metadata.Labels[managedLabel] != managedBy || f.api.pod.Metadata.Name != f.name || f.api.creates != creates+1 {
 		t.Fatal("wrong resumed identity")
 	}
 	if got, err := s.SessionInode(f.name, f.name); err != nil || got != inode {

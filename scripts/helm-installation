@@ -21,6 +21,51 @@ export PASEO_HELM_COMPONENT="$component" PASEO_HELM_ROLE="$role"
 # controller option. Release-specific values are checked again by the chart.
 filtered=$(mktemp)
 trap 'rm -f -- "$filtered"' EXIT
+# Check the entire installation, including unselected and legacy releases, before
+# the first upgrade. An old workspace list must never look like an access policy.
+yq -e '
+  explode(.) | [., .controllers[]?, .releases[]?] | all_c(
+    [., .controller, .gateway] | all_c(
+      [., .principals[]?, .poolDefaults, .pool, .pools[]?] | all_c(
+        [select(kind == "map") | keys | .[]] | all_c(downcase != "manualparking")
+      )
+    )
+  )' -- "$values" >/dev/null || {
+  echo "Removed manualParking. Delete controller switches and principal workspace lists. Upgrade backends with complete values and --reset-values before the Gateway and plugin. See docs/manual-parking.md." >&2
+  exit 1
+}
+yq -e '
+  explode(.) | [.controllers[]?, .releases[]?.controller] | all_c(
+    (has("allowDirectMigration") | not) or
+    ((.allowDirectMigration | tag) == "!!bool" and .allowDirectMigration == false)
+  )' -- "$values" >/dev/null || {
+  echo "Manual parking requires Gateway-only access. Migrate direct clients and remove allowDirectMigration." >&2
+  exit 1
+}
+# Check all backends before projection. A misplaced release would silently
+# fall back to the new controller image and change existing workspace identity.
+# Keep the reference patterns aligned with kubepools.workspaceRelease.
+yq -e '
+  explode(.) |
+  "[a-z0-9]+(([.]|__?|-+)[a-z0-9]+)*" as $part |
+  ("^([a-zA-Z0-9.-]+:[0-9]+/)?(" + $part + "/)*" + $part) as $repo |
+  ":[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}" as $tag |
+  ($repo + "(" + $tag + ")?@sha256:[a-f0-9]{64}$") as $pinned |
+  (
+    ([., .shared, .controller, .poolDefaults, .controllers[]?.pool, .releases[]?, .releases.gateway.controller] |
+      all_c(has("workspaceRelease") | not)) and
+    ([.controllers[]?, .releases[]?.controller] | all_c(
+      (has("workspaceRelease") | not) or
+      (.workspaceRelease | (tag == "!!map" and length == 3 and
+        ([.appVersion, .image, .relayImage] | all_c(tag == "!!str")) and
+        (.appVersion | test("^[A-Za-z0-9][A-Za-z0-9.+_-]*$")) and
+        (.image | (test($pinned) or test($repo + $tag + "$"))) and
+        (.relayImage | test($pinned))))
+    ))
+  )' -- "$values" >/dev/null || {
+  echo "Set workspaceRelease on each affected controllers.<id> or releases.<id>.controller with exact appVersion, image and digest-pinned relayImage. Hold upgrades with a tag-only relay." >&2
+  exit 1
+}
 yq -e '
   [., .controllers[]?] | all_c(
     ((has("sandbox") or has("profile") or has("profiles") or
@@ -35,7 +80,10 @@ yq -e '
 }
 
 select_values() {
+  # Resolve aliases before pick() so a merged workspaceRelease cannot disappear
+  # or leave a reference to an anchor outside the selected release.
   yq eval -e '
+    explode(.) |
     select((has("controllers") and has("releases")) | not) |
     select(has("releases") or (
       (has("gateway") or has("backends") or has("pools") or has("profiles") or has("shared") | not) and
@@ -76,8 +124,8 @@ select_values() {
         (pick(["imageRepository", "imagePullSecrets", "internalTLS"]) | del(.internalTLS.bootstrap, .internalTLS.clusterResourceNamespace)) *
         ($backend | pick(["imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"])) +
         ($backend | pick(["deploymentImage"]) | with_entries(.key = "image")) +
-        {"controller": ($backend | pick(["image", "serviceName", "deploymentName", "suspended", "requireOwner", "disableIdleEviction", "manualParking", "pool", "principals", "resources", "tlsSecretName",
-          "gatewayClientCASecretName", "allowDirectMigration", "sessionStorage", "rollingUpdate", "drainGraceMs"]))}
+        {"controller": ($backend | pick(["image", "workspaceRelease", "serviceName", "deploymentName", "suspended", "requireOwner", "disableIdleEviction", "pool", "principals", "resources", "tlsSecretName",
+          "gatewayClientCASecretName", "sessionStorage", "rollingUpdate", "drainGraceMs"]))}
       )
     ) | .installation.role = strenv(PASEO_HELM_ROLE)
   ' -- "$values" || {

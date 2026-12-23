@@ -152,7 +152,7 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   assert.equal(locked, 0);
   assert.deepEqual(calls, []);
 
-  // The Gateway alone owns enrollment. A refusal never triggers another write.
+  // A Gateway refusal never triggers another write.
   reply = { workspaceId: id, state: "held", revision: "unavailable", canPark: false, canRequeue: false, holdReason: "gateway_unavailable" };
   assert.equal((await status({ workspaceId: id })).state, "held");
   config.workspaces.push({ id, ...assignment });
@@ -176,12 +176,24 @@ test("management RPCs use only the assigned Gateway and reconcile lost replies b
   assert.ok(beforeRequeue !== undefined);
   assert.equal((await requeue(back)).state, "restoring");
   assert.equal(guard.observationVersion(id), undefined);
+  // A lost leader can leave the original restore unresolved. Neither an
+  // unknown receipt nor a later workspace observation authorizes a replay.
+  const restoring = reply;
+  reply = { ...restoring, state: "unknown", revision: "unavailable", holdReason: "operation_unknown" };
+  assert.deepEqual(await status({ workspaceId: id, operationId: back.operationId }), reply);
+  assert.equal(guard.recovery(id)?.pending?.operationId, back.operationId);
+  assert.throws(() => guard.beginStop(id));
+  await assert.rejects(status({ workspaceId: id }), /original/);
+  await assert.rejects(requeue(back), /original/);
+  reply = restoring;
+  assert.deepEqual(await status({ workspaceId: id, operationId: back.operationId }), restoring);
+  assert.equal(guard.recovery(id)?.pending?.operationId, back.operationId);
   reply = { ...reply, state: "running" };
   assert.deepEqual(await status({ workspaceId: id, operationId: "63000000-0000-4000-8000-000000000002" }), reply);
   assert.notEqual(guard.observationVersion(id), beforeRequeue);
-  assert.deepEqual(calls.slice(-2), [
-    ["/v1/gateway/parking/requeue", { ...back, ...expected }],
-    ["/v1/gateway/parking/status", { ...expected, workspaceId: id, operationId: "63000000-0000-4000-8000-000000000002" }],
+  const lookup = ["/v1/gateway/parking/status", { ...expected, workspaceId: id, operationId: back.operationId }];
+  assert.deepEqual(calls.slice(-4), [
+    ["/v1/gateway/parking/requeue", { ...back, ...expected }], lookup, lookup, lookup,
   ]);
   assert.equal(locked, 0);
 
