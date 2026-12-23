@@ -268,6 +268,12 @@ export const getInstanceFailure = async (c: Connection, workspaceId: string) => 
 };
 export const stopInstance = (c: Connection, workspaceId: string) => call(c, "DELETE", instancePath(workspaceId));
 
+export class InstanceWriterBlocked extends Error {
+  constructor() {
+    super("Workspace recovery blocked. The previous session writer has not been confirmed stopped. Ask an administrator to verify termination before retrying.");
+  }
+}
+
 export class InstanceProvisioningPending extends Error {
   constructor() {
     super("The workspace is still provisioning. When it shows ready, use the launch retry for your original message.");
@@ -299,6 +305,7 @@ export async function ensureInstance(
     const response = await call<{ sandbox: InstanceStatus; start?: unknown }>(c, "PUT", instancePath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest, deferHandoff ? 0 : remaining);
     beforeRequest?.();
     const { sandbox: instance } = response;
+    if (instance?.stuckTerminatingSeconds !== undefined) throw new InstanceWriterBlocked();
     // The request that started the workspace says whether it claimed a warm pod (newer controllers; older ones omit it).
     const parsed = instanceStart.safeParse(response.start);
     if (!start && parsed.success) {

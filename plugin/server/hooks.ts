@@ -2,7 +2,7 @@ import { lifecycle, warmMissReason, type Identity } from "./lifecycle-log.js";
 import type { ExpectedRoute } from "./ensure-socket.js";
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, poolRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureInstance, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, keptFailure, InstanceProvisioningPending, pools, stopInstance, type InstanceFailure, type InstanceStart } from "./controller.js";
+import { ensureInstance, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, keptFailure, InstanceWriterBlocked, InstanceProvisioningPending, pools, stopInstance, type InstanceFailure, type InstanceStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
@@ -220,7 +220,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   } catch (e) {
     const kept = keptFailure(e);
     if (kept && input.workspaceId) deps.crashKept?.(input.workspaceId, kept);
-    if (e instanceof InstanceProvisioningPending) throw e;
+    if (e instanceof InstanceWriterBlocked || e instanceof InstanceProvisioningPending) throw e;
     if (e instanceof InstanceCapacityUnavailable) {
       if (input.expectedRoute || input.reuseOnly || input.allowUnassigned || !hasCapacitySocket()) throw e;
       waitForCapacity = true;

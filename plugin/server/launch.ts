@@ -17,7 +17,7 @@ export function clearEnsureSocket(owner: string) { if (ensureSocket?.owner === o
 export function buildWrap(
   c: Connection,
   workspaceId: string,
-  opts: { connectionId?: string; cwd: string; envNames: string[]; pool: string; privileged?: boolean;
+  opts: { existingOnly?: boolean; connectionId?: string; cwd: string; envNames: string[]; pool: string; privileged?: boolean;
     // The workspace's daemon-side setup state, which the launcher waits for and then marks touched.
     setup?: { stateFile: string; timeoutSeconds: number }; waitForHandoff?: boolean; waitForCapacity?: boolean },
 ): Wrap {
@@ -44,8 +44,8 @@ export function buildWrap(
     "--cwd",
     opts.cwd,
     ...(opts.setup ? ["--setup-state", opts.setup.stateFile, "--setup-timeout", String(opts.setup.timeoutSeconds)] : []),
-    ...(ensureSocket ? ["--ensure-socket", ensureSocket.path] : []),
-    ...(ensureSocket?.capacityPath ? ["--capacity-socket", ensureSocket.capacityPath] : []),
+    ...(!opts.existingOnly && ensureSocket ? ["--ensure-socket", ensureSocket.path] : []),
+    ...(!opts.existingOnly && ensureSocket?.capacityPath ? ["--capacity-socket", ensureSocket.capacityPath] : []),
     ...(opts.waitForHandoff ? ["--wait-for-handoff", "true"] : []),
     ...(opts.waitForCapacity ? ["--wait-for-capacity", "true"] : []),
     ...opts.envNames.flatMap((n) => ["--env", n]),

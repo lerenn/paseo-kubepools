@@ -66,12 +66,13 @@ export function PoolWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadg
     }
   }, [labelKey, row?.label, row?.poolPrivilege]);
   if (!poolId) return null;
-  const { badge, parked } = workspaceDisplay(fresh ? row : undefined, reconnecting);
+  const { badge: phaseBadge, parked } = workspaceDisplay(fresh ? row : undefined, reconnecting);
   const known = last?.key === labelKey ? last : undefined;
   const isPrivileged = row?.poolPrivilege ?? known?.privileged ?? privileged ?? false;
   const label = row?.label?.trim() || known?.label;
   const text = label ? displayLabel({ label, privileged: isPrivileged }) : poolId;
   const privilegedText = isPrivileged ? ", privileged" : "";
+  const badge = phaseBadge ?? (fresh && row?.reconnecting && !parked ? "Workspace reconnecting…" : undefined);
   const status = parked ? "Parked" : badge;
   return <WorkspaceRowBadge icon={parked ? "Pause" : undefined} label={badge ? `${text} · ${badge}` : text}
     accessibilityLabel={`Pool: ${text}${privilegedText}${status ? `, ${status}` : ""}`} />;

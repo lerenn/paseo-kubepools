@@ -22,8 +22,13 @@ export const gatewayResumeMessage = "Resume work. The workspace gateway connecti
   "Check the current workspace state before continuing, since some steps may already have completed. " +
   "Verify that any services your task depends on are healthy, and restart them only if needed.";
 
+const codexKilled = /^(?:\[System Error\] )?Codex app-server exited with code 137(?: and signal (?:null|SIGKILL))?[ \t]*$/m;
+export const killedResumeMessage = "Resume work. Codex exited with code 137. Check what already completed before retrying any interrupted operation. " +
+  "Memory pressure is possible. Check available memory and reduce concurrency if needed.";
+
 const gatewayRecoveryKey = "kubernetesSandbox.gatewayRecovery";
 const gatewayRecoveryCooldownMs = 120_000;
+const workspaceDisconnect = /^Lost the connection to the workspace\.[ \t]*$/m;
 const gatewayDisconnect = /^(?:sandbox-exec|KubePools): (?:connection to the Gateway failed(?: \(ERR_HTTP2_STREAM_ERROR\))?|could not reach the Gateway(?: \(E(?:CONNRESET|PIPE|TIMEDOUT)\))?|the Gateway closed the stream early)\s*$/m;
 
 // Stored on the agent: the dead pod it was already continued after, so a crash is handled once,
@@ -51,6 +56,8 @@ export interface FailedAgent {
 export function createCrashRecovery(options: {
   // The most recent Pod failure, if any. Local workspaces have no Pod.
   lastFailure(workspaceId: string): Promise<InstanceFailure | undefined>;
+  memoryDiagnostics?: (workspaceId: string) => Promise<string | undefined>;
+  workspaceReady?: (workspaceId: string) => Promise<boolean | "blocked">;
   log?: (message: string) => void;
   now?: () => number;
   // A pod that just died may not show it yet; reopening may outlast one launch hook's budget.
@@ -75,6 +82,7 @@ export function createCrashRecovery(options: {
     const at = Date.parse(failure.at ?? "");
     restarts.set(workspaceId, { failure, at: Number.isFinite(at) ? at : now(), kept });
   };
+  const reconnecting = new Map<string, string>();
   const running = new Set<string>();
 
   // The workspace's pod failure that ended a turn which failed at `failedAt`: the pod stopped around
@@ -91,12 +99,26 @@ export function createCrashRecovery(options: {
 
   async function recover(agent: FailedAgent, control: AgentControl, turnId: string | null, message: string) {
     // The baseline is taken when the turn failed: a message sent while the crash is confirmed counts.
+    const blocked = /no rollout found for thread id|Workspace recovery blocked\./i;
+    if (blocked.test(message)) {
+      log(`KubePools: recovery blocked for agent ${agent.id}. Verify the session writer and persisted Codex rollout.`);
+      return;
+    }
     const failedAt = now();
     const turnsAtCrash = turns.get(agent.id) ?? 0;
     const movedOn = () => (turns.get(agent.id) ?? 0) !== turnsAtCrash;
+    const disconnected = workspaceDisconnect.test(message) || gatewayDisconnect.test(message);
+    if (disconnected) reconnecting.set(agent.id, agent.workspaceId!);
     const failure = await confirmed(agent.workspaceId!, failedAt);
     if (movedOn()) return;
-    if (!failure && !gatewayDisconnect.test(message)) return;
+    const killed = codexKilled.test(message);
+    if (!failure && !disconnected && !killed) return;
+    if (!failure && killed) {
+      // Only a configured KubePools workspace can supply this diagnostic.
+      const summary = await options.memoryDiagnostics?.(agent.workspaceId!).catch(() => undefined);
+      if (summary === undefined || !options.workspaceReady || movedOn()) return;
+      log(`KubePools: Codex exit 137 in workspace ${agent.workspaceId}, agent ${agent.id}. ${summary}. OOM unconfirmed.`);
+    }
     // A pod kept by the crash-loop guard is shown; launches will report why they fail.
     if (failure?.replaced === false) {
       note(agent.workspaceId!, failure, true);
@@ -113,20 +135,34 @@ export function createCrashRecovery(options: {
       if (typeof previous === "string") {
         const separator = previous.indexOf(":");
         const attemptedAt = Number(previous.slice(0, separator));
-        if ((turnId && previous.slice(separator + 1) === turnId) ||
-            failedAt - attemptedAt < gatewayRecoveryCooldownMs) return;
+        if (turnId && previous.slice(separator + 1) === turnId) return;
+        if (failedAt - attemptedAt < gatewayRecoveryCooldownMs) {
+          if (killed) log(`KubePools: exit 137 during recovery cooldown for workspace ${agent.workspaceId}. Possible memory pressure. Automatic retry suppressed.`);
+          return;
+        }
       }
       // Persist before trying so duplicate notifications and rapid failures of the resume turn
       // cannot start an automatic recovery loop, even across a daemon restart.
       await control.setMetadata({ [gatewayRecoveryKey]: `${failedAt}:${turnId ?? ""}` });
-      log(`KubePools: gateway stream lost for workspace ${agent.workspaceId}; reopening agent ${agent.id}.`);
+      if (killed) reconnecting.set(agent.id, agent.workspaceId!);
+      else log(`KubePools: gateway stream lost for workspace ${agent.workspaceId}; reopening agent ${agent.id}.`);
     }
     let reopened = false;
-    for (const delay of reloadDelays) {
+    const delays = failure ? reloadDelays : options.reloadDelaysMs ?? [0, 4_000, 8_000, 16_000, 32_000, 64_000];
+    for (const delay of delays) {
       if (delay) await wait(delay);
       // reload() interrupts a running turn: never one the user started meanwhile. A turn still shown
       // as active may only be the failed one not yet settled, so wait for the next attempt.
       if (movedOn()) break;
+      if (!failure && options.workspaceReady) {
+        const ready = await options.workspaceReady(agent.workspaceId!).catch(() => false);
+        if (movedOn()) break;
+        if (ready === "blocked") {
+          log(`KubePools: recovery blocked for workspace ${agent.workspaceId}. Previous session writer termination is unconfirmed.`);
+          return;
+        }
+        if (!ready) continue;
+      }
       const refreshed = await control.refresh().catch(() => null);
       if (movedOn() || control.archivedAt) break;
       if (refreshed === null) continue;
@@ -136,6 +172,10 @@ export function createCrashRecovery(options: {
         reopened = true;
         break;
       } catch (error) {
+        if (error instanceof Error && blocked.test(error.message)) {
+          log(`KubePools: recovery blocked for agent ${agent.id}. Verify the session writer and persisted Codex rollout.`);
+          return;
+        }
         log(`KubePools: could not reopen agent ${agent.id} yet: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
@@ -151,20 +191,27 @@ export function createCrashRecovery(options: {
       log(`KubePools: agent ${agent.id} is unavailable or has moved on; skipping the recovery prompt.`);
       return;
     }
-    await control.send(failure ? continueMessage(failure) : gatewayResumeMessage);
+    if (!failure && (killed || now() - failedAt >= gatewayRecoveryCooldownMs)) {
+      await control.setMetadata({ [gatewayRecoveryKey]: `${now()}:${turnId ?? ""}` });
+      if (movedOn() || control.archivedAt || control.activeTurn) return;
+    }
+    await control.send(failure ? continueMessage(failure) : killed ? killedResumeMessage : gatewayResumeMessage);
     if (crash) await control.setMetadata({ [continuedKey]: crash });
     log(`KubePools: asked agent ${agent.id} to continue after the interruption.`);
   }
 
   return {
-    turnStarted(agentId: string) { turns.set(agentId, (turns.get(agentId) ?? 0) + 1); },
+    isReconnecting(workspaceId: string) {
+      return [...reconnecting.values()].includes(workspaceId);
+    },
+    turnStarted(agentId: string) { reconnecting.delete(agentId); turns.set(agentId, (turns.get(agentId) ?? 0) + 1); },
     turnFailed(agent: FailedAgent, control: AgentControl, turnId: string | null = null, message = ""): Promise<void> {
       if (agent.background || !agent.workspaceId || running.has(agent.id)) return Promise.resolve();
       running.add(agent.id);
       return recover(agent, control, turnId, message).catch((error) => {
         log(`KubePools: could not continue agent ${agent.id} after the interruption: ` +
           `${error instanceof Error ? error.message : String(error)}`);
-      }).finally(() => running.delete(agent.id));
+      }).finally(() => { reconnecting.delete(agent.id); running.delete(agent.id); });
     },
     // A launch replaced a dead pod.
     restarted(workspaceId: string, failure: InstanceFailure) {

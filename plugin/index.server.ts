@@ -1,3 +1,4 @@
+import { readMemory } from "./server/memory-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { lifecycle, type Identity } from "./server/lifecycle-log.js";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -7,7 +8,7 @@ import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, poolMounts, readPoolMounts, readWarmPool, setPoolMount, instanceRestarts, instanceStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspaceBadges, workspacesList, workspaceProgress, type BadgeAssignment, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, poolSettings, type Configuration } from "./shared/settings.js";
-import { call, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceProvisioningPending, stopInstance } from "./server/controller.js";
+import { call, GatewayUnavailable, InstanceCapacityUnavailable, getInstance, getInstanceFailure, getInstanceProgress, health, pools, InstanceWriterBlocked, InstanceProvisioningPending, stopInstance } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
 import { createBadgeReader } from "./server/workspace-badges.js";
 import { registerParking } from "./server/parking.js";
@@ -197,6 +198,19 @@ export default function contribute(server: PluginServerContext) {
   }
   void pollHandoff();
   const crashRecovery = createCrashRecovery({
+    async memoryDiagnostics(workspaceId) {
+      if (!recoveryApi) return undefined;
+      const connection = await resolveWorkspaceConnection(workspaceId, recoveryApi)();
+      if (!connection.pool) return undefined;
+      return readMemory({ ...connection, pool: connection.pool }, workspaceId);
+    },
+    async workspaceReady(workspaceId) {
+      if (!recoveryApi) return false;
+      const connection = await resolveWorkspaceConnection(workspaceId, recoveryApi)();
+      const status = await getInstanceProgress(connection, workspaceId);
+      if (status?.stuckTerminatingSeconds !== undefined) return "blocked" as const;
+      return status !== null && status.ready && !status.deleting;
+    },
     async lastFailure(workspaceId) {
       const config = await configuration();
       // A workspace routed by its creation choice carries it in its metadata.
@@ -552,11 +566,12 @@ export default function contribute(server: PluginServerContext) {
     checkout: cwd => reservations.checkoutStatus(cwd),
     setup: setupSummary,
   });
-  server.handle(workspaceBadges, (input, context) => {
+  server.handle(workspaceBadges, async (input, context) => {
     attachProjects(context.paseo);
-    return observeWorkspaces(input, context);
+    const rows = await observeWorkspaces(input, context);
+    return rows.map(row => crashRecovery.isReconnecting(row.workspaceId) ? { ...row, reconnecting: true } : row);
   });
-  function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
+  function resolveWorkspaceConnection(workspaceId: string, paseo: PaseoApi) {
     return async () => {
       const config = await configuration();
       const workspace = await paseo.workspaces.ref(workspaceId).refresh();
@@ -567,7 +582,7 @@ export default function contribute(server: PluginServerContext) {
       if (!route || !isConfigured(route.connection)) {
         throw new Error("This workspace has no configured Gateway connection.");
       }
-      return { ...route.connection, pool: route.workspace.pool, privileged: route.workspace.privileged };
+      return { ...route.connection, cwd: workspace.workspaceDirectory, pool: route.workspace.pool, privileged: route.workspace.privileged };
     };
   }
 
@@ -578,7 +593,7 @@ export default function contribute(server: PluginServerContext) {
     async execute({ podPort }, { agent, paseo, signal }) {
       if (!agent.workspaceId) throw new Error("This agent has no workspace.");
       signal.throwIfAborted();
-      const mapping = await forwards.add(agent.workspaceId, podPort, resolveForwardRoute(agent.workspaceId, paseo));
+      const mapping = await forwards.add(agent.workspaceId, podPort, resolveWorkspaceConnection(agent.workspaceId, paseo));
       return {
         text: `Workspace port ${podPort} is forwarded to ${mapping.host}:${mapping.hostPort} on the Paseo daemon host.`,
         structuredContent: mapping,
@@ -593,7 +608,7 @@ export default function contribute(server: PluginServerContext) {
     async execute({ podPort }, { agent, paseo, signal }) {
       if (!agent.workspaceId) throw new Error("This agent has no workspace.");
       signal.throwIfAborted();
-      const removed = await forwards.remove(agent.workspaceId, podPort, resolveForwardRoute(agent.workspaceId, paseo));
+      const removed = await forwards.remove(agent.workspaceId, podPort, resolveWorkspaceConnection(agent.workspaceId, paseo));
       return {
         text: removed ? `Removed the forward for workspace port ${podPort}.` : `Workspace port ${podPort} was already unforwarded.`,
         structuredContent: { podPort, removed },
@@ -603,7 +618,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(portForwards, async ({ workspaceId, ports }, { paseo }) => {
     attachProjects(paseo);
-    const resolveRoute = resolveForwardRoute(workspaceId, paseo);
+    const resolveRoute = resolveWorkspaceConnection(workspaceId, paseo);
     if (ports === undefined) {
       await resolveRoute();
       return { forwards: forwards.list(workspaceId) };
@@ -698,7 +713,7 @@ export default function contribute(server: PluginServerContext) {
           openDuringHandoff: handoff.reopening(request.agentId),
         }, paseo);
       } catch (error) {
-        if (error instanceof InstanceProvisioningPending || error instanceof InstanceRepositoryPending) throw error;
+        if (error instanceof InstanceWriterBlocked || error instanceof InstanceProvisioningPending || error instanceof InstanceRepositoryPending) throw error;
         if (error instanceof GatewayUnavailable && error.previousController) {
           // Playbooks recognizes this hook error as safe to retry before an agent is created.
           throw new Error("Your workspace is reconnecting. Try again shortly.", { cause: error });

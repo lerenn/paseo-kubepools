@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { InstanceFailure } from "./controller.js";
-import { continuedKey, continueMessage, createCrashRecovery, describeFailure, gatewayResumeMessage, type AgentControl } from "./crash-recovery.js";
+import { memorySummary } from "./memory-diagnostics.js";
+import { killedResumeMessage, continuedKey, continueMessage, createCrashRecovery, describeFailure, gatewayResumeMessage, type AgentControl } from "./crash-recovery.js";
 
 const oom: InstanceFailure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi", podUid: "pod-1" };
 
@@ -193,4 +194,84 @@ test("exhausted startup attempts leave the crash eligible for a later recovery",
   const reopened = fakeAgent();
   await recovery.turnFailed(agent(failed.metadata), reopened.control);
   assert.equal(reopened.metadata[continuedKey], oom.podUid);
+});
+
+const lostWorkspace = "Codex app-server exited with code 255 and signal null\n" +
+  "ERROR worker quit with fatal: Transport channel closed\nLost the connection to the workspace.";
+
+test("workspace disconnect waits for readiness and resumes exactly once", async () => {
+  let checks = 0;
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined,
+    async workspaceReady() {
+      if (++checks === 1) throw new Error("offline");
+      return checks === 3;
+    },
+  });
+  const fake = fakeAgent();
+  const pending = recovery.turnFailed(agent(), fake.control, "lost", lostWorkspace);
+  assert.equal(recovery.isReconnecting("ws"), true);
+  await pending;
+  assert.equal(checks, 3);
+  assert.equal(recovery.isReconnecting("ws"), false);
+  assert.equal(fake.calls.filter(call => call === "reload").length, 1);
+  assert.deepEqual(fake.calls.filter(call => call.startsWith("send:")), [`send:${gatewayResumeMessage}`]);
+});
+
+test("manual resume during a readiness check cancels automatic recovery", async () => {
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined,
+    async workspaceReady() { recovery.turnStarted("a1"); return true; },
+  });
+  const fake = fakeAgent();
+  await recovery.turnFailed(agent(), fake.control, "lost", lostWorkspace);
+  assert.equal(recovery.isReconnecting("ws"), false);
+  assert.ok(!fake.calls.includes("reload"));
+});
+
+const exit137 = "[System Error] Codex app-server exited with code 137 and signal null\nERROR worker quit with fatal: Transport channel closed";
+
+test("Codex 137 checks readiness, resumes once and warns on repeated kills", async () => {
+  let checks = 0;
+  const logs: string[] = [];
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined,
+    log: message => logs.push(message), memoryDiagnostics: async () => "oom_kill=2",
+    workspaceReady: async () => ++checks === 2 });
+  const fake = fakeAgent();
+  await recovery.turnFailed(agent(), fake.control, "lost", exit137);
+  assert.equal(checks, 2);
+  assert.deepEqual(fake.calls.filter(call => call.startsWith("send:")), [`send:${killedResumeMessage}`]);
+  assert.ok(logs.some(line => line.includes("oom_kill=2")));
+  await recovery.turnFailed(agent(fake.metadata), fake.control, "retry", exit137);
+  assert.ok(logs.some(line => line.includes("Possible memory pressure")));
+  assert.equal(fake.calls.filter(call => call === "reload").length, 1);
+});
+
+test("exit 137 requires a routed, ready workspace and a Codex failure", async () => {
+  for (const [summary, ready, message] of [
+    [undefined, true, exit137], ["unavailable", false, exit137], ["unavailable", true, "Shell exited with code 137"],
+  ] as const) {
+    const fake = fakeAgent();
+    const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined,
+      memoryDiagnostics: async () => summary, workspaceReady: async () => ready });
+    await recovery.turnFailed(agent(), fake.control, "lost", message);
+    assert.ok(!fake.calls.includes("reload"));
+  }
+});
+
+test("memory diagnostics keep the byte limit separate from event counts and discard unrelated output", () => {
+  assert.equal(memorySummary("current 10\npeak 20\nmax 30\nmax 1\noom 3\noom_kill 2\nunrelated output"),
+    "cgroup memory (bytes, cumulative event counts): current=10 peak=20 max=30 oom=3 oom_kill=2");
+  assert.equal(memorySummary("permission denied"), "memory counters unavailable");
+});
+
+test("an unconfirmed writer or missing rollout stops recovery without sending", async () => {
+  for (const stuck of [true, false]) {
+    const fake = fakeAgent();
+    let attempts = 0;
+    fake.control.reload = async () => { attempts++; throw new Error("no rollout found for thread id abc"); };
+    const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined,
+      memoryDiagnostics: async () => "unavailable", workspaceReady: async () => stuck ? "blocked" as const : true });
+    await recovery.turnFailed(agent(), fake.control, "lost", exit137);
+    assert.equal(attempts, stuck ? 0 : 1);
+    assert.ok(!fake.calls.some(call => call.startsWith("send:")));
+  }
 });

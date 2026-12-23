@@ -130,6 +130,7 @@ export const workspaceBadges = defineRpc({
   input: z.object({ connectionId: poolId, revision: z.string(), rows: z.array(badgeAssignment).min(1).max(128), availability: z.literal(true).optional() }),
   output: z.array(workspaceProgress.extend({
     ...badgeAssignment.shape,
+    reconnecting: z.boolean().optional(),
     label: z.string().optional(),
     poolPrivilege: z.boolean().optional(),
   })),
