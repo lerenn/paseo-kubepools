@@ -38,7 +38,7 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
     usePaseo: () => ({}),
     useRpc: (rpc: unknown) => { assert.equal(rpc, workspaceBadges); return read; },
   } });
-  const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
+  const { PoolWorkspaceBadge, poolBadgeIcon } = await import("../client/workspace-badge.js");
   const { clearParkedBadge } = await import("../client/badge-queries.js");
   const client = new QueryClient();
   const key = ["workspace-badges", "host", "r", "demo"];
@@ -56,7 +56,7 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   assert.deepEqual(rows().map(row => row.label), ["Compute", "Pod", "Pod"]);
   assert.equal(rows()[0].icon, "Pause");
   assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged, Parked");
-  assert.equal(rows()[1].icon, undefined);
+  assert.equal(rows()[1].icon, poolBadgeIcon);
 
   async function refresh(next: WorkspaceBadge[]) {
     result = next;
@@ -67,13 +67,13 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   await refresh([{ ...a, label: "Compute", sandbox: "absent", availability: "no_active_instance" },
     { ...running, sandbox: "unknown", noVisiblePods: true, availability: "gateway_unavailable" }]);
   assert.deepEqual(rows().map(r => r.label), ["Compute", "Pod", "Pod"]);
-  assert.ok(rows().every(r => r.icon === undefined));
+  assert.ok(rows().every(r => r.icon === poolBadgeIcon));
   assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged");
   const changeA = () => act(async () => clearParkedBadge(client, key, "a"));
   await refresh(both);
   assert.equal(rows()[1].icon, "Pause");
   await changeA();
-  assert.deepEqual(rows().map(r => r.icon), [undefined, "Pause", "Pause"]);
+  assert.deepEqual(rows().map(r => r.icon), [poolBadgeIcon, "Pause", "Pause"]);
   await refresh(both);
   fail = true;
   await refresh(both);
@@ -93,7 +93,7 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   assert.ok(rows().every(r => r.icon !== "Pause"), "changing A cannot restore B's pre-mount confirmation");
   resume();
   await settle();
-  assert.deepEqual(rows().map(r => r.icon), [undefined, "Pause", "Pause"],
+  assert.deepEqual(rows().map(r => r.icon), [poolBadgeIcon, "Pause", "Pause"],
     "a poll started before the change can only confirm unaffected rows");
   delay = undefined;
   await refresh([running]);
@@ -117,7 +117,7 @@ test("the sidebar shares one read, shows a fresh parked result only on its own r
   await refresh([paused]);
   await refresh([{ ...a, label: "Compute", sandbox: "running" }]);
   assert.equal(rows()[0].label, "Compute");
-  assert.equal(rows()[0].icon, undefined);
+  assert.equal(rows()[0].icon, poolBadgeIcon);
   assert.equal(rows()[0].accessibilityLabel, "Pool: Compute, privileged");
 
   await refresh([paused]);

@@ -88,6 +88,10 @@ test("one pool at a time: selector, default, overview, resources and its mounts"
   assert.match(display(), /"Pod \(\+ Docker\)"/);
   assert.doesNotMatch(display(), /\(privileged\)/);
   assert.match(display(), /privileged Docker daemon/);
+  assert.doesNotMatch(display(), /"Docker sidecar"|Pool mounts/);
+  await press("Mounts");
+  assert.match(display(), /Pool mounts/);
+  await press("Resources");
   assert.match(display(), /"Docker sidecar".*"512Mi \/ —"/);
   assert.match(display(), /"MCP relay"/);
   assert.doesNotMatch(display(), /Unset/);
@@ -103,6 +107,8 @@ test("one pool at a time: selector, default, overview, resources and its mounts"
   assert.match(display(), /2\/3 Ready/);
   assert.match(display(), /1 preparing/);
   assert.match(display(), /Min 1 · Max 6/);
+  assert.doesNotMatch(display(), /Warm-up p90/);
+  await press("Metrics");
   assert.match(display(), /Demand: 0\.0 eligible workspaces\/min/);
   assert.match(display(), /Warm-up p90: 42\.5 s/);
   await act(async () => { view.update(createElement("view")); });

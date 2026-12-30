@@ -101,17 +101,21 @@ export function ParkingControls({ workspaceId, route, row, update, theme, disabl
   const id = pending?.operationId ?? receipt?.operationId ?? current?.operationId;
   const reason = current?.holdReason ?? receipt?.holdReason;
   return (
-    <View style={{ alignItems: "flex-start", gap: 4 }}>
+    <>
       <Button theme={theme} label={pending ? "Check operation" : "Parking status"} quiet disabled={disabled || moved}
         onPress={() => submit(false)} />
-      {moved && <Text style={style}>Routing changed. Check this operation on the original assignment.</Text>}
-      {receipt && <Text style={style}>Operation result · {receipt.state}</Text>}
-      {reason && <Text style={style}>{parkingExplanation(reason) ?? reason.replaceAll("_", " ")}</Text>}
-      {id && <Text selectable style={style}>Operation {id}</Text>}
-      {current?.canPark && <Text style={style}>Park stops temporary jobs and discards local files on temporary storage. Persistent mounts and sessions are kept.</Text>}
-      {current?.canRequeue && <Text style={style}>Requeue restores the workspace. Paused jobs stay paused.</Text>}
-      {(current?.canPark || current?.canRequeue) && <Button theme={theme} label={current.canPark ? "Park workspace" : "Requeue workspace"}
-        danger={current.canPark} disabled={disabled || !!pending} onPress={() => submit(true)} />}
-    </View>
+      {(moved || receipt || reason || id || current?.canPark || current?.canRequeue) && (
+        <View style={{ width: "100%", alignItems: "flex-start", gap: 4 }}>
+          {moved && <Text style={style}>Routing changed. Check this operation on the original assignment.</Text>}
+          {receipt && <Text style={style}>Operation result · {receipt.state}</Text>}
+          {reason && <Text style={style}>{parkingExplanation(reason) ?? reason.replaceAll("_", " ")}</Text>}
+          {id && <Text selectable style={style}>Operation {id}</Text>}
+          {current?.canPark && <Text style={style}>Park stops temporary jobs and discards local files on temporary storage. Persistent mounts and sessions are kept.</Text>}
+          {current?.canRequeue && <Text style={style}>Requeue restores the workspace. Paused jobs stay paused.</Text>}
+          {(current?.canPark || current?.canRequeue) && <Button theme={theme} label={current.canPark ? "Park workspace" : "Requeue workspace"}
+            danger={current.canPark} disabled={disabled || !!pending} onPress={() => submit(true)} />}
+        </View>
+      )}
+    </>
   );
 }

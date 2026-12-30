@@ -5,7 +5,7 @@ import { Icon, ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { readPoolMounts, setPoolMount, type ExecutionPool } from "../shared/contracts.js";
 import type { NamedConnection } from "../shared/settings.js";
-import { Badge, Button, type Theme } from "./components.js";
+import { Badge, Button, DetailToggle, type Theme } from "./components.js";
 
 // Daemon → workspace paths, grouped: a group with more than one mount collapses into a summary row.
 type Item = {
@@ -88,6 +88,8 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
   target: { connectionId: string; pool: string };
   refreshToken?: number;
 }) {
+  const [mountsOpen, setMountsOpen] = useState(refreshToken === undefined);
+  const [help, setHelp] = useState(false);
   const read = useRpc(readPoolMounts);
   const set = useRpc(setPoolMount);
   const cache = useQueryClient();
@@ -193,6 +195,9 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
 
   return (
     <View style={styles.section}>
+      {refreshToken !== undefined && <DetailToggle theme={theme} title="Mounts" icon="HardDrive"
+        summary={mounts ? `${mounts.required.length} required · ${mounts.optional.length} optional` : ""}
+        open={mountsOpen} onPress={() => setMountsOpen(!mountsOpen)} />}
       {refreshToken === undefined && <View style={styles.refresh}>
         <Button theme={theme} label="Refresh mounts" disabled={query.isFetching || update.isPending}
           onPress={() => { update.reset(); void query.refetch(); }} />
@@ -200,7 +205,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
       {query.isPending && <Text style={text}>Loading mounts…</Text>}
       {query.isError && <Text role="alert" style={text}>{query.error.message}</Text>}
       {update.isError && <Text role="alert" style={text}>{update.error.message}</Text>}
-      {mounts && (
+      {mountsOpen && mounts && (
         <>
           <ScrollView horizontal style={styles.scroll} contentContainerStyle={styles.content}>
             <View role="table" accessibilityLabel="Pool mounts" style={[styles.frame, border, { minWidth }]}>
@@ -241,14 +246,17 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
               })}
             </View>
           </ScrollView>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <Button theme={theme} icon="Info" quiet label="Mount guide" onPress={() => setHelp(!help)} />
           {items.some(({ group }) => group === "Internal") && (
             <View style={styles.refresh}>
-              <Button theme={theme} label={showInternal ? "Hide internal mounts" : "Show internal mounts"}
+              <Button theme={theme} quiet label={showInternal ? "Hide internal mounts" : "Show internal mounts"}
                 onPress={() => setShowInternal(!showInternal)} />
             </View>
           )}
-          <Text style={text}>Daemon paths are on the Paseo host, workspace paths in the workspace&apos;s pod. Placeholders such as &lt;worktree&gt; or &lt;repository&gt; stand for each workspace&apos;s own directory.</Text>
-          {mounts.optional.length === 0 && <Text style={text}>No optional mounts are approved for this pool.</Text>}
+          </View>
+          {help && <Text style={text}>Daemon paths are on the Paseo host, workspace paths in the workspace&apos;s pod. Placeholders such as &lt;worktree&gt; or &lt;repository&gt; stand for each workspace&apos;s own directory.</Text>}
+          {help && mounts.optional.length === 0 && <Text style={text}>No optional mounts are approved for this pool.</Text>}
           {mounts.editable && <Text style={text}>Mount edits apply to new pods. Assigned pods use their current mounts until recreation.
             {mounts.warm ? " The controller replaces unclaimed warm pods for this pool." : ""}</Text>}
         </>
