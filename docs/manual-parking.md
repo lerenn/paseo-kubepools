@@ -10,6 +10,16 @@ The Gateway derives `X-Paseo-Parking-Target` from the authenticated principal, w
 
 When the controller can capture launch evidence at Pod creation, it sets `paseo.dev/parking-launch` to a lowercase 64-character SHA-256 digest of the pre-stamp Pod and retained claim UID mapping. Admission checks the format if present. Updates must preserve both its presence and value, including absence on older Pods. Never add a stamp at claim time or copy one into the restore shape. A digest alone, a Job record or a Ready Pod cannot establish Park permission.
 
+### Restartable cache workers
+
+A configured restartable init container can participate in parking when it runs unprivileged with a non-root identity and a read-only root filesystem. It must mount only one empty generic ephemeral claim. The controller checks the rendered worker definition and mount against the Pod, rejects clone sources, selectors and prebound volumes, and requires kubelet termination evidence before retiring the writer. Existing session admission still prohibits generic ephemeral volumes by default. Check the target cluster’s admission policy before enabling this layout.
+
+Grant the controller only namespaced `get` on each exact generated claim name (`<physical-pod>-<volume>`) through a separate Role and RoleBinding. A warm workspace also needs the logical destination claim name. Kubernetes RBAC cannot express a name prefix. Never omit or empty `resourceNames`, or grant list, watch, create, update or delete. Keep the grant in place until the controller verifies absence after parking and completes requeue. A forbidden response never counts as absence.
+
+The controller verifies the sole Pod owner, UID, binding and separation from retained storage. A changed claim or volume invalidates the observation. The cache contents disappear on park. Requeue waits for the old Pod and ephemeral PVC to disappear, then uses a new cache with the original retained session.
+
+Upgrading the controller preserves the existing launch format. Earlier controllers could stamp a workspace with a restartable init but omit its journal. In that case preserve the original pool, relay, Pod revision, assignment and claims and wait for an independently authorized, verified workspace PUT. A status read cannot create the receipt. Never fabricate evidence or restart a workspace to obtain it.
+
 ### Ordinary recreation and optional mounts
 
 Stop and idle retirement preserve the launch record. Before creating a replacement or assigning a standby, the controller verifies the unbound session inode and the retained PVC UIDs and bound volumes. It checks again before binding the session. A pending claim may acquire its first binding once. The controller saves that volume on the existing receipt before provisioning, binding a recovered writer or completing a replacement handoff. If proof is missing or different, preserve the directory, binding, journal and any replacement handoff for reconciliation. Never initialize another session to recover a pinned workspace.

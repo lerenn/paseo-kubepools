@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/lerenn/paseo-kubepools/internal/leadership"
@@ -10,10 +11,11 @@ import (
 
 type parkingView struct {
 	parking.Snapshot
-	record   parkingRecord
-	seq      int
-	pod      *leadership.WorkspacePod
-	manifest podManifest
+	record    parkingRecord
+	seq       int
+	pod       *leadership.WorkspacePod
+	manifest  podManifest
+	temporary map[string]claimPin
 }
 
 // Under the workspace lock, after resolving the physical Pod and warm assignment,
@@ -164,18 +166,25 @@ func (l localParking) observe(ctx context.Context, principal, name, id string) (
 	}
 	desired, _, err := r.Launch.render(c, pool)
 	if err != nil || r.Launch.verifyStorage(desired) != nil ||
-		pod != nil && (!r.Launch.writerLayout(c, pod, pool, desired) || !r.Launch.temporaryReadable(ctx, c)) {
+		pod != nil && !r.Launch.writerLayout(c, pod, pool, desired) {
 		return v, nil
 	}
 	pins, err := r.Launch.claims(ctx, c, desired, false)
 	if err != nil || !c.live(ctx, name) {
 		return v, nil
 	}
+	r.Launch.Claims = pins
 	if v.State == "running" {
 		// In particular bind the first observed volume of a delayed-binding PVC.
 		v.Revision = revision([]any{v.Revision, pins})
+		if len(r.Launch.Temporary) != 0 {
+			v.temporary, ok = r.Launch.temporaryPins(ctx, c)
+			if !ok || !c.live(ctx, name) {
+				return v, nil
+			}
+			v.Revision = revision([]any{v.Revision, v.temporary})
+		}
 	}
-	r.Launch.Claims = pins
 	if v.State == "running" && len(r.Jobs) > 0 {
 		if _, err := c.ownedJobs(ctx, r.Launch.physical(), r.Launch.PodUID, r.Jobs); err != nil {
 			return v, nil
@@ -285,7 +294,10 @@ func (v *parkingView) sameWriter(ctx context.Context, c *Controller) bool {
 	_, p, err := c.resolveInstance(ctx, r.Principal, r.Sandbox)
 	pool, ok := c.pool(r.Principal, r.Pool)
 	if err != nil || !ok || !r.writerLayout(c, p, pool, v.manifest) || p.Metadata.ResourceVersion != v.pod.Metadata.ResourceVersion ||
-		p.Status.Phase != "Running" || !podStatus(p).Ready || !r.temporaryReadable(ctx, c) {
+		p.Status.Phase != "Running" || !podStatus(p).Ready {
+		return false
+	}
+	if pins, valid := r.temporaryPins(ctx, c); !valid || !maps.Equal(pins, v.temporary) {
 		return false
 	}
 	inode, err := c.store.SessionInode(r.Sandbox, r.physical())
