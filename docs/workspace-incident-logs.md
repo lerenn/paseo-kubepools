@@ -65,7 +65,7 @@ done | jq -Rc --arg w "$workspace" --arg k "$workspace_key" --arg r "$reservatio
 
 For restarted containers, run the query with `--previous` and the same filter.
 An already deleted pod cannot be queried through this endpoint. For a live
-daemon, `paseo plugin logs kubernetes-sandbox --json` shows recent plugin output.
+daemon, `paseo plugin logs kubepools --json` shows recent plugin output.
 
 Find current pod IDs from **KubePools → Pods**. Given a reservation ID,
 use the controller's pod label to look up that reservation without printing the

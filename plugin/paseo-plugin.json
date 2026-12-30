@@ -1,5 +1,5 @@
 {
-  "id": "kubernetes-sandbox",
+  "id": "kubepools",
   "name": "KubePools",
   "description": "Run a Paseo workspace's agents, terminals and commands in a Kubernetes pod.",
   "requirements": {

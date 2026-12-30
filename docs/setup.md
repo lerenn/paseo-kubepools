@@ -57,6 +57,8 @@ Run the [launch preflight](setup-advanced.md#launch-preflight) before enabling w
 
 ## Paseo user setup
 
+Paseo stores the host configuration in `~/.paseo/plugin-settings/kubepools/config.json` (relative to `$PASEO_HOME` when set). If the installed plugin ID is `kubernetes-sandbox`, [migrate the settings and reinstall once](naming.md#reinstall-the-plugin-as-kubepools) before continuing.
+
 1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubepools:plugin --ref "$RELEASE_TAG"`.
 2. Open **KubePools → Gateway → Set up Gateway**. Enter the private HTTPS URL and the absolute token file path on the daemon. If the Gateway uses a private CA, enter its CA file path. Select **Check connection**, then **Save Gateway**.
 3. Create a test workspace and choose **Standard** under **Execution**. Start an agent or terminal, verify the checkout is accessible, and confirm the pod status under **KubePools → Workspaces**.
