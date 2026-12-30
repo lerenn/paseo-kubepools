@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.9.37
+
+- Add parking status, park and requeue tools for a parent agent managing an idle child workspace.
+
 - Store host settings in `~/.paseo/plugin-settings/kubepools/config.json`. Existing installations need a [one-time settings copy and reinstall](docs/naming.md#reinstall-the-plugin-as-kubepools). Workspace execution metadata stays unchanged.
 
 ## v0.9.31

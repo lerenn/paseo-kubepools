@@ -736,7 +736,7 @@ export default function contribute(server: PluginServerContext) {
       return {
         ...request,
         wrap,
-        ...(interactive && { tools: [...request.tools, forwardPort, removePortForward] }),
+        ...(interactive && { tools: [...request.tools, forwardPort, removePortForward, ...parking.tools] }),
         ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }),
       };
     }),

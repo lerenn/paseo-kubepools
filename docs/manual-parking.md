@@ -81,7 +81,15 @@ async function requeue(operationId) {
 
 Generate a fresh UUID v4 with `crypto.randomUUID()` for each requested change. On a lost Gateway reply the plugin checks the original operation once. If the caller loses its reply or sees `unknown`, use `check(operationId)` with that same ID. Never retry a write on uncertainty. The screen keeps an unresolved operation tied to the original host, workspace and assignment across tab changes. Save the ID separately before closing the client. A definite busy refusal clears the pending operation. Operation history cannot authorize a new action. Wait for `parked` after Park and `running` after Requeue.
 
-The daemon resolves the assigned connection, pool and privilege internally. The Gateway checks the workspace route and current pool grant, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. No agent tool is added.
+The daemon resolves the assigned connection, pool and privilege internally. The Gateway checks the workspace route and current pool grant, including privileged assignments. Calls cannot supply a connection, destination, credentials or privilege. The same route and privilege checks apply to agent tools.
+
+### Agent tools
+
+A parent in an interactive KubePools workspace can manage another workspace in the same project on the same daemon. The target must have exactly one active agent, an attached direct child of the caller. Hidden agents count. Mutations also require an idle child with no pending permissions, active turn or background work. An absent parent binding, shared workspace or incomplete inventory blocks the request.
+
+1. Before parking, verify that temporary work can safely be discarded. Call `kubepools_parking_status` with `workspaceId`. Require `canPark` or `canRequeue` for the intended action.
+2. Call `kubepools_park` or `kubepools_requeue` with that `workspaceId`, the current `revision` as `expectedRevision` and a fresh UUID v4 as `operationId`. Save this ID before submitting. The tool rechecks eligibility.
+3. On an uncertain result, pass the original `operationId` and `workspaceId` to `kubepools_parking_status`. Never replay a write. After completion, omit the operation ID to verify the current state. Requeue does not restart jobs.
 
 ### Reading availability
 

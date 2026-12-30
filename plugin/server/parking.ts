@@ -1,3 +1,4 @@
+import { parkingTools } from "./parking-tools.js";
 import type { PluginHandlerContext, PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { withWorkspaceExecution } from "../shared/execution.js";
 import {
@@ -147,6 +148,7 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
   const protectedWorkspace = (id: string) => changing.has(id) || pending.has(id) || parked.has(id);
   return {
     protectedWorkspace,
+    tools: parkingTools(request),
     observationVersion(id: string) {
       if (changing.has(id) || stopping.has(id) || pending.has(id) || routing.unavailable(id)) return;
       return changes.get(id) ?? 0;
