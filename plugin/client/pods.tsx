@@ -55,11 +55,11 @@ export function PodsPage({ hostId, theme, revision, configured }: {
   const unavailable = query.data?.unavailable ?? [];
   const observedAt = query.isError ? 0 : query.data?.observedAt ?? 0;
   return (
-    <Card theme={theme} icon="Box" title="Pods" description="Workspace pods and warm slots preparing a checkout.">
-      <View style={{ alignSelf: "flex-start" }}>
+    <Card theme={theme} icon="Box" title="Pods" description="Workspace pods and warm slots preparing a checkout."
+      headerActions={
         <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={!configured || revision === null || query.isFetching}
           onPress={() => void query.refetch()} />
-      </View>
+      }>
       {!configured && <Text style={text}>Set up a Gateway to view workspace pods.</Text>}
       {configured && query.isPending && revision !== null && <Text style={text}>Loading pods…</Text>}
       {query.isError && <Text accessibilityRole="alert" style={text}>The pod list could not be refreshed.</Text>}

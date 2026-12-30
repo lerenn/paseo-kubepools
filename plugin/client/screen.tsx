@@ -146,6 +146,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
   const forward = useRpc(portForwards);
   const retrySetup = useRpc(workspaceSetupRetry);
   const prepareSave = useRpc(prepareSettingsSave);
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
   const [tab, setTab] = useState<TabId>(TABS[0].id);
   const [editor, setEditor] = useState<{ connection: NamedConnection; existing: boolean } | null>(null);
   const [editorCheck, setEditorCheck] = useState<Awaited<ReturnType<typeof check>> | null>(null);
@@ -345,16 +346,18 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
           {migrating && <Text accessibilityRole="alert" style={text}>
             Saved workspace assignments are waiting for Gateway migration. Ask your administrator to confirm that the Gateway is ready and old workspaces have stopped, then open Gateway to migrate.
           </Text>}
-          {tab === "connection" && <Card theme={theme} icon={controllerIcon} title="Gateway" description="Use the Gateway URL and one credential provided by your administrator.">
-            {gateway && <Text style={text}>{gateway.controllerUrl}</Text>}
-            {!editor && (
-              <Button theme={theme} label={migrating ? "Migrate to Gateway" : gateway ? "Edit or check Gateway" : "Set up Gateway"}
+          {tab === "connection" && <Card theme={theme} icon={controllerIcon} title="Gateway"
+            headerActions={!editor && (
+              <Button theme={theme} label={migrating ? "Migrate to Gateway" : gateway ? "Manage" : "Set up Gateway"}
+                icon="Settings" accessibilityLabel={gateway && !migrating ? "Edit or check Gateway" : undefined}
                 disabled={busy}
                 onPress={() => {
                   setEditor({ connection: gateway ?? blankConnection(standardConnectionId, "Gateway"), existing: Boolean(gateway) });
                   setEditorCheck(null);
                 }} />
-            )}
+            )}>
+            {!editor && gateway && <Text selectable style={text}>{gateway.controllerUrl}</Text>}
+            {(!gateway || editor) && <Text style={text}>Use the URL and credential from your administrator.</Text>}
             {editor && (
               <View style={{ gap: 12 }}>
                 {connectionFields.map(({ key, label, placeholder, help }) => (
@@ -410,7 +413,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
               disabled={poolControlsDisabled} defaultPicker={defaultPicker}
               onRefresh={() => setDiscoveryRun((run) => run + 1)}>
               <SettingsSwitch label="Require a pool"
-                hint="Require an authorized pool for workspace agent sessions, terminals and setup commands. Existing sessions and unassigned workspace history and teardown stay available."
+                hint="New sessions, terminals and setup commands must use an authorized pool. Existing sessions stay available."
                 value={config.requirePool} disabled={busy || migrating || settings.status !== "ready"}
                 onValueChange={(required) => void action(() => save({ ...config, requirePool: required }))} />
               {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available pools.</Text>}
@@ -490,6 +493,7 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;
+                  const expanded = expandedRows.has(row.id);
                   const rawTitle = row.title?.trim() || row.name.trim() || row.directory;
                   // Generated titles can be truncated in the middle of a Markdown link.
                   const title = rawTitle.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]*(?:\)|$)/g, "$1");
@@ -517,49 +521,65 @@ export function KubePoolsScreen({ host, theme, layout }: PluginScreenProps) {
                             <View style={[workspaceList.dot, { backgroundColor: statusColor }]} />
                             <Text style={[workspaceList.statusText, { color: theme.colors.foreground }]}>{status}</Text>
                           </View>
-                          {!label && !parking?.current && display.explanation &&
-                            <Text style={text}>{display.explanation}</Text>}
                           <Text style={[workspaceList.path, { color: chosen?.privileged ? theme.colors.statusWarning : theme.colors.foregroundMuted }]}>
                             {chosen?.label ?? row.assignedPool ?? "Choose a pool"}
                           </Text>
                         </View>
-                        <View style={[workspaceList.wrap, !layout.compact && workspaceList.actions]}>
-                          {reviewRoute && !choosing && (
-                            <Button theme={theme} label="Change pool" icon="Layers" quiet
-                              accessibilityLabel={rowActionLabel("Change pool")}
-                              disabled={busy || !available.length}
-                              onPress={() => {
-                                setConfirmation(null);
-                                choose(row.id, connection.id, chosen?.id);
-                              }} />
-                          )}
-                          {!protectedRow && isConfigured(connection) && !editingPorts && (
-                            <Button theme={theme} label="Forward ports" icon="Cable" quiet accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
-                              onPress={() => void action(async () => {
-                                const { forwards } = await forward({ workspaceId: row.id });
-                                const input = forwards.map(({ podPort, hostPort }) => `${podPort}:${hostPort}`).join(", ");
-                                setPortEditor({ workspaceId: row.id, input, forwards });
-                              }, row.id)} />
-                          )}
-                          {!protectedRow && hasInstance && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
-                            <Button theme={theme} label="Stop workspace" icon="Square" quiet accessibilityLabel={rowActionLabel("Stop workspace")} disabled={busy || !isConfigured(connection)}
-                              onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
-                          )}
-                          {reviewRoute && !choosing && !config.requirePool && (
-                            <Button theme={theme} label="Use local execution" icon="Ban" quiet accessibilityLabel={rowActionLabel("Use local execution")} disabled={busy}
-                              onPress={() => void action(() => save({
-                                ...config,
-                                workspaces: config.workspaces.filter(({ id }) => id !== row.id),
-                                localWorkspaces: row.createdWithPool ? [...config.localWorkspaces, row.id] : config.localWorkspaces,
-                              }), row.id)} />
-                          )}
-                        </View>
+                        <Pressable accessibilityRole="button" accessibilityLabel={rowActionLabel("Details")} aria-expanded={expanded}
+                          style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, minHeight: 40,
+                            alignSelf: layout.compact ? "flex-start" : "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}
+                          onPress={() => setExpandedRows(previous => {
+                            const next = new Set(previous);
+                            if (expanded) next.delete(row.id);
+                            else next.add(row.id);
+                            return next;
+                          })}>
+                          <Text style={{ color: theme.colors.foreground, fontWeight: "500", fontSize: 13 }}>Details</Text>
+                          <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={15} color={theme.colors.foregroundMuted} />
+                        </Pressable>
                       </View>
-                      {(parking?.pending || chosen && row.assignedPrivilege !== undefined && isConfigured(connection)) && !choosing && !confirming && !editingPorts &&
-                        <ParkingControls route={route} row={parking}
-                          update={updateParking}
-                          theme={theme} workspaceId={row.id} disabled={busy || !chosen || !isConfigured(connection)}
-                          run={task => action(task, row.id)} />}
+                      {expanded && !label && !parking?.current && display.explanation &&
+                        <Text style={text}>{display.explanation}</Text>}
+                      {(expanded || parking?.pending) && (
+                        <View style={[workspaceList.wrap, table.divider, { borderColor: theme.colors.border, paddingTop: 6 }]}>
+                          {expanded && <>
+                            {reviewRoute && !choosing && (
+                              <Button theme={theme} label="Change pool" icon="Layers" quiet
+                                accessibilityLabel={rowActionLabel("Change pool")}
+                                disabled={busy || !available.length}
+                                onPress={() => {
+                                  setConfirmation(null);
+                                  choose(row.id, connection.id, chosen?.id);
+                                }} />
+                            )}
+                            {!protectedRow && isConfigured(connection) && !editingPorts && (
+                              <Button theme={theme} label="Forward ports" icon="Cable" quiet accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
+                                onPress={() => void action(async () => {
+                                  const { forwards } = await forward({ workspaceId: row.id });
+                                  const input = forwards.map(({ podPort, hostPort }) => `${podPort}:${hostPort}`).join(", ");
+                                  setPortEditor({ workspaceId: row.id, input, forwards });
+                                }, row.id)} />
+                            )}
+                            {!protectedRow && hasInstance && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
+                              <Button theme={theme} label="Stop workspace" icon="Square" danger quiet accessibilityLabel={rowActionLabel("Stop workspace")} disabled={busy || !isConfigured(connection)}
+                                onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
+                            )}
+                            {reviewRoute && !choosing && !config.requirePool && (
+                              <Button theme={theme} label="Use local execution" icon="Ban" quiet accessibilityLabel={rowActionLabel("Use local execution")} disabled={busy}
+                                onPress={() => void action(() => save({
+                                  ...config,
+                                  workspaces: config.workspaces.filter(({ id }) => id !== row.id),
+                                  localWorkspaces: row.createdWithPool ? [...config.localWorkspaces, row.id] : config.localWorkspaces,
+                                }), row.id)} />
+                            )}
+                          </>}
+                          {(parking?.pending || expanded && chosen && row.assignedPrivilege !== undefined && isConfigured(connection)) && !choosing && !confirming && !editingPorts &&
+                            <ParkingControls route={route} row={parking}
+                              update={updateParking}
+                              theme={theme} workspaceId={row.id} disabled={busy || !chosen || !isConfigured(connection)}
+                              run={task => action(task, row.id)} />}
+                        </View>
+                      )}
                       {!label && row.setup?.state === "failed" && (
                         <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
                           {row.setup.message && <Text style={text}>{row.setup.message}</Text>}
@@ -675,7 +695,6 @@ const workspaceList = StyleSheet.create({
   status: { flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 },
   statusText: { fontSize: 13, lineHeight: 18, flexShrink: 1 },
   dot: { width: 7, height: 7, borderRadius: 4 },
-  actions: { flexBasis: 242, flexShrink: 1, maxWidth: "100%" },
   wrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
   panel: { padding: 12, borderRadius: 8, gap: 8 },
 });

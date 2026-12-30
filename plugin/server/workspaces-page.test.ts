@@ -39,6 +39,7 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
     { ...assigned, id: "stuck", name: "Stuck workspace", directory: "/stuck", sandbox: "stuck" },
   ];
   const values = settingsSchema.parse({
+    worktreeSetup: [{ repository: "/home/org/repo", command: ["bash", "/home/org/repo/setup-script"] }],
     connections: [{ id: "demo", name: "Demo", gateway: true, controllerUrl: "https://gateway", tokenFile: "/token" }],
   });
   const pod = { name: "workspace-" + "a".repeat(32), namespace: "pool-namespace", pool: "standard",
@@ -98,6 +99,12 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
   assert.match(display(), /Ready workspace.*?Workspace ready/);
   assert.match(display(), /In PR Paseo Playbooks PR #432/);
   assert.doesNotMatch(display(), /github\.com\/lerenn\/pa/);
+  assert.doesNotMatch(display(), /Forward ports for Ready workspace|Stop workspace for Pending workspace/);
+  for (const row of workspaces.slice(1)) {
+    if (row.title) continue;
+    const toggle = view.root.findAllByProps({ accessibilityLabel: `Details for ${row.name}` })[0]!;
+    await act(async () => toggle.props.onPress());
+  }
   assert.match(display(), /Stopped workspace.*No running workspace.*Change pool for Stopped workspace/);
   assert.match(display(), /Ordinary.*No visible Pods.*older parking policy.*finish the upgrade/);
   assert.match(display(), /Fresh.*No active route.*Parking is unavailable until you launch/);
@@ -142,6 +149,25 @@ test("Workspaces shows workspace assignments regardless of pod state", async (t)
   assert.match(display(), /No pool workspaces on this host/);
   assert.doesNotMatch(display(), /PPM daemon|role":"table"/);
   await checkWidths(() => assert.match(display(), /No pool workspaces on this host/));
+
+  const press = async (accessibilityLabel: string) => {
+    await act(async () => view.root.findAllByProps({ accessibilityLabel })[0]!.props.onPress());
+  };
+  await press("Gateway");
+  await checkWidths(() => {
+    assert.match(display(), /org\/repo/);
+    assert.doesNotMatch(display(), /setup-script|Git credentials/);
+  });
+  await press("About worktree setup");
+  assert.match(display(), /Git credentials/);
+  await press("Setup for /home/org/repo");
+  assert.match(display(), /bash …\/setup-script/);
+  await press("Full setup details");
+  assert.match(display(), /\/home\/org\/repo\/setup-script/);
+  await press("Full setup details");
+  assert.doesNotMatch(display(), /\/home\/org\/repo\/setup-script/);
+  await press("Setup for /home/org/repo");
+  assert.doesNotMatch(display(), /setup-script/);
 
   const podsTab = view.root.findAllByProps({ accessibilityRole: "tab", accessibilityLabel: "Pods" })[0]!;
   await act(async () => podsTab.props.onPress());

@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
 import { displayLabel, readWarmPool, type ExecutionPool } from "../shared/contracts.js";
 import type { Configuration, NamedConnection } from "../shared/settings.js";
-import { Badge, Button, Card, type Theme } from "./components.js";
+import { Badge, Button, Card, DetailToggle, type Theme } from "./components.js";
 import { MountDetails } from "./pool-mounts.js";
 
 type Row = { connection: NamedConnection; pool: ExecutionPool };
@@ -74,6 +74,8 @@ function PoolDetails({ theme, selected, label, revision, refreshToken }: {
   refreshToken: number;
 }) {
   const { connection, pool } = selected;
+  const [resourcesOpen, setResourcesOpen] = useState(false);
+  const containers = pool.resources?.length ?? 0;
   const text = { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
   const strong = { color: theme.colors.foreground, fontSize: 13, lineHeight: 19 };
   const heading = { color: theme.colors.foreground, fontSize: 15, fontWeight: "600" as const };
@@ -85,10 +87,8 @@ function PoolDetails({ theme, selected, label, revision, refreshToken }: {
       <View style={styles.section}>
         <View style={styles.titleRow}>
           <Text role="heading" style={[heading, { fontSize: 18 }]}>{label}</Text>
-          <Text style={text}>{pool.id}</Text>
+          {pool.id !== controller && <Text style={text}>{pool.id}</Text>}
           {pool.privileged && <Badge theme={theme} label="Privileged" tone="warning" alignSelf="center" />}
-        </View>
-        <View style={styles.titleRow}>
           <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
           <Text style={text}>{controller === connection.name ? connection.name : `${controller} via ${connection.name}`}</Text>
         </View>
@@ -98,15 +98,18 @@ function PoolDetails({ theme, selected, label, revision, refreshToken }: {
 
       <WarmPoolDetails theme={theme} selected={selected} revision={revision} refreshToken={refreshToken} />
 
-      <View style={styles.section}>
-        <Text role="heading" style={heading}>Resources</Text>
-        {pool.resources?.length ? (
+      <View>
+        <DetailToggle theme={theme} title="Resources" icon="Cpu" open={resourcesOpen}
+          summary={`${containers} container${containers === 1 ? "" : "s"}`} onPress={() => setResourcesOpen(!resourcesOpen)} />
+        {resourcesOpen && (pool.resources?.length ? (
+          <View style={styles.section}>
+          <Text style={text}>Request / limit per container</Text>
           <ScrollView horizontal style={styles.scroll} contentContainerStyle={styles.scrollContent}>
             <View role="table" accessibilityLabel={`${displayLabel(pool)} resources`} style={[styles.table, border]}>
               <View role="row" style={[styles.row, { backgroundColor: theme.colors.surface2 }]}>
                 {["Container", "CPU", "RAM", "Ephemeral storage"].map((label, index) => (
                   <Text key={label} role="columnheader" style={[text, styles.header, index ? styles.resource : styles.container]}>
-                    {label}{index ? " (request / limit)" : ""}
+                    {label}
                   </Text>
                 ))}
               </View>
@@ -122,11 +125,11 @@ function PoolDetails({ theme, selected, label, revision, refreshToken }: {
               ))}
             </View>
           </ScrollView>
-        ) : <Text style={text}>The controller reported no containers.</Text>}
+          </View>
+        ) : <Text style={text}>The controller reported no containers.</Text>)}
       </View>
 
       <View style={styles.section}>
-        <Text role="heading" style={heading}>Mounts</Text>
         <MountDetails key={keyOf(selected)} theme={theme} revision={revision} refreshToken={refreshToken}
           target={{ connectionId: connection.id, pool: pool.id }} />
       </View>
@@ -137,6 +140,7 @@ function PoolDetails({ theme, selected, label, revision, refreshToken }: {
 function WarmPoolDetails({ theme, selected, revision, refreshToken }: {
   theme: Theme; selected: Row; revision: string | null; refreshToken: number;
 }) {
+  const [metrics, setMetrics] = useState(false);
   const read = useRpc(readWarmPool);
   const target = { connectionId: selected.connection.id, pool: selected.pool.id };
   const enabled = revision !== null && Boolean(selected.pool.warmPoolSizing || selected.pool.warmPoolCount);
@@ -159,22 +163,29 @@ function WarmPoolDetails({ theme, selected, revision, refreshToken }: {
   const demand = data?.demandPerMinute;
   const lead = data?.p90LeadMs;
   return (
-    <View style={styles.section}>
-      <Text role="heading" style={heading}>Warm pool</Text>
+    <View style={{ gap: 10, backgroundColor: theme.colors.surface0, borderRadius: 10, padding: 14 }}>
+      <View style={styles.titleRow}>
+        <Text role="heading" style={heading}>Warm pool</Text>
+        {data && <Badge theme={theme} label={data.mode === "auto" ? "Auto" : "Fixed"} />}
+        {data?.mode === "auto" && <View style={{ marginLeft: "auto" }}>
+          <Button theme={theme} quiet icon={metrics ? "ChevronUp" : "ChevronDown"} label="Metrics" onPress={() => setMetrics(!metrics)} />
+        </View>}
+      </View>
       {query.isError && <Text style={text}>Warm pool metrics unavailable.</Text>}
       {query.isPending && <Text style={text}>Loading warm pool metrics…</Text>}
       {data && (
         <View style={styles.titleRow}>
-          <Badge theme={theme} label={data.mode === "auto" ? "Auto" : "Fixed"} tone="muted" />
           <Text style={text}>{ready !== undefined && count !== undefined ? `${ready}/${count} Ready`
             : count !== undefined ? `Target: ${count} · Ready unavailable` : "Ready and target unavailable"}</Text>
           <Text style={text}>{data.preparing === undefined ? "Preparing unavailable" : `${data.preparing} preparing`}</Text>
           {data.mode === "auto" && <>
             <Text style={text}>{`Min ${data.min} · Max ${data.max}`}</Text>
+            {metrics && <View style={{ width: "100%", gap: 4 }}>
             <Text style={text}>{demand === undefined ? (ready === undefined ? "Demand unavailable" : "Demand: no 5-minute observation")
               : `Demand: ${demand.toFixed(1)} eligible workspaces/min (5 min)`}</Text>
             <Text style={text}>{lead === undefined ? (ready === undefined ? "Warm-up unavailable" : "Warm-up: no recent samples")
               : `Warm-up p90: ${(lead / 1_000).toFixed(1)} s (preparation start to claimable Ready)`}</Text>
+            </View>}
           </>}
         </View>
       )}
@@ -183,7 +194,7 @@ function WarmPoolDetails({ theme, selected, revision, refreshToken }: {
 }
 
 const styles = StyleSheet.create({
-  page: { gap: 22, minWidth: 0 },
+  page: { gap: 12, minWidth: 0 },
   toolbar: {
     flexDirection: "row", alignItems: "flex-start", justifyContent: "flex-end",
     flexWrap: "wrap", gap: 12, maxWidth: "100%",

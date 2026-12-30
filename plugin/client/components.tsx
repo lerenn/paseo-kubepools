@@ -353,3 +353,17 @@ export function Card({
     </View>
   );
 }
+
+export function DetailToggle({ theme, title, icon, summary, open, onPress }: {
+  theme: Theme; title: string; icon: string; summary: string; open: boolean; onPress(): void;
+}) {
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={title} aria-expanded={open} onPress={onPress}
+      style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 14, borderTopWidth: 1, borderColor: theme.colors.border }}>
+      <Icon name={icon} size={17} color={theme.colors.foregroundMuted} />
+      <Text style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: 15 }}>{title}</Text>
+      <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "right" }}>{summary}</Text>
+      <Icon name={open ? "ChevronDown" : "ChevronRight"} size={16} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+}

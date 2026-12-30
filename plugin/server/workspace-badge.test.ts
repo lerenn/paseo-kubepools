@@ -27,7 +27,7 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
       return getProgress;
     },
   } });
-  const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
+  const { PoolWorkspaceBadge, poolBadgeIcon } = await import("../client/workspace-badge.js");
   const client = new QueryClient();
   const key = ["workspace-badges", "demo", "r", "demo"];
   client.setQueryData(key, await getProgress());
@@ -41,7 +41,7 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
   const label = () => badge().label;
   const assertPoolOnly = () => {
     assert.equal(label(), "Pod");
-    assert.equal(badge().icon, undefined);
+    assert.equal(badge().icon, poolBadgeIcon);
     assert.equal(badge().accessibilityLabel, "Pool: Pod");
   };
   assertPoolOnly();

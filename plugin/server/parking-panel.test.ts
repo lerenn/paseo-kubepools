@@ -109,6 +109,8 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
       createElement(KubePoolsScreen as ElementType, { theme, host: { id: "remote" }, layout: { compact: true } })));
   });
   await open();
+  const expand = async () => act(async () => view.root.findAllByProps({ "aria-expanded": false })[0]!.props.onPress());
+  await expand();
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
   const labels = () => view.root.findAllByType(Button).map(b => b.props.label);
   const press = async (label: string) => {
@@ -171,6 +173,7 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
     includeRecovery = recover;
     if (recover) client.clear();
     await open();
+    await expand();
     assert.ok(labels().includes("Check operation"));
     assert.ok(JSON.stringify(view.toJSON()).includes(first));
     assert.equal(changes.length, 1);
@@ -193,7 +196,7 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   await press("Refresh status");
   await press("Parking status");
   assert.deepEqual(reads.at(-1), { workspaceId });
-  const { PoolWorkspaceBadge } = await import("../client/workspace-badge.js");
+  const { PoolWorkspaceBadge, poolBadgeIcon } = await import("../client/workspace-badge.js");
   let sidebar!: ReactTestRenderer;
   await act(async () => {
     sidebar = create(createElement(QueryClientProvider, { client },
@@ -209,7 +212,7 @@ test("Workspaces distinguishes unsent refusals from lost replies and restores th
   assert.ok(badgeReads > before);
   assert.equal(icons()[0], "Pause");
   await press("Requeue workspace");
-  assert.deepEqual(icons(), [undefined, "Pause"]);
+  assert.deepEqual(icons(), [poolBadgeIcon, "Pause"]);
   await act(async () => sidebar.unmount());
   const second = changes[2].operationId;
   assert.ok(second && second !== first && second !== changes[1].operationId);

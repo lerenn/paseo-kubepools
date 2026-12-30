@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Text, View } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, View } from "react-native";
 import type { WorkspaceProgress, WorkspaceSetup } from "../shared/contracts.js";
 import { worktreeSetupEntry, type Configuration } from "../shared/settings.js";
 import { Badge, Button, Card, Field, type Theme } from "./components.js";
@@ -62,44 +63,55 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
   onSave(entries: Entry[]): Promise<void>;
 }) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [help, setHelp] = useState(false);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 21 };
   const result = draft && parseEntry(draft);
   return (
     <Card theme={theme} icon="Terminal" title="Worktree setup"
-      description="Run a command once per new workspace, before the workspace starts."
+      headerControl={!draft && (
+        <Pressable accessibilityRole="button" accessibilityLabel="About worktree setup" aria-expanded={help}
+          onPress={() => setHelp(!help)} style={{ padding: 10 }}>
+          <Icon name="Info" size={17} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      )}
       headerActions={!draft && (
         <Button theme={theme} label="Add setup" icon="Plus" primary disabled={disabled || entries.length >= 50}
           onPress={() => setDraft({ repository: "", command: "", pools: "", timeout: "600", baseBranches: "" })} />
       )}>
-      <View style={{ borderLeftWidth: 3, borderColor: theme.colors.statusWarning, paddingLeft: 12, gap: 6 }}>
-        <Text style={[text, { color: theme.colors.statusWarning, fontWeight: "600" }]}>
-          Setup runs on the daemon with its Git credentials.
-        </Text>
-        <Text style={text}>
-          Paseo verifies checkout files against the base commit and requires the commit to come from an allowed origin branch’s history. Protect those branches. A wildcard (*) allows any commit origin serves, including commits pushed by a workspace.
-        </Text>
-      </View>
-      {entries.length === 0 && !draft && <Text style={text}>No worktree setup is configured.</Text>}
-      {entries.map((entry, index) => (
-        <View key={`${entry.repository}-${index}`} style={{ gap: 10, borderTopWidth: 1, borderColor: theme.colors.border, paddingTop: 16 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <Text selectable style={{ flexGrow: 1, flexShrink: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>
-              {entry.repository}
-            </Text>
-            <Button theme={theme} label="Remove" danger accessibilityLabel={`Remove the worktree setup of ${entry.repository}`} disabled={disabled}
-              onPress={() => void onSave(entries.filter((_, i) => i !== index))} />
-          </View>
-          <Text selectable style={[text, { fontFamily: "monospace", backgroundColor: theme.colors.surface2, borderRadius: 8, padding: 10 }]}>
-            {argvText(entry.command)}
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Badge theme={theme} label={entry.pools?.length ? `Pools: ${entry.pools.join(", ")}` : "All pools"} />
-            <Badge theme={theme} label={`Timeout: ${entry.timeoutSeconds % 60 === 0 ? `${entry.timeoutSeconds / 60} min` : `${entry.timeoutSeconds} s`}`} />
-            <Badge theme={theme} label={entry.baseBranches?.length ? `Base branches: ${entry.baseBranches.join(", ")}` : "Origin’s default branch"}
-              tone={entry.baseBranches?.includes("*") ? "warning" : "muted"} />
-          </View>
+      {(help || draft) && (
+        <View style={{ gap: 6, padding: 12, borderRadius: 10, backgroundColor: theme.colors.surface2 }}>
+          <Text style={{ ...text, color: theme.colors.statusWarning }}>Setup runs once before launch on the daemon with its Git credentials.</Text>
+          <Text style={text}>Paseo verifies the checkout against a commit from an allowed origin branch. Protect those branches. A wildcard (*) allows any commit origin serves, including workspace pushes.</Text>
         </View>
-      ))}
+      )}
+      {entries.length === 0 && !draft && <Text style={text}>No worktree setup is configured.</Text>}
+      <View>
+        {entries.map((entry, index) => {
+          const key = `${index}:${entry.repository}`;
+          const open = expanded === key;
+          const name = entry.repository.replace(/\/+$/, "").split("/").slice(-2).join("/");
+          const count = entry.pools?.length ?? 0;
+          const timeout = entry.timeoutSeconds % 60 ? `${entry.timeoutSeconds} s` : `${entry.timeoutSeconds / 60} min`;
+          return (
+            <View key={key} style={{ borderTopWidth: 1, borderColor: theme.colors.border }}>
+              <Pressable accessibilityRole="button" accessibilityLabel={`Setup for ${entry.repository}`} aria-expanded={open}
+                onPress={() => setExpanded(open ? null : key)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 14 }}>
+                <Icon name="GitBranch" size={17} color={theme.colors.foregroundMuted} />
+                <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                  <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: 15, fontWeight: "600", color: theme.colors.foreground }}>{name}</Text>
+                  <Text style={{ ...text, fontSize: 13 }}>{count ? `${count} pool${count === 1 ? "" : "s"}` : "All pools"} · {timeout}</Text>
+                </View>
+                {entry.baseBranches?.includes("*") && <Badge theme={theme} label="Any commit" tone="warning" />}
+                <Icon name={open ? "ChevronDown" : "ChevronRight"} size={18} color={theme.colors.foregroundMuted} />
+              </Pressable>
+              {open && <SetupDetails entry={entry} theme={theme} disabled={disabled}
+                remove={() => void onSave(entries.filter((_, i) => i !== index))} />}
+            </View>
+          );
+        })}
+      </View>
       {draft && (
         <View style={{ gap: 12 }}>
           <Field theme={theme} label="Repository" value={draft.repository} disabled={disabled}
@@ -131,5 +143,42 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
         </View>
       )}
     </Card>
+  );
+}
+
+function SetupDetails({ entry, theme, disabled, remove }: {
+  entry: Entry; theme: Theme; disabled: boolean; remove(): void;
+}) {
+  const [full, setFull] = useState(false);
+  const { colors } = theme;
+  const prefix = entry.repository.replace(/\/+$/, "") + "/";
+  const preview = entry.command.map(arg => {
+    const short = prefix.startsWith("/") && arg.startsWith(prefix) ? "…/" + arg.slice(prefix.length) : arg;
+    return /^[a-zA-Z0-9_./…:-]+$/.test(short) ? short : JSON.stringify(short);
+  }).join(" ");
+  const detail = (label: string, value: string, code = false) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      <Text style={{ width: 84, fontSize: 13, lineHeight: 20, color: colors.foregroundMuted }}>{label}</Text>
+      <Text selectable style={{ flexGrow: 1, flexShrink: 1, flexBasis: 180, minWidth: 0, fontSize: 13, lineHeight: 20,
+        fontFamily: code ? "monospace" : undefined, color: colors.foreground }}>{value}</Text>
+    </View>
+  );
+  return (
+    <View style={{ marginBottom: 14, padding: 14, paddingBottom: 6, backgroundColor: colors.surface0, borderRadius: 10, gap: 10 }}>
+      {full && detail("Repository", entry.repository, true)}
+      {detail("Command", full ? argvText(entry.command) : preview, true)}
+      {detail("Branches", entry.baseBranches?.length ? entry.baseBranches.join(", ") : "Origin’s default branch")}
+      {!!entry.pools?.length && detail("Pools", entry.pools.join(", "))}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap",
+        borderTopWidth: 1, borderColor: colors.border, paddingTop: 4 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Full setup details" aria-expanded={full}
+          onPress={() => setFull(!full)} style={{ flexDirection: "row", gap: 6, alignItems: "center", minHeight: 40 }}>
+          <Icon name={full ? "ChevronUp" : "ChevronDown"} size={15} color={colors.accent} />
+          <Text style={{ color: colors.accent, fontSize: 13, fontWeight: "500" }}>{full ? "Show less" : "Full details"}</Text>
+        </Pressable>
+        <Button theme={theme} label="Remove" icon="Trash2" quiet danger disabled={disabled}
+          accessibilityLabel={`Remove the worktree setup of ${entry.repository}`} onPress={remove} />
+      </View>
+    </View>
   );
 }
