@@ -143,7 +143,7 @@ export function migrateSettings(values: unknown, fromVersion: number) {
 }
 
 export const poolSettings = defineSettings({
-  id: "sandbox",
+  id: "config",
   scope: "host",
   version: 3,
   schema: settingsSchema,

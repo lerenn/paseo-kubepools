@@ -62,7 +62,7 @@ In **KubePools → Workspaces**, select **Parking status** on the assigned works
 A connected Paseo management client with `daemon.manage` can invoke the same RPCs. The following functions use an existing `@getpaseo/client/node` host client and the assigned workspace ID. Call each change separately, only on explicit request. Save the operation ID before submitting.
 
 ```js
-const invoke = (method, input) => client.invokePluginRpc("kubernetes-sandbox", method, input)
+const invoke = (method, input) => client.invokePluginRpc("kubepools", method, input)
 const current = () => invoke("parking.status", { workspaceId })
 const check = operationId => invoke("parking.status", { workspaceId, operationId })
 

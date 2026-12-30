@@ -29,7 +29,7 @@ if (bad.length) fail(`versions differ from plugin/package.json (${pkg}): ${bad.m
 const head = parse(pkg, "plugin/package.json");
 
 const manifest = JSON.parse(readFileSync("plugin/paseo-plugin.json", "utf8"));
-if (manifest.id !== "kubernetes-sandbox") fail(`plugin/paseo-plugin.json: id must be "kubernetes-sandbox", got "${manifest.id}"`);
+if (manifest.id !== "kubepools") fail(`plugin/paseo-plugin.json: id must be "kubepools", got "${manifest.id}"`);
 if (!/^>=\d+\.\d+\.\d+$/.test(manifest.requirements?.paseo ?? "")) fail("plugin/paseo-plugin.json: requirements.paseo must be a '>=X.Y.Z' range");
 
 const base = process.argv[2];

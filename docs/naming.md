@@ -42,7 +42,30 @@ Remove the previous spellings even when both values agree. Omit `legacyWorkspace
 
 **Preserve field order for direct controller JSON.** Copy each definition from `profiles` to `pools` with the same field order at every level. Rename `profileChange` to `poolChange` in place. Compare rendered pool JSON and both settings and execution revisions before rollout. Even swapping `image` and `worktree` can trigger replacement on next launch. Kubernetes security profiles keep their original names.
 
-The installed plugin ID `kubernetes-sandbox`, npm package `paseo-sandboxes`, metadata key `kubernetes-sandbox.execution`, screen and RPC IDs, reservation files, Git admin directories, credential paths, signed enrollment format and telemetry fields remain stable. Historical URLs, HTTP paths, headers, response keys, event reasons and Pod annotation names are compatibility contracts. They do not determine the sidebar label.
+### Reinstall the plugin as kubepools
+
+Paseo uses the installed plugin ID and settings ID to locate host settings. Updating the old installation in place keeps its old ID. When upgrading from `kubernetes-sandbox`, reinstall once with the default ID `kubepools`. Keep the old plugin disabled until you have verified the new installation. Never run both at once.
+
+1. Pause launches and settings changes. Back up the entire old settings directory outside `plugin-settings`. Record whether the plugin is required. If required, use `paseo plugin unrequire kubernetes-sandbox` during the maintenance window. Run `paseo plugin disable kubernetes-sandbox`.
+2. On the daemon host, copy the saved settings before installing. The following commands stop if the destination directory already exists. In that case, review the existing configuration before proceeding.
+
+   ```sh
+   (
+     set -eu
+     settings="${PASEO_HOME:-$HOME/.paseo}/plugin-settings"
+     old="$settings/kubernetes-sandbox/sandbox.json"
+     new="$settings/kubepools/config.json"
+     test -f "$old"
+     mkdir -m 700 "$settings/kubepools"
+     install -m 600 "$old" "$new"
+     cmp "$old" "$new"
+   )
+   ```
+
+3. After the copy succeeds, [install the new plugin](setup.md#paseo-user-setup) using a revision with the new ID. Check `paseo plugin ls kubepools --json`, the Gateway connection, pool requirements and existing workspace routes. Restore required status with `paseo plugin require kubepools` if applicable. Update RPC clients to target `kubepools` and use `settings.config.*` for settings calls.
+4. Only after verification, remove the disabled installation with `paseo plugin remove kubernetes-sandbox`. **Removal deletes its settings directory, including backups inside it.** To roll back before removal, disable the new plugin before re-enabling the old one and restore its previous required status.
+
+The npm package `paseo-sandboxes`, metadata key `kubernetes-sandbox.execution`, screen ID, reservation files, Git admin directories, credential paths, signed enrollment format and telemetry fields remain stable. Historical URLs, HTTP paths, headers, response keys, event reasons and Pod annotation names are compatibility contracts. They do not determine the sidebar label.
 
 ## Choose the storage and rollout path
 

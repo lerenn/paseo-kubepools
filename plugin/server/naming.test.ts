@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
-import { settingsSchema } from "../shared/settings.js";
+import { poolSettings, settingsSchema } from "../shared/settings.js";
 
 test("removed settings cannot silently change routing or broaden setup", () => {
   const id = "wks_example";
@@ -35,10 +35,14 @@ test("canonical choices preserve opaque IDs, privileges and host overrides", () 
   assert.deepEqual(withWorkspaceExecution(config, entries).workspaces, [override, ...assignments.slice(2)]);
 });
 
-test("KubePools registration keeps the installed plugin and screen IDs", async (t) => {
+test("Paseo stores KubePools host settings in plugin-settings/kubepools/config.json", () => {
   const manifest = JSON.parse(readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"));
-  assert.equal(manifest.id, "kubernetes-sandbox");
   assert.equal(manifest.name, "KubePools");
+  assert.equal(poolSettings.scope, "host");
+  assert.equal(`${manifest.id}/${poolSettings.id}.json`, "kubepools/config.json");
+});
+
+test("KubePools registration keeps the screen and sidebar IDs", async (t) => {
   t.mock.module("@getpaseo/plugin/client/ui", { namedExports: { SidebarRow: "row" } });
   t.mock.module("../client/screen.tsx", { namedExports: { KubePoolsScreen: "screen" } });
   t.mock.module("../client/execution.tsx", { namedExports: { ExecutionField: "field" } });
