@@ -85,11 +85,21 @@ The daemon resolves the assigned connection, pool and privilege internally. The 
 
 ### Agent tools
 
-A parent in an interactive KubePools workspace can manage another workspace in the same project on the same daemon. The target must have exactly one active agent, an attached direct child of the caller. Hidden agents count. Mutations also require an idle child with no pending permissions, active turn or background work. An absent parent binding, shared workspace or incomplete inventory blocks the request.
+A parent in an interactive KubePools workspace can manage another workspace in the same project on the same daemon. The target must have exactly one unarchived direct child. Hidden agents count. Mutations require an idle child or a closed child with a saved provider session. Pending turns, permissions, background work and outstanding replies block changes.
 
-1. Before parking, verify that temporary work can safely be discarded. Call `kubepools_parking_status` with `workspaceId`. Require `canPark` or `canRequeue` for the intended action.
-2. Call `kubepools_park` or `kubepools_requeue` with that `workspaceId`, the current `revision` as `expectedRevision` and a fresh UUID v4 as `operationId`. Save this ID before submitting. The tool rechecks eligibility.
-3. On an uncertain result, pass the original `operationId` and `workspaceId` to `kubepools_parking_status`. Never replay a write. After completion, omit the operation ID to verify the current state. Requeue does not restart jobs.
+1. Pause dispatch, including automated prompts and other operators. Verify exclusive ownership, a durable checkpoint (in Linear for Linear-managed work), no pending writes, approvals, jobs or other users and that temporary files can be discarded. Keep dispatch paused through the transition. If exclusivity cannot be assured, stop.
+2. Call `kubepools_parking_status` with `workspaceId`. If `canPark` is true, skip interruption. If an idle provider is holding the execution stream, use the hard-close procedure below. Never close an already closed child.
+3. Require a fresh `canPark` or `canRequeue`. Call `kubepools_park` or `kubepools_requeue` with that `workspaceId`, the current `revision` as `expectedRevision` and a fresh UUID v4 as `operationId`. Save this ID before submitting. The tool rechecks the owner and session before submission.
+4. On an uncertain result, pass the original `operationId` and `workspaceId` to `kubepools_parking_status`. Never replay a write. After completion, omit the operation ID to verify the current state. Requeue does not restart jobs.
+5. After confirmed `running`, verify the same child, session and parent. Send the next authorized prompt to that UUID using `send_agent_prompt` with `notifyOnFinish: true`. This opens its saved session. Verify the fresh subscription receipt and callback. Keep the durable checkpoint if resume fails.
+
+#### Hard-close an idle provider
+
+Paseo can show an idle child while its provider still holds an execution stream. A running workspace with `activity_unverified` alone does not establish this cause. Independently confirm the provider is the only activity and exclude forwards, commands, jobs and rollout or storage issues. If evidence is missing, stop.
+
+1. Call `kubepools_parking_preflight` with the full `agentId`, `workspaceId` and true attestations for `checkpointVerified`, `dispatchPaused` and `providerOnly`. This read-only tool checks the child twice around a fresh status read. The caller must verify the attestations independently.
+2. Paseo exposes `kill_agent` to the caller separately. There is no atomic idle check and close. Recheck that the exact child is idle and unchanged immediately before calling `kill_agent` once with its full UUID on the same host. Stop if dispatch can race the call. Never kill processes by name, archive the agent or interrupt another workspace.
+3. Require `closed` with the original provider session, parent and workspace. Verify the stream has exited. Use a new current parking observation and revision. If close is uncertain, reconcile the original child before any other action. If parking stays blocked, retain the closed child and checkpoint. Resume it only after confirming the writer is running and no transition is outstanding. Closing can finish an existing callback, so always establish a fresh one on the next prompt.
 
 ### Reading availability
 

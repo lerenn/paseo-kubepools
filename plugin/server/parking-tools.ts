@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { defineAgentTool, type AgentToolContext } from "@getpaseo/plugin/server";
 import {
   parkingQuery, parkWorkspace, type ParkingAction, type ParkingChange, type ParkingQuery, type ParkingStatus,
@@ -5,7 +6,7 @@ import {
 
 // A client-supplied workspace ID or project label alone never grants access.
 // Require a single attached child on this daemon, including hidden agents.
-async function assertChild({ agent, paseo, signal }: AgentToolContext, id: string, change: boolean) {
+async function assertChild({ agent, paseo, signal }: AgentToolContext, id: string, change: boolean, interrupt = false) {
   signal.throwIfAborted();
   const denied = "Parking requires a separate workspace owned by one direct child on this host.";
   if (!agent.id || !agent.workspaceId || agent.workspaceId === id) throw new Error(denied);
@@ -15,7 +16,7 @@ async function assertChild({ agent, paseo, signal }: AgentToolContext, id: strin
   if (!host.self.serverId || !source?.projectId || source.id !== agent.workspaceId || source.archivingAt ||
       target?.id !== id || target.projectId !== source.projectId || target.archivingAt) throw new Error(denied);
 
-  let found = false;
+  let found: { agentId: string; status: string; durable: boolean; pin: string } | undefined;
   let cursor: string | undefined;
   do {
     const { entries, pageInfo } = await paseo.agents.list({
@@ -23,21 +24,35 @@ async function assertChild({ agent, paseo, signal }: AgentToolContext, id: strin
     });
     for (const { agent: owner } of entries) {
       if (owner.workspaceId !== id) continue;
-      if (found || owner.archivedAt || owner.labels["paseo.parent-agent-id"] !== agent.id ||
+      if (found || !owner.id || owner.archivedAt || owner.labels["paseo.parent-agent-id"] !== agent.id ||
           owner.labels["paseo.parent-server-id"] !== host.self.serverId) throw new Error(denied);
-      if (change && (owner.status !== "idle" || owner.activeTurn || owner.backgroundWork?.count ||
-          owner.pendingPermissions.length)) throw new Error("The child agent must be idle with no pending work.");
-      found = true;
+      const durable = !!owner.persistence?.sessionId && owner.persistence.provider === owner.provider &&
+        !owner.lastError && owner.attentionReason !== "error";
+      if (change) {
+        // Paseo 0.21 adds queue and subscription counters to the 0.18 snapshot.
+        const snapshot: typeof owner & { nextTurnPending?: boolean; waitingOn?: number } = owner;
+        const resumable = owner.status === "closed" && durable;
+        if (interrupt && (snapshot.waitingOn !== 0 || owner.backgroundWork?.count !== 0)) {
+          throw new Error("Cannot verify outstanding work on this host. Do not interrupt.");
+        }
+        if ((owner.status !== "idle" && !resumable) || owner.activeTurn || owner.backgroundWork?.count ||
+            snapshot.nextTurnPending || snapshot.waitingOn || owner.pendingPermissions.length || owner.providerUnavailable) {
+          throw new Error("The child agent must be idle or durably closed with no pending work.");
+        }
+      }
+      found = { agentId: owner.id, status: owner.status, durable,
+        pin: JSON.stringify([host.self.serverId, target.projectId, owner.id, owner.updatedAt, owner.status, owner.provider, owner.persistence?.sessionId]) };
     }
     cursor = pageInfo.nextCursor ?? undefined;
     if (pageInfo.hasMore && !cursor) throw new Error(denied);
   } while (cursor);
   if (!found) throw new Error(denied);
   signal.throwIfAborted();
+  return found;
 }
 
 type Request = (context: AgentToolContext, ...args:
-  ["status", ParkingQuery, true?] | [ParkingAction, ParkingChange]) => Promise<ParkingStatus>;
+  ["status", ParkingQuery, true?] | [ParkingAction, ParkingChange, () => Promise<void>]) => Promise<ParkingStatus>;
 
 export function parkingTools(request: Request) {
   function result(status: ParkingStatus) {
@@ -52,22 +67,49 @@ export function parkingTools(request: Request) {
       return result(await request(context, "status", { workspaceId, operationId }, operationId ? undefined : true));
     },
   });
+  const preflight = defineAgentTool({
+    name: "kubepools_parking_preflight",
+    description: "Read-only check before a caller-side Paseo kill_agent for an authorized park blocked by a verified idle provider. " +
+      "Hold exclusive dispatch, verify a durable checkpoint and independently exclude jobs, pending writes, forwards and other activity. " +
+      "Never infer the cause from activity_unverified. This check is not a lock.",
+    input: parkingQuery.pick({ workspaceId: true }).extend({
+      agentId: z.uuid(), checkpointVerified: z.literal(true), dispatchPaused: z.literal(true), providerOnly: z.literal(true),
+    }),
+    async execute({ workspaceId, agentId }, context) {
+      const child = await assertChild(context, workspaceId, true, true);
+      if (child.agentId !== agentId || !child.durable || child.status !== "idle") {
+        throw new Error("Expected the exact idle child with a saved provider session.");
+      }
+      const current = await request(context, "status", { workspaceId }, true);
+      if (current.state !== "running" || current.holdReason !== "activity_unverified" || current.canPark ||
+          (await assertChild(context, workspaceId, true, true)).pin !== child.pin) {
+        throw new Error("Do not interrupt. Refresh ownership and parking status.");
+      }
+      const advice = { agentId, workspaceId, observed: "idle",
+        next: "Keep dispatch paused. If still exclusive and unchanged, call kill_agent once for that UUID on this host. " +
+          "Verify closed and saved, then refresh parking status. Never retry an uncertain close." };
+      return { text: JSON.stringify(advice), structuredContent: advice };
+    },
+  });
   const change = (action: ParkingAction) => defineAgentTool({
     name: "kubepools_" + action,
     description: (action === "park"
-      ? "Park an idle direct child's workspace. Stops temporary jobs and discards ephemeral files. Preserve work first."
-      : "Requeue an idle direct child's parked workspace. Paused jobs stay paused.") +
+      ? "Park an idle or durably closed direct child's workspace. Stops temporary jobs and discards ephemeral files. Preserve work first."
+      : "Requeue an idle or durably closed direct child's parked workspace. Wait for running before prompting the same child to resume. Paused jobs stay paused.") +
       " Require current eligibility, expectedRevision from kubepools_parking_status and a fresh UUID v4 operationId. On uncertainty check that ID, never repeat the write.",
     input: parkWorkspace.input,
     async execute(input, context) {
-      await assertChild(context, input.workspaceId, true);
+      const child = await assertChild(context, input.workspaceId, true);
       const current = await request(context, "status", { workspaceId: input.workspaceId }, true);
       if (current.revision !== input.expectedRevision || !(action === "park" ? current.canPark : current.canRequeue)) {
         throw new Error("Workspace is not eligible at that revision. Refresh parking status.");
       }
-      await assertChild(context, input.workspaceId, true);
-      return result(await request(context, action, input));
+      return result(await request(context, action, input, async () => {
+        if ((await assertChild(context, input.workspaceId, true)).pin !== child.pin) {
+          throw new Error("The child session changed. Refresh parking status.");
+        }
+      }));
     },
   });
-  return [status, change("park"), change("requeue")];
+  return [status, change("park"), change("requeue"), preflight];
 }
