@@ -272,8 +272,8 @@ func TestManualStorageCycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.c.touch(f.name, 1)
-			if f.status(t, "").CanPark {
-				t.Fatal("busy")
+			if held := f.status(t, ""); held.CanPark || held.HoldReason != "activity_unverified" {
+				t.Fatalf("open execution stream must block parking: %#v", held)
 			}
 			f.c.touch(f.name, -1)
 			f.park(t)

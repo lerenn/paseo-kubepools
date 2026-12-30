@@ -63,9 +63,9 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
       canPark: false, canRequeue: false, holdReason: "not_eligible" };
   }
 
-  async function request(context: PluginHandlerContext, ...args: ["status", ParkingQuery, true?] | [ParkingAction, ParkingChange]) {
+  async function request(context: PluginHandlerContext, ...args: ["status", ParkingQuery, true?] | [ParkingAction, ParkingChange, (() => Promise<void>)?]) {
     routing.attachProjects?.(context.paseo);
-    const [action, input, availability] = args;
+    const [action, input, option] = args;
     const id = input.workspaceId;
     const version = changes.get(id);
     const previous = pending.get(id);
@@ -96,7 +96,7 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
         throw new Error("The assigned pool or its privilege is no longer authorized.");
       }
       if ((await resolve(id, context)).pin !== pin) throw new Error("Workspace routing changed. Refresh parking status.");
-      const lookup = (query: ParkingQuery) => parkingRequest({ ...connection, availability }, "status", query).catch(() => {
+      const lookup = (query: ParkingQuery) => parkingRequest({ ...connection, availability: action === "status" ? option : undefined }, "status", query).catch(() => {
         throw new Error("Parking status is unavailable. Keep the original operation ID for reconciliation.");
       });
       if (action === "status") {
@@ -110,6 +110,7 @@ export function registerParking(server: PluginServerContext, routing: Routing) {
         return observe(result, previous);
       }
 
+      if (option) await option();
       const op = { ...input, action, route: pin };
       const result = await parkingRequest(connection, action, input, () => {
         if (routing.unavailable(id) || routing.busy(id) || submitted.has(input.operationId)) throw new Error("Workspace is busy.");
