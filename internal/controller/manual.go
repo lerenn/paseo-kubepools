@@ -169,11 +169,20 @@ func (c *Controller) retirementAllowed(ctx context.Context, p *leadership.Worksp
 	if len(p.Spec.Containers) == 0 {
 		return false
 	}
-	for _, container := range p.Spec.Containers {
-		if !slices.ContainsFunc(p.Status.ContainerStatuses, func(cs leadership.ContainerStatus) bool {
+	stopped := func(name string, statuses []leadership.ContainerStatus) bool {
+		return slices.ContainsFunc(statuses, func(cs leadership.ContainerStatus) bool {
 			t := cs.State.Terminated
-			return cs.Name == container.Name && t != nil && t.Reason != "ContainerStatusUnknown" && (t.ContainerID != "" || cs.ContainerID != "")
-		}) {
+			return cs.Name == name && t != nil && t.Reason != "ContainerStatusUnknown" && (t.ContainerID != "" || cs.ContainerID != "")
+		})
+	}
+	for _, container := range p.Spec.Containers {
+		if !stopped(container.Name, p.Status.ContainerStatuses) {
+			return false
+		}
+	}
+	for _, raw := range p.Spec.InitContainers {
+		var init mountSet
+		if json.Unmarshal(raw, &init) != nil || init.RestartPolicy != "" && !stopped(init.Name, p.Status.InitContainerStatuses) {
 			return false
 		}
 	}

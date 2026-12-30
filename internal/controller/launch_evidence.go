@@ -226,23 +226,33 @@ func (r coldLaunch) writerGone(ctx context.Context, c *Controller) bool {
 
 // Never retire a writer if the controller cannot observe temporary claim
 // deletion. In particular a named-PVC-only Role cannot infer this from RBAC.
-func (r coldLaunch) temporaryReadable(ctx context.Context, c *Controller) bool {
+func (r coldLaunch) temporaryPins(ctx context.Context, c *Controller) (map[string]claimPin, bool) {
 	if !r.destinationFree(ctx, c) {
-		return false
+		return nil, false
 	}
+	pins := make(map[string]claimPin, len(r.Temporary))
 	for _, name := range r.Temporary {
 		claim, err := c.client.GetVolumeClaim(ctx, name)
 		if err != nil || claim == nil || claim.Metadata.Name != name || claim.Metadata.UID == "" ||
 			claim.Metadata.DeletionTimestamp != nil || len(claim.Metadata.Owners) != 1 ||
 			claim.Status.Phase != "Bound" || claim.Spec.VolumeName == "" {
-			return false
+			return nil, false
 		}
 		o := claim.Metadata.Owners[0]
 		if o.APIVersion != "v1" || o.Kind != "Pod" || o.Name != r.physical() || o.UID != r.PodUID || !o.Controller {
-			return false
+			return nil, false
 		}
+		pin := claimPin{claim.Metadata.UID, claim.Spec.VolumeName}
+		for _, set := range []map[string]claimPin{r.Claims, pins} {
+			for _, other := range set {
+				if pin.UID == other.UID || pin.Volume == other.Volume {
+					return nil, false
+				}
+			}
+		}
+		pins[name] = pin
 	}
-	return true
+	return pins, true
 }
 
 // A warm Pod and the restored Pod have different Kubernetes-generated

@@ -46,12 +46,8 @@ type WorkspacePod struct {
 		NodeName            string            `json:"nodeName"`
 		Volumes             []json.RawMessage `json:"volumes"`
 		EphemeralContainers []json.RawMessage
-		InitContainers      []struct {
-			RestartPolicy               string
-			Name                        string
-			VolumeMounts, VolumeDevices []json.RawMessage
-		}
-		Containers []struct {
+		InitContainers      []json.RawMessage
+		Containers          []struct {
 			VolumeMounts, VolumeDevices []json.RawMessage
 			Name                        string `json:"name"`
 			Env                         []struct {
