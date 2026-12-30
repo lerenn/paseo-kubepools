@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.9.38
+
+- Add a read-only hard-close preflight for parent agents and allow parking and requeueing saved, closed child sessions. Recheck ownership and pending work before submission.
+
 ## v0.9.37
 
 - Add parking status, park and requeue tools for a parent agent managing an idle child workspace.
