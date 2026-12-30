@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.9.39
+
+- Permit manual parking with verified isolated cache sidecars, validating ephemeral claim identity before retirement and waiting for sidecar termination.
+
 ## v0.9.38
 
 - Add a read-only hard-close preflight for parent agents and allow parking and requeueing saved, closed child sessions. Recheck ownership and pending work before submission.
